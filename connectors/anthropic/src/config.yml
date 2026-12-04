@@ -1,0 +1,24 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values are supplied by docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'Anthropic'
+  scope: 'anthropic'
+  log_level: 'info'
+anthropic:
+  surfaces: ''               # comma list; empty = all seven
+  poll_interval: 21600       # seconds between polls (6 h)
+  request_delay: 3           # seconds between requests to one host
+  backfill: false            # true for the first start only
+  max_reports: 0             # per poll; 0 = unlimited
+  page_pdf_max_mb: 25
+  paper_pdf_max_mb: 100
+  confidence: 50
+  tlp: 'TLP:CLEAR'
+  report_type: 'open-source-reporting'
+  author_name: 'Anthropic'

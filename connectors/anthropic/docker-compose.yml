@@ -1,0 +1,49 @@
+# Anthropic OpenCTI connector - GitHub template compose file.
+# Contains NO credentials, tokens, UUIDs, or instance-specific values.
+# The local docker-compose.override.yml supplies real values and is never
+# committed.
+version: '3'
+services:
+  connector-anthropic:
+    build: .
+    container_name: opencti-connector-anthropic
+    volumes:
+      # Shared microservices/ package (pdf-renderer client, report-type
+      # classifier, freshness gate), read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
+      # Async classify queue (one JSON file per pending Report); survives restarts.
+      - ./state:/state
+    environment:
+      # --- OpenCTI platform connection ---
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                  # token of the [C]Anthropic service account
+      # --- Connector identity ---
+      - CONNECTOR_ID=                   # generate once: uuidgen
+      - CONNECTOR_TYPE=EXTERNAL_IMPORT
+      - CONNECTOR_NAME=Anthropic
+      - CONNECTOR_SCOPE=anthropic
+      - CONNECTOR_LOG_LEVEL=info
+      # --- PDF render service (microservices/make_pdf.py) ---
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
+      # --- Report type (classifier service /classify); blank = default type ---
+      # Asynchronous: each Report is written with ANTHROPIC_REPORT_TYPE and a
+      # background worker applies the classifier's type when it answers.
+      - CRUCIBLE_COLLECTOR_URL=
+      - ANTHROPIC_CLASSIFY_RETRIES=3    # tries when the classifier itself falls back
+      - ANTHROPIC_CLASSIFY_QUEUE_DIR=/state/classify-queue
+      # --- Freshness gate for normal polls (microservices/freshness.py) ---
+      - CONNECTOR_MAX_AGE_DAYS=30
+      # --- Source behaviour (defaults shown) ---
+      - ANTHROPIC_SURFACES=             # empty = all seven
+      - ANTHROPIC_POLL_INTERVAL=21600
+      - ANTHROPIC_REQUEST_DELAY=3
+      - ANTHROPIC_BACKFILL=false        # true on the first start only
+      - ANTHROPIC_MAX_REPORTS=0         # per poll; 3 for a bounded test
+      - ANTHROPIC_PAGE_PDF_MAX_MB=25
+      - ANTHROPIC_PAPER_PDF_MAX_MB=100
+      - ANTHROPIC_CONFIDENCE=50
+      - ANTHROPIC_TLP=TLP:CLEAR
+      - ANTHROPIC_REPORT_TYPE=open-source-reporting
+      - ANTHROPIC_AUTHOR_NAME=Anthropic
+    mem_limit: 1g
+    restart: always
