@@ -127,3 +127,74 @@ python3 wire_crucible_classify.py --file docker-compose.override.yml \
     --microservices-path ./connectors/microservices \
     --services <service> [<service> ...]          # add --apply to write
 ```
+
+## preflight.py
+
+Static pre-ship checker for one connector folder. Standard library only.
+
+```
+python scripts/preflight.py connectors/<dir> [--runtime] [--all]
+```
+
+One `PASS` / `WARN` / `FAIL` line per check, with `file:line` details (10 per
+check unless `--all`). Exit status 1 if any check fails.
+
+| # | Check | Fails when |
+|---|-------|-----------|
+| 1 | Compiles | A `.py` file has a syntax error |
+| 2 | Required files | `main.py` (or `src/main.py`), `config.yml`, `Dockerfile`, `docker-compose.yml`, `requirements.txt` or `README.md` is missing (no `CONNECTOR_SCOPE.md` = WARN) |
+| 3 | config.yml keys | `connector.id/type/name/scope` or `opencti.url` is missing (`OPENCTI_BASE_URL` = WARN) |
+| 4 | Env parity | The code reads a variable that `docker-compose.yml` does not declare (declared but unread = WARN). Reads through `get_config_variable`, `os.environ`, `os.getenv` and small wrapper functions all count, in every `.py` file. Names read by pycti and by `connectors/microservices` are counted too. |
+| 5 | Dedup | A Report is created without a `stix_id` / `id` (an id not traceable to `uuid5` / `generate_id` = WARN) |
+| 6 | Playwright traps | Playwright connectors only: `page.pdf(timeout=...)`, `threading.Thread`, `display_header_footer` not False, wrong base image, `playwright install` before `pip install` |
+| 7 | PDF rules | Never fails: WARN when file markings, dropped PDF links or link-free descriptions cannot be shown statically |
+| 8 | No archive crawl | A crawler has no 7-day gate (`is_fresh` or a `*MAX_AGE*` setting of 7) |
+| 9 | Dry-run gate | Never fails: WARN when a writing connector has no `<PREFIX>_DRY_RUN` |
+| 10 | Relationships | A traced `(source, relationship, target)` is not in `Data_Model_Acceptable_Relationships.csv` (untraceable = WARN) |
+| 11 | Hygiene | Private IPs, email addresses, token-shaped strings or attribution strings appear in any file |
+| 12 | Non-ASCII | Never fails: WARN for non-ASCII in `.py`, `.yml`, `Dockerfile` |
+
+Token-shaped means: a literal of 16+ characters assigned to a name containing
+token, key, secret or password; a known token prefix (`ghp_`, `sk-`, ...); or a
+UUID on a line that mentions a token or key. A bare UUID that is not a STIX id
+is a WARN.
+
+`--runtime` builds the image and runs one cycle with `<PREFIX>_DRY_RUN=true`.
+Without a reachable Docker it prints `RUNTIME: DEFERRED TO DEPLOY HOST`.
+
+**Exemptions** live in `scripts/preflight_exemptions.txt`, one per line with a
+required reason:
+
+```
+<connector_dir> [<check>[:word,word]]   # reason
+```
+
+A line with only the folder name exempts check 8. For check 11, `:word,word`
+allows only those words. Exempted findings still print, as WARN.
+
+## provision_service_account.py
+
+Creates a connector's OpenCTI service account. Standard library only, so it
+runs on the OpenCTI host without pycti.
+
+```
+OPENCTI_URL=... OPENCTI_ADMIN_TOKEN=... \
+python3 scripts/provision_service_account.py --name "[C] <Source>" \
+    [--group-name Connectors] [--apply --checkpoint-taken] [--log-file PATH]
+```
+
+- **Dry run by default.** Prints the exact `userAdd` input and sends nothing.
+- **Refuses** a name that does not start with `[C] `, a missing `OPENCTI_URL` /
+  `OPENCTI_ADMIN_TOKEN`, and `--apply` without `--checkpoint-taken` (your
+  statement that an OpenCTI restore point exists).
+- **Group by name.** Resolved at runtime; no match or several matches = refuse.
+- **Existing users are never changed.** The account is looked up by exact name
+  and by the spelling without the space (`[C]Source`). If found, the script
+  reports its service-account flag, groups and any default-assignation group,
+  flags anomalies (exit status 2), and stops.
+- **Creates** with `user_service_account: true`, `prevent_default_groups: true`
+  and the one group. No email, no password, no `account_status`.
+- **Never requests or prints the account's API token.** Copy it from the
+  OpenCTI UI.
+- Every action is logged with a UTC timestamp to `provision_service_account.log`
+  (git-ignored).

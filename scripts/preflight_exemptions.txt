@@ -1,0 +1,11 @@
+# preflight_exemptions.txt - per-connector exemptions read by preflight.py.
+#
+# Format, one per line:   <connector_dir> [<check>[:word,word]]   # reason
+#   - A line with only <connector_dir> exempts check 8 (no-archive-crawl).
+#   - <check> is the check number. For check 11, ":word,word" allows only
+#     those words; other hygiene findings still fail.
+#   - A reason after '#' is required; a line without one is ignored.
+# An exempted finding prints as WARN with "(exempt ...)" so it stays visible.
+
+anthropic  8                    # Full back-catalogue backfill once, then a 30-day forward gate
+anthropic  11:Anthropic,Claude  # The source and its own product and asset-host names; not attribution

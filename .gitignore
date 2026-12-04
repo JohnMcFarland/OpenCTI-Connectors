@@ -14,3 +14,6 @@ state/
 # Secrets - never commit real values
 .env
 docker-compose.override.yml
+
+# Service-account provisioning log
+provision_service_account.log
