@@ -1,57 +1,29 @@
 """
 Carnegie Endowment for International Peace OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests research articles from
-https://carnegieendowment.org as container-only OpenCTI Reports, one per
-article, with a single PDF attached per Report (native PDF when available,
-otherwise rendered from article HTML via WeasyPrint).
+External-import connector that ingests new research articles from
+https://carnegieendowment.org as OpenCTI Reports, one per article, each with
+a PDF of the article attached.
 
-Collection model (single sitemap + graph-dedup re-walk)
-------------------------------------------------------
-Carnegie runs Payload CMS + Next.js. The research sitemap at
-/sitemaps/research-0.xml lists ~4,387 URLs total. Non-English language
-variants (/ru/, /zh/, /ar/, /fr/, /hi/ path prefixes) are filtered out,
-leaving ~4,049 English research articles spanning 1991 to the present.
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-There is no RSS feed available. The sitemap is the sole enumeration surface.
+- Source: the research sitemap ({base_url}/sitemaps/research-0.xml). There is
+  no RSS feed; the sitemap is the only enumeration surface.
+- Scope: English articles only. Language variants under /ru/, /zh/, /ar/,
+  /fr/ and /hi/ are dropped.
+- Window: only sitemap entries whose <lastmod> falls inside the freshness
+  window (CONNECTOR_MAX_AGE_DAYS) are loaded; an article cannot be published
+  after it was last modified, so older entries could never pass the gate.
+  The Report id check makes re-reading the window safe, so no cursor is kept.
+- Per article page (plain HTTP, no challenge): title, description, author and
+  published date from the page metadata (JSON-LD, Open Graph, citation tags),
+  and the article body from the first content container that holds text.
+- When the article links a full-text PDF on assets.carnegieendowment.org, its
+  URL is added as a second External Reference.
 
-Enumeration walks every URL in the single sitemap on each poll cycle. There is
-no positional cursor; deduplication relies on a graph lookup before rendering
-(report.read(id=report_id)). This is the standard graph-dedup re-walk pattern
-used when sitemaps are small enough and newest-first ordering is not available.
-
-robots.txt only blocks /admin/ with no crawl-delay, but a configurable
-request_delay (default 2s) is applied between requests to be polite.
-
-Content extraction
-------------------
-Article pages are fetched with plain requests (no Cloudflare/WAF challenge).
-Metadata (title, published date, author) is extracted from schema.org/Article
-JSON-LD embedded in every page. The article body is extracted from
-`section#content .cms-html.payload-richtext` with BeautifulSoup.
-
-PDF strategy:
-  1. Check if the article page links to a native PDF hosted at
-     assets.carnegieendowment.org/files/.
-  2. If a native PDF exists, download it directly.
-  3. If no native PDF, render with WeasyPrint from article HTML.
-  4. MAX_PDF_BYTES guard (50 MB) applied to both paths.
-
-Deduplication and crash-safety
-------------------------------
-Dedup keys on a deterministic Report STIX id derived from the article URL
-(uuid5 over the URL). Before rendering, the connector checks report.read(id)
-and skips if the Report already exists. The re-walk is the enumeration layer;
-the graph lookup is the correctness backstop.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain Objects,
-no Observables, no Relationships, no Labels.
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
 import json
@@ -59,41 +31,42 @@ import os
 import re
 import sys
 import time
-import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 
 import requests
-import yaml
 from bs4 import BeautifulSoup
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
-
+from microservices.report_connector import Article, ReportConnector  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
 
+# Browser-like User-Agent for the sitemap and article requests.
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-# Language prefixes to skip (non-English duplicates).
-_SKIP_LANG_PREFIXES = ("/ru/", "/zh/", "/ar/", "/fr/", "/hi/")
+# Path prefixes of non-English duplicates of English articles.
+SKIP_LANG_PREFIXES = ("/ru/", "/zh/", "/ar/", "/fr/", "/hi/")
 
-# CSS selectors tried in order for the article body content.
+# CSS selectors tried in order for the article body container. On the current
+# site ".cms-html.html-block" marks chart and table embeds inside the body
+# (".white-scheme"), so a match nested in a later selector's match gives way to
+# that enclosing element; "article" marks related-content cards and is only
+# the last resort.
 CONTENT_SELECTORS = [
     ".cms-html.html-block",
     ".white-scheme",
     "article",
 ]
 
-# Elements to strip from extracted content.
+# Elements removed from the extracted body before it goes into the PDF.
 STRIP_SELECTORS = [
     "nav",
     "script",
@@ -104,626 +77,431 @@ STRIP_SELECTORS = [
     ".related-content",
 ]
 
+# Host that serves the publisher's own full-text PDFs.
+PDF_HOST = "assets.carnegieendowment.org"
+
 # XML namespace used in sitemaps.
-_SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
 
-MAX_CONTENT_BYTES = 2 * 1024 * 1024  # 2 MB
-MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
+# JSON-LD types that describe the article itself.
+LD_ARTICLE_TYPES = ("Article", "ScholarlyArticle", "NewsArticle", "WebPage", "Report")
 
-def _is_english_research_url(url):
-    """Return True if *url* is an English research article.
 
-    Filters out non-English language variants (paths starting with
-    /ru/, /zh/, /ar/, /fr/, /hi/).
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+def _is_english_url(url):
+    """
+    Input:  an article URL from the sitemap.
+    Process: compare its path with the language prefixes.
+    Output: True for an English article, False for a translated variant.
     """
     path = urlparse(url).path
-    for prefix in _SKIP_LANG_PREFIXES:
-        if path.startswith(prefix):
-            return False
-    return True
+    return not any(path.startswith(prefix) for prefix in SKIP_LANG_PREFIXES)
 
 
-class CarnegieEndowmentConnector:
-    """External-import connector that mirrors Carnegie Endowment research
-    articles into Reports."""
+def _window_days():
+    """
+    Input:  CONNECTOR_MAX_AGE_DAYS (the shared freshness gate's setting).
+    Process: same parsing as the gate: a bad or non-positive value means 7.
+    Output: window length in days.
+    """
+    try:
+        v = int(os.environ.get("CONNECTOR_MAX_AGE_DAYS", 7))
+        return v if v > 0 else 7
+    except ValueError:
+        return 7
 
-    def __init__(self):
-        """Initialize connector configuration and HTTP session."""
-        config_file_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )
-        config = {}
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
 
-        self.helper = OpenCTIConnectorHelper(config)
+def _url_month(url):
+    """
+    Input:  an article URL such as /research/2012/02/<slug>.
+    Process: find the /YYYY/MM/ segment in the path.
+    Output: (year, month) tuple, or None when the path has none.
+    """
+    m = re.search(r"/(\d{4})/(0[1-9]|1[0-2])(?:/|$)", urlparse(url).path)
+    if not m:
+        return None
+    year, month = int(m.group(1)), int(m.group(2))
+    return (year, month) if 1900 <= year <= 2099 else None
 
-        self.base_url = get_config_variable(
-            "CARNEGIE_ENDOWMENT_BASE_URL",
-            ["carnegie_endowment", "base_url"],
-            config,
-            default="https://carnegieendowment.org",
-        ).rstrip("/")
 
-        self.poll_interval = get_config_variable(
-            "CARNEGIE_ENDOWMENT_POLL_INTERVAL",
-            ["carnegie_endowment", "poll_interval"],
-            config,
-            isNumber=True,
-            default=86400,
-        )
+def _date_from_url(url):
+    """
+    Input:  an article URL.
+    Process: the /YYYY/MM/ path segment as the first day of that month.
+    Output: ISO 8601 string, or None when the path has no month.
+    """
+    ym = _url_month(url)
+    return f"{ym[0]:04d}-{ym[1]:02d}-01T00:00:00+00:00" if ym else None
 
-        self.request_delay = get_config_variable(
-            "CARNEGIE_ENDOWMENT_REQUEST_DELAY",
-            ["carnegie_endowment", "request_delay"],
-            config,
-            isNumber=True,
-            default=2,
-        )
 
-        self.max_reports = get_config_variable(
-            "CARNEGIE_ENDOWMENT_MAX_REPORTS",
-            ["carnegie_endowment", "max_reports"],
-            config,
-            isNumber=True,
-            default=0,
-        )
+def _parse_date(value):
+    """
+    Input:  a date string from the page (ISO 8601, "2026-12-04T08:48:33.021Z",
+            or the JSON-LD form "Dec 4, 2026").
+    Process: ISO 8601 first, then the month-name forms; naive values are UTC.
+    Output: ISO 8601 string with +00:00, or None when unparseable.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    dt = None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%b %d, %Y", "%B %d, %Y"):
+            try:
+                dt = datetime.strptime(raw, fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
-        self.render_retries = get_config_variable(
-            "CARNEGIE_ENDOWMENT_RENDER_RETRIES",
-            ["carnegie_endowment", "render_retries"],
-            config,
-            isNumber=True,
-            default=3,
-        )
 
-        self.pdf_render_timeout = get_config_variable(
-            "CARNEGIE_ENDOWMENT_PDF_RENDER_TIMEOUT",
-            ["carnegie_endowment", "pdf_render_timeout"],
-            config,
-            isNumber=True,
-            default=120,
-        )
+def _in_window(lastmod, url, start):
+    """
+    Input:  the sitemap <lastmod> text (or None), the article URL, and the
+            first day of the window (a date).
+    Process: lastmod on or after the start; without a usable lastmod, the
+             URL month on or after the start month (no month: load it).
+    Output: True when the article page should be loaded.
+    """
+    try:
+        return date.fromisoformat((lastmod or "").strip()[:10]) >= start
+    except ValueError:
+        ym = _url_month(url)
+        return ym is None or ym >= (start.year, start.month)
 
-        self.confidence = get_config_variable(
-            "CARNEGIE_ENDOWMENT_CONFIDENCE",
-            ["carnegie_endowment", "confidence"],
-            config,
-            isNumber=True,
-            default=50,
-        )
-        self.report_type = get_config_variable(
-            "CARNEGIE_ENDOWMENT_REPORT_TYPE",
-            ["carnegie_endowment", "report_type"],
-            config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "CARNEGIE_ENDOWMENT_TLP",
-            ["carnegie_endowment", "tlp"],
-            config,
-            default="TLP:CLEAR",
-        )
-        self.author_name = get_config_variable(
-            "CARNEGIE_ENDOWMENT_AUTHOR_NAME",
-            ["carnegie_endowment", "author_name"],
-            config,
-            default="Carnegie Endowment for International Peace",
-        )
 
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": BROWSER_UA,
-                "Accept": "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8",
-            }
-        )
-
-        self.author_id = None
-        self.marking_id = None
-
-    # ------------------------------------------------------------------ #
-    # Initialisation
-    # ------------------------------------------------------------------ #
-
-    def _resolve_graph_references(self):
-        """Resolve or create author identity, marking, and vocabulary."""
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name=self.author_name,
-            description=(
-                "Carnegie Endowment for International Peace. Global think tank "
-                "focused on international affairs and public policy. Source for "
-                "ingested reports."
-            ),
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(
-            f"Resolved author identity '{self.author_name}': {self.author_id}"
-        )
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
+def _ld_items(soup):
+    """
+    Input:  a parsed article page.
+    Process: decode every JSON-LD block; unwrap lists and @graph.
+    Output: list of JSON-LD dicts.
+    """
+    out = []
+    for script in soup.select('script[type="application/ld+json"]'):
         try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(
-                f"Ensured report_type vocabulary value: {self.report_type}"
-            )
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
+            data = json.loads(script.string or "")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("@graph"), list):
+            data = data["@graph"]
+        if isinstance(data, dict):
+            data = [data]
+        if isinstance(data, list):
+            out.extend(d for d in data if isinstance(d, dict))
+    return out
+
+
+def _ld_author(value):
+    """
+    Input:  a JSON-LD author value (dict, list of dicts/strings, or string).
+    Process: collect the names.
+    Output: comma-separated names, or None.
+    """
+    if isinstance(value, dict):
+        return value.get("name") or None
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, list):
+        names = [a.get("name") if isinstance(a, dict) else a for a in value]
+        names = [n for n in names if isinstance(n, str) and n]
+        return ", ".join(names) or None
+    return None
+
+
+def _meta(soup, attr, key):
+    """
+    Input:  a parsed page, the attribute ("property" or "name") and its value.
+    Process: read the content of the first matching <meta>.
+    Output: stripped content string ("" when absent).
+    """
+    tag = soup.find("meta", attrs={attr: key})
+    return (tag.get("content") or "").strip() if tag else ""
+
+
+def extract_metadata(soup):
+    """
+    Input:  a parsed article page.
+    Process: title, description and author from schema.org JSON-LD first,
+             then Open Graph / meta tags, then <title>. The published date is
+             the first parseable of article:published_time,
+             citation_publication_date and JSON-LD datePublished.
+    Output: dict {title, description, author, published} (values may be None).
+    """
+    title = description = author = ld_published = None
+    for item in _ld_items(soup):
+        types = item.get("@type", "")
+        types = types if isinstance(types, list) else [types]
+        if not any(t in LD_ARTICLE_TYPES for t in types):
+            continue
+        title = title or item.get("headline") or item.get("name")
+        description = description or item.get("description")
+        ld_published = ld_published or item.get("datePublished")
+        author = author or _ld_author(item.get("author"))
+
+    title = title or _meta(soup, "property", "og:title")
+    description = (description or _meta(soup, "property", "og:description")
+                   or _meta(soup, "name", "description"))
+    if not title and soup.title and soup.title.string:
+        title = soup.title.string.strip()
+
+    published = None
+    for raw in (_meta(soup, "property", "article:published_time"),
+                _meta(soup, "name", "citation_publication_date"),
+                ld_published):
+        published = _parse_date(raw if isinstance(raw, str) else "")
+        if published:
+            break
+    return {"title": (title or "").strip() or None, "description": (description or "").strip(),
+            "author": author, "published": published}
+
+
+def extract_content(soup):
+    """
+    Input:  a parsed article page.
+    Process: the first CONTENT_SELECTORS selector with a match that holds
+             text, taking its largest match; when that element sits inside a
+             match of a later selector (a chart embed inside the body), the
+             enclosing element is used instead. STRIP_SELECTORS removed from it.
+    Output: (body HTML, plain text); ("", "") when no container holds text.
+    """
+    content, rest = None, []
+    for n, selector in enumerate(CONTENT_SELECTORS):
+        matches = [el for el in soup.select(selector) if el.get_text(" ", strip=True)]
+        if matches:
+            content = max(matches, key=lambda el: len(el.get_text(" ", strip=True)))
+            rest = CONTENT_SELECTORS[n + 1:]
+            break
+    if content is None:
+        return "", ""
+    for selector in rest:
+        enclosing = {id(el): el for el in soup.select(selector)}
+        for parent in content.parents:
+            if id(parent) in enclosing:
+                content = parent
+                break
+    for sel in STRIP_SELECTORS:
+        for el in content.select(sel):
+            el.decompose()
+    text = " ".join(content.get_text(" ", strip=True).split())
+    return str(content), text
+
+
+def find_native_pdf(soup):
+    """
+    Input:  a parsed article page.
+    Process: the citation_pdf_url meta tag, then .carnegieDownload links, then
+             any link to a .pdf under /static/files/ or /files/ on PDF_HOST.
+    Output: the publisher's full-text PDF URL, or None.
+    """
+    url = _meta(soup, "name", "citation_pdf_url")
+    if url.lower().endswith(".pdf"):
+        return url
+    for a_tag in soup.select("a.carnegieDownload[href]"):
+        if a_tag["href"].lower().endswith(".pdf"):
+            return a_tag["href"]
+    for a_tag in soup.find_all("a", href=True):
+        parsed = urlparse(a_tag["href"])
+        path = parsed.path.lower()
+        if (parsed.netloc == PDF_HOST and path.endswith(".pdf")
+                and (path.startswith("/static/files/") or path.startswith("/files/"))):
+            return a_tag["href"]
+    return None
+
+
+def parse_article_page(page_html):
+    """
+    Input:  the HTML of an article page.
+    Process: metadata, native PDF link, then the cleaned body.
+    Output: dict {title, description, author, published, pdf_url, html, text}.
+    """
+    soup = BeautifulSoup(page_html, "lxml")
+    page = extract_metadata(soup)
+    page["pdf_url"] = find_native_pdf(soup)
+    page["html"], page["text"] = extract_content(soup)
+    return page
+
+
+def _slug(url):
+    """Input: an article URL. Output: its last path segment, as a fallback title."""
+    return urlparse(url).path.rstrip("/").rsplit("/", 1)[-1] or url
+
+
+# --------------------------------------------------------------------------- #
+# Connector
+# --------------------------------------------------------------------------- #
+
+class CarnegieEndowmentConnector(ReportConnector):
+    """Mirrors Carnegie Endowment research articles into Reports (source parts only)."""
+
+    NAME = "Carnegie Endowment for International Peace"
+    AUTHOR_DESCRIPTION = ("Carnegie Endowment for International Peace. Global think tank "
+                          "focused on international affairs and public policy. Source for "
+                          "ingested reports.")
+    FILE_PREFIX = "carnegie"
+    RENDER_MODE = "html"
+    REFERENCE_DESCRIPTION = "Source article on carnegieendowment.org"
+    MAIN_FILE = __file__
+
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings; prepare the HTTP session.
+        Output: None.
+        """
+        self.base_url = get_config_variable(
+            "CARNEGIE_ENDOWMENT_BASE_URL", ["carnegie_endowment", "base_url"], config,
+            default="https://carnegieendowment.org").rstrip("/")
+        self.sitemap_url = f"{self.base_url}/sitemaps/research-0.xml"
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": BROWSER_UA,
+            "Accept": "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8",
+        })
+        self.last_stats = {}
 
     # ------------------------------------------------------------------ #
-    # Sitemap enumeration
+    # Source
     # ------------------------------------------------------------------ #
 
-    def _fetch_sitemap(self):
-        """Fetch and parse the research sitemap, returning a list of
-        article URLs for English-language research articles."""
-        url = f"{self.base_url}/sitemaps/research-0.xml"
+    def fetch_sitemap(self):
+        """
+        Input:  none.
+        Process: GET and parse the research sitemap; keep English entries.
+        Output: list of (url, lastmod or None), or None on a fetch/parse error.
+        """
+        try:
+            resp = self.session.get(self.sitemap_url, timeout=60)
+            resp.raise_for_status()
+            root = ElementTree.fromstring(resp.content)
+        except Exception as exc:  # noqa: BLE001 - cycle is skipped
+            self.log("error", f"Failed to read research sitemap {self.sitemap_url}: {exc}")
+            return None
+        entries = []
+        for url_el in root.findall("sm:url", SITEMAP_NS):
+            loc = (url_el.findtext("sm:loc", default="", namespaces=SITEMAP_NS) or "").strip()
+            if loc and _is_english_url(loc):
+                lastmod = (url_el.findtext("sm:lastmod", default="", namespaces=SITEMAP_NS) or "").strip()
+                entries.append((loc, lastmod or None))
+        return entries
+
+    def fetch_page(self, url):
+        """
+        Input:  an article URL.
+        Process: GET the page and parse it.
+        Output: (page dict from parse_article_page, None) or (None, error text).
+        """
         try:
             resp = self.session.get(url, timeout=60)
-            resp.raise_for_status()
-        except Exception as exc:
-            self.helper.log_error(f"Failed to fetch research sitemap: {exc}")
-            return None
-
-        try:
-            root = ElementTree.fromstring(resp.content)
-        except ElementTree.ParseError as exc:
-            self.helper.log_error(f"Failed to parse sitemap XML: {exc}")
-            return None
-
-        urls = []
-        for url_el in root.findall("sm:url", _SITEMAP_NS):
-            loc_el = url_el.find("sm:loc", _SITEMAP_NS)
-            if loc_el is None or not loc_el.text:
-                continue
-            loc = loc_el.text.strip()
-            if _is_english_research_url(loc):
-                urls.append(loc)
-
-        self.helper.log_info(
-            f"Research sitemap: {len(urls)} English article URLs."
-        )
-        return urls
-
-    # ------------------------------------------------------------------ #
-    # Metadata extraction
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _extract_metadata(soup):
-        """Extract title, description, published date, and author from
-        schema.org/Article JSON-LD embedded in the page.
-
-        Falls back to OG meta tags and HTML title tag.
-        """
-        title = None
-        description = None
-        published = None
-        author = None
-
-        # Try JSON-LD first (schema.org/Article).
-        for script in soup.select('script[type="application/ld+json"]'):
-            try:
-                data = json.loads(script.string or "")
-            except (json.JSONDecodeError, TypeError):
-                continue
-
-            # Handle both top-level and @graph-wrapped structures.
-            items = []
-            if isinstance(data, list):
-                items = data
-            elif isinstance(data, dict):
-                if "@graph" in data:
-                    items = data["@graph"]
-                else:
-                    items = [data]
-
-            for item in items:
-                item_type = item.get("@type", "")
-                type_list = item_type if isinstance(item_type, list) else [item_type]
-
-                if any(t in ("Article", "ScholarlyArticle", "NewsArticle",
-                             "WebPage", "Report") for t in type_list):
-                    title = title or item.get("headline") or item.get("name")
-                    description = description or item.get("description")
-                    published = published or item.get("datePublished")
-
-                    # Author extraction from JSON-LD.
-                    if not author:
-                        ld_author = item.get("author")
-                        if isinstance(ld_author, dict):
-                            author = ld_author.get("name")
-                        elif isinstance(ld_author, list):
-                            names = []
-                            for a in ld_author:
-                                if isinstance(a, dict) and a.get("name"):
-                                    names.append(a["name"])
-                                elif isinstance(a, str):
-                                    names.append(a)
-                            if names:
-                                author = ", ".join(names)
-
-        # OG meta fallbacks.
-        if not title:
-            og_title = soup.select_one('meta[property="og:title"]')
-            if og_title:
-                title = og_title.get("content", "")
-        if not description:
-            og_desc = soup.select_one('meta[property="og:description"]')
-            if og_desc:
-                description = og_desc.get("content", "")
-            else:
-                meta_desc = soup.select_one('meta[name="description"]')
-                if meta_desc:
-                    description = meta_desc.get("content", "")
-        if not published:
-            og_time = soup.select_one('meta[property="article:published_time"]')
-            if og_time:
-                published = og_time.get("content", "")
-
-        # Title fallback.
-        if not title and soup.title and soup.title.string:
-            title = soup.title.string.strip()
-
-        return title, description, published, author
-
-    # ------------------------------------------------------------------ #
-    # Content extraction and PDF rendering
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _extract_content(soup):
-        """Extract article body content from the page."""
-        content = None
-        for selector in CONTENT_SELECTORS:
-            content = soup.select_one(selector)
-            if content:
-                break
-        if not content:
-            return None
-
-        for sel in STRIP_SELECTORS:
-            for el in content.select(sel):
-                el.decompose()
-        return content
-
-    @staticmethod
-    def _find_native_pdf(soup):
-        """Find a native PDF URL from meta tags or download links.
-
-        Checks in order: citation_pdf_url meta tag, .carnegieDownload
-        links, then any <a> href at assets.carnegieendowment.org under
-        /static/files/ or /files/.
-        """
-        meta = soup.select_one('meta[name="citation_pdf_url"]')
-        if meta:
-            url = (meta.get("content") or "").strip()
-            if url and url.lower().endswith(".pdf"):
-                return url
-
-        for a_tag in soup.select("a.carnegieDownload[href]"):
-            href = a_tag["href"]
-            if href.lower().endswith(".pdf"):
-                return href
-
-        for a_tag in soup.find_all("a", href=True):
-            href = a_tag["href"]
-            parsed = urlparse(href)
-            if parsed.netloc == "assets.carnegieendowment.org":
-                path_lower = parsed.path.lower()
-                if (path_lower.startswith("/static/files/")
-                        or path_lower.startswith("/files/")):
-                    if path_lower.endswith(".pdf"):
-                        return href
-        return None
-
-    @staticmethod
-    def _report_id(url):
-        """Derive a deterministic STIX Report id from the article URL."""
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, url))
-
-    def _retry(self, fn, label):
-        """Retry a callable with exponential backoff."""
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return fn()
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"{label} attempt {attempt}/{self.render_retries} failed: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
-
-    def _download_native_pdf(self, pdf_url):
-        """Download a native PDF directly. Returns bytes or None."""
-        try:
-            resp = self.session.get(pdf_url, timeout=60)
-            resp.raise_for_status()
-            content_type = resp.headers.get("Content-Type", "")
-            if "application/pdf" in content_type or pdf_url.lower().endswith(".pdf"):
-                if len(resp.content) > MAX_PDF_BYTES:
-                    self.helper.log_warning(
-                        f"Native PDF too large ({len(resp.content):,} bytes): {pdf_url}"
-                    )
-                    return None
-                return resp.content
-        except Exception as exc:
-            self.helper.log_warning(f"Native PDF download failed: {pdf_url} -- {exc}")
-        return None
-
-    def _fetch_and_render(self, url):
-        """Fetch an article page, extract content and metadata, produce PDF.
-
-        PDF strategy:
-          1. If native PDF linked at assets.carnegieendowment.org/files/, download it.
-          2. Otherwise render from article HTML via WeasyPrint.
-
-        Returns (title, description, published_iso, pdf_bytes) or raises on failure.
-        """
-        resp = self.session.get(url, timeout=60)
+        except Exception as exc:  # noqa: BLE001 - retried next poll
+            return None, f"{type(exc).__name__}: {exc}"
         if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code} fetching {url}")
+            return None, f"HTTP {resp.status_code}"
+        return parse_article_page(resp.text), None
 
-        soup = BeautifulSoup(resp.text, "lxml")
-
-        title, description, published, author = self._extract_metadata(soup)
-        if not title:
-            title = url
-
-        # Check for native PDF first.
-        native_pdf_url = self._find_native_pdf(soup)
-        if native_pdf_url:
-            self.helper.log_info(f"Found native PDF for {url}: {native_pdf_url}")
-            pdf_bytes = self._download_native_pdf(native_pdf_url)
-            if pdf_bytes:
-                return title, description or "", published, pdf_bytes
-
-        # Fall back to WeasyPrint rendering.
-        content = self._extract_content(soup)
-        if content is None:
-            raise RuntimeError("No article content container found")
-
-        byline = author or ""
-        content_html = str(content)
-
-        pdf_bytes = render_html_to_pdf(title, str(content_html), url, session=self.session, timeout=self.pdf_render_timeout)
-        return title, description or "", published, pdf_bytes
-
-    def _fetch_and_render_with_retry(self, url):
-        """Fetch article and render PDF with retries."""
-        return self._retry(
-            lambda: self._fetch_and_render(url),
-            f"PDF render for {url}",
-        )
-
-    # ------------------------------------------------------------------ #
-    # Date parsing
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _parse_published_iso(date_str):
-        """Parse a date string into ISO 8601 format."""
-        if not date_str:
-            return None
-        try:
-            dt = datetime.fromisoformat(date_str)
-        except (TypeError, ValueError):
-            return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        dt = dt.astimezone(timezone.utc)
-        return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
-
-    @staticmethod
-    def _extract_date_from_url(url):
-        """Extract a YYYY-MM date from the URL path as a fallback.
-
-        Matches patterns like /research/2012/02/<slug> or
-        /<program>/research/2012/02/<slug>.
+    def fetch_items(self, now=None):
         """
-        m = re.search(r"/(\d{4})/(0[1-9]|1[0-2])(?:/|$)", urlparse(url).path)
-        if not m:
+        Input:  now (for tests).
+        Process: read the sitemap; load each English article whose lastmod is
+                 inside the freshness window, request_delay seconds apart.
+        Output: list of item dicts {url, lastmod, page, error}, or None when
+                the sitemap could not be read.
+        """
+        entries = self.fetch_sitemap()
+        if entries is None:
             return None
-        year, month = int(m.group(1)), int(m.group(2))
-        if 1900 <= year <= 2099:
-            return f"{year:04d}-{month:02d}-01T00:00:00+00:00"
-        return None
-
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    def _create_report(self, url, title, description, published, pdf_bytes):
-        """Create an OpenCTI Report with attached PDF for a single article."""
-        report_id = self._report_id(url)
-
-        external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
-            url=url,
-            description="Source article on carnegieendowment.org",
-        )
-
-        _report_types = classify_report(
-            title=title, description=description, content=description,
-            source="Carnegie Endowment", source_url=url,
-            default_types=[self.report_type],
-        )
-
-        report = self.helper.api.report.create(
-            stix_id=report_id,
-            name=title,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
-
-        slug = urlparse(url).path.strip("/").rsplit("/", 1)[-1] or "article"
-
-        if len(pdf_bytes) > MAX_PDF_BYTES:
-            self.helper.log_warning(
-                f"Skipping oversized PDF for {url} ({len(pdf_bytes):,} bytes)."
-            )
-        else:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"],
-                file_name=f"carnegie-{slug}.pdf",
-                data=pdf_bytes,
-                mime_type="application/pdf",
-            )
-
-        self.helper.log_info(f"Created Report for {url} ({title[:80]})")
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        """Run a single enumeration cycle over the research sitemap."""
-        urls = self._fetch_sitemap()
-        if urls is None:
-            self.helper.log_warning(
-                "Research sitemap unreachable; skipping this cycle."
-            )
-            return
-        if not urls:
-            self.helper.log_warning(
-                "Research sitemap returned no article URLs; skipping."
-            )
-            return
-
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "Carnegie Endowment enumeration run"
-        )
-        self.helper.log_info(
-            f"Starting enumeration of {len(urls)} article URLs."
-        )
-
-        processed = 0
-        skipped = 0
-        failed = 0
-        try:
-
-            for article_url in urls:
-                if self.max_reports and processed >= self.max_reports:
-                    self.helper.log_info(
-                        f"Reached max_reports={self.max_reports}; stopping run."
-                    )
-                    break
-
-                # Graph dedup check.
-                try:
-                    if (
-                        self.helper.api.report.read(id=self._report_id(article_url))
-                        is not None
-                    ):
-                        skipped += 1
-                        continue
-                except Exception as exc:
-                    self.helper.log_warning(
-                        f"Dedup check failed for {article_url}: {exc}"
-                    )
-
-                result = self._fetch_and_render_with_retry(article_url)
-                if result is None:
-                    failed += 1
-                    self.helper.log_warning(
-                        f"Skipping {article_url}: render failed after retries."
-                    )
-                    time.sleep(self.request_delay)
-                    continue
-
-                title, description, published_raw, pdf_bytes = result
-                if pdf_bytes is None:
-                    failed += 1
-                    self.helper.log_warning(
-                        f"Skipping {article_url}: content too large for PDF."
-                    )
-                    time.sleep(self.request_delay)
-                    continue
-
-                published = self._parse_published_iso(published_raw)
-                if not published:
-                    published = self._extract_date_from_url(article_url)
-                    if published:
-                        self.helper.log_info(
-                            f"Extracted date from URL path for {article_url}: "
-                            f"{published[:10]}"
-                        )
-                if not published:
-                    published = datetime.now(timezone.utc).strftime(
-                        "%Y-%m-%dT%H:%M:%S+00:00"
-                    )
-                    self.helper.log_warning(
-                        f"No usable date for {article_url}; using ingestion time."
-                    )
-
-                try:
-                    self._create_report(
-                        article_url, title, description, published, pdf_bytes,
-                    )
-                    processed += 1
-                except Exception as exc:
-                    failed += 1
-                    self.helper.log_warning(
-                        f"Report creation failed for {article_url}: {exc}"
-                    )
+        start = ((now or datetime.now(timezone.utc)) - timedelta(days=_window_days())).date()
+        items = []
+        for url, lastmod in entries:
+            if not _in_window(lastmod, url, start):
+                continue
+            if items:
                 time.sleep(self.request_delay)
+            page, error = self.fetch_page(url)
+            items.append({"url": url, "lastmod": lastmod, "page": page, "error": error})
+        self.last_stats = {"english": len(entries), "loaded": len(items)}
+        return items
 
-        finally:
-            message = (
-                f"Run complete: {processed} created, {skipped} already present, "
-                f"{failed} failed (render)."
-            )
-            self.helper.api.work.to_processed(work_id, message)
-            self.helper.log_info(message)
+    # ------------------------------------------------------------------ #
+    # Kit hooks
+    # ------------------------------------------------------------------ #
 
-    def run(self):
-        """Start the connector and enter the main poll loop."""
-        self._resolve_graph_references()
-        self.helper.log_info("Carnegie Endowment connector started.")
-        while True:
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-            time.sleep(self.poll_interval)
+    def item_url(self, item):
+        """Input: an item. Output: its article URL ("" when missing)."""
+        return item.get("url") or ""
+
+    def item_published(self, item):
+        """
+        Input:  an item.
+        Process: the page's published date; without one, the first day of
+                 the URL month.
+        Output: ISO 8601 string, or None.
+        """
+        page = item.get("page") or {}
+        return page.get("published") or _date_from_url(item.get("url") or "")
+
+    def skip_reason(self, item):
+        """
+        Input:  an item.
+        Process: a failed page load first, then the kit's checks (no URL,
+                 freshness).
+        Output: a reason string, or None when the item may be written.
+        """
+        if item.get("error"):
+            return f"article page unavailable ({item['error']})"
+        return super().skip_reason(item)
+
+    def build_article(self, item):
+        """
+        Input:  an item with its loaded page.
+        Process: title (slug when empty), description, article body HTML and
+                 text, author byline, and the native PDF as a second reference.
+        Output: Article.
+        """
+        page = item.get("page") or {}
+        url = item["url"]
+        extra_refs = []
+        if page.get("pdf_url"):
+            extra_refs.append((self.author_name, page["pdf_url"],
+                               "Full-text PDF on carnegieendowment.org"))
+        return Article(
+            url=url,
+            title=page.get("title") or _slug(url),
+            published=self.item_published(item),
+            summary=page.get("description") or "",
+            html=page.get("html") or "",
+            text=page.get("text") or page.get("description") or "",
+            byline={"author": page["author"]} if page.get("author") else None,
+            extra_refs=extra_refs,
+        )
+
+    def describe_cycle(self, items):
+        """Input: the items. Output: sitemap and page-load counts, for the log."""
+        s = self.last_stats
+        return (f"{s.get('english', 0)} English sitemap entries, "
+                f"{s.get('loaded', len(items))} inside the {_window_days()}-day window loaded")
+
+    def startup_check(self):
+        """Input: none. Process: probe the sitemap once (non-fatal). Output: None."""
+        entries = self.fetch_sitemap()
+        if entries is None:
+            self.log("error", f"Sitemap {self.sitemap_url} unreachable at startup; retrying next cycle.")
+        else:
+            self.log("info", f"Sitemap reachable at {self.sitemap_url}: {len(entries)} English entries.")
 
 
 if __name__ == "__main__":
     try:
-        CarnegieEndowmentConnector().run()
-    except Exception as exc:
+        sys.exit(CarnegieEndowmentConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)
