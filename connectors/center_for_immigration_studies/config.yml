@@ -1,0 +1,26 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'Center for Immigration Studies'
+  scope: 'center_for_immigration_studies'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 86400        # seconds between polls (24h)
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
+  confidence: 50
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  author_name: 'Center for Immigration Studies'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+center_for_immigration_studies:
+  base_url: 'https://cis.org'
+  promo_exclude: 'giving tuesday|\bdonat(e|ion|ions)\b|year[- ]end (appeal|giving)|^(event|panel|webinar|livestream|save the date)\s*:|\binternships?\b|job (opening|posting)|now hiring'
