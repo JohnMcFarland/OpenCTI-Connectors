@@ -1,0 +1,47 @@
+# Cato Institute OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+# Built on the shared connector kit: the settings under "Connector kit" have the
+# same names in every kit connector.
+services:
+  cato-institute:
+    build: .
+    container_name: opencti-connector-cato-institute
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
+      # Classify job queue; survives restarts.
+      - ./state:/state
+    environment:
+      # --- OpenCTI platform connection ---
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
+      # --- Connector identity ---
+      - CONNECTOR_ID=                           # generate once: uuidgen
+      - CONNECTOR_TYPE=EXTERNAL_IMPORT
+      - CONNECTOR_NAME=Cato Institute
+      - CONNECTOR_SCOPE=cato_institute
+      - CONNECTOR_LOG_LEVEL=info
+      # --- Connector kit (microservices/report_connector.py; defaults shown) ---
+      - CONNECTOR_POLL_INTERVAL=21600           # seconds between polls (6h)
+      - CONNECTOR_REQUEST_DELAY=2               # seconds between requests and items
+      - CONNECTOR_MAX_REPORTS=0                 # 0 = unlimited; 3 for a bounded test
+      - CONNECTOR_DRY_RUN=false                 # true: print what would be written, write nothing
+      - CONNECTOR_MAX_AGE_DAYS=7                # freshness gate
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
+      - PDF_RENDER_TIMEOUT=120                  # seconds, enforced by pdf-renderer
+      - REPORT_CONFIDENCE=50
+      - REPORT_TYPE_DEFAULT=open-source-reporting
+      - REPORT_TLP=TLP:CLEAR
+      - REPORT_AUTHOR_NAME=Cato Institute
+      - CRUCIBLE_COLLECTOR_URL=                 # classifier service; blank = default type only
+      - CLASSIFY_RETRIES=3                      # tries when the classifier itself falls back
+      - CLASSIFY_QUEUE_DIR=/state/classify-queue
+      # --- Source (empty = built-in default) ---
+      - CATO_INSTITUTE_FEED_URLS=               # comma-separated RSS feeds
+      - CATO_INSTITUTE_SCOPE_REGEX=             # immigration scope; "off" keeps every item
+      - CATO_INSTITUTE_SCOPE_MIN_BODY_HITS=5    # body matches that put an item in scope
+      - CATO_INSTITUTE_PROMO_EXCLUDE=           # promotion regex; "off" turns the rule off
+      - CATO_INSTITUTE_USER_AGENT=              # HTTP User-Agent
+    restart: always
+    mem_limit: 512m

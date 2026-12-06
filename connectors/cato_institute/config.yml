@@ -1,0 +1,29 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'Cato Institute'
+  scope: 'cato_institute'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 21600        # seconds between polls (6h; the feeds hold about 10 days)
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
+  confidence: 50
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  author_name: 'Cato Institute'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+cato_institute:
+  feed_urls: 'https://www.cato.org/rss/blog,https://www.cato.org/rss/recent-opeds'
+  scope_regex: 'immigra|migrant|migration|asylum|refugee|deport|border|\bvisas?\b|h-1b|green card|naturaliz|undocumented|illegal alien|\bICE\b|\bCBP\b|sanctuary'
+  scope_min_body_hits: 5      # body matches that put an item in scope without a title/summary match
+  promo_exclude: 'latest episode|\bpodcast\b|/multimedia/|/events?/|/podcasts?/|\bwebinar\b|\bbook forum\b|\bregister (now|today)\b|\binternships?\b|\bnow hiring\b|\bjob opening|\bdonate\b|\bsponsorship\b'
+  user_agent: 'OpenCTI-Connector/1.0 (article import; +https://github.com/OpenCTI-Platform/connectors)'
