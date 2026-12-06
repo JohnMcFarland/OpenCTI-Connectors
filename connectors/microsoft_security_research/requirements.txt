@@ -1,4 +1,3 @@
 pycti==6.9.13
-pyyaml
-requests
-playwright
+requests==2.32.3
+PyYAML==6.0.2

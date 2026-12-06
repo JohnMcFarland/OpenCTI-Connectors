@@ -1,424 +1,218 @@
-"""Unit tests for the Microsoft Security Research connector."""
+"""Offline tests for the Microsoft Security Research connector (no network, no OpenCTI).
 
-from unittest.mock import MagicMock, patch
+The shared write pipeline is tested in microservices/test_report_connector.py;
+these tests cover the REST parsing, the window fetch, the article fields and
+one run end to end.
+"""
+
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 
+import main  # sets sys.path for microservices
 from main import (
+    BROWSER_UA,
+    CONTENT_SELECTORS,
+    STRIP_SELECTORS,
     MicrosoftSecurityResearchConnector,
+    _plain_text,
     _post_description,
     _post_title,
     _published_iso,
-    _report_id,
-    _slug_from_url,
     _strip_html,
 )
+import microservices.report_connector as kit  # noqa: E402
+from microservices.report_connector import report_id  # noqa: E402
+
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
+BLOG = "https://www.microsoft.com/en-us/security/blog"
+BODY = "<p>" + " ".join(["Threat actors abused signed installers."] * 12) + "</p>"
 
 
-# --------------------------------------------------------------------------- #
-# Fixtures
-# --------------------------------------------------------------------------- #
+def post(pid, title="Unpacking an attack chain", age_days=1, excerpt="A test &amp; more.", body=BODY):
+    """
+    Input:  id and fields.
+    Process: build a dict shaped like the WordPress REST payload.
+    Output: REST post dict.
+    """
+    when = (NOW - timedelta(days=age_days)).strftime("%Y-%m-%dT%H:%M:%S")
+    return {"id": pid, "date_gmt": when, "modified_gmt": when,
+            "link": f"{BLOG}/2026/12/01/post-{pid}/",
+            "title": {"rendered": title}, "excerpt": {"rendered": f"<p>{excerpt}</p>"},
+            "content": {"rendered": body}}
+
+
+class FakeResp:
+    """Minimal requests.Response stand-in: status, JSON body, X-WP-Total."""
+
+    def __init__(self, status, data=None, total=None, bad_json=False):
+        """Input: status, body, total, bad_json. Output: a fake response."""
+        self.status_code, self._data, self._bad = status, data, bad_json
+        self.headers = {"X-WP-Total": str(total)} if total is not None else {}
+
+    def json(self):
+        """Input: none. Output: the body, or ValueError when bad_json."""
+        if self._bad:
+            raise ValueError("not json")
+        return self._data
+
 
 @pytest.fixture
-def connector():
-    with patch.object(
-        MicrosoftSecurityResearchConnector, "__init__", lambda self: None
-    ):
-        c = MicrosoftSecurityResearchConnector()
-    c.base_url = "https://www.microsoft.com/en-us/security/blog"
-    c.api_url = f"{c.base_url}/wp-json/wp/v2/posts"
-    c.content_type_id = 3663
-    c.per_page = 100
-    c.session = MagicMock()
-    c.request_delay = 0
-    c.render_retries = 3
-    c.confidence = 50
-    c.report_type = "open-source-reporting"
-    c.tlp_name = "TLP:CLEAR"
-    c.max_reports = 0
-    c.nav_timeout_ms = 60000
-    c.author_id = "test-author-id"
-    c.author_name = "Microsoft Security Research"
-    c.marking_id = "test-marking-id"
-    c.helper = MagicMock()
-    c.poll_interval = 0
-    return c
-
-
-def _make_post(post_id=1, date="2026-01-15T12:00:00", title="Test Post",
-               excerpt="A test.", link="https://www.microsoft.com/en-us/security/blog/2026/01/15/test-post/"):
-    return {
-        "id": post_id,
-        "date_gmt": date,
-        "modified_gmt": date,
-        "link": link,
-        "title": {"rendered": title},
-        "excerpt": {"rendered": f"<p>{excerpt}</p>"},
-    }
-
-
-# --------------------------------------------------------------------------- #
-# Pure function tests
-# --------------------------------------------------------------------------- #
-
-class TestStripHtml:
-    def test_none(self):
-        assert _strip_html(None) == ""
-
-    def test_empty(self):
-        assert _strip_html("") == ""
-
-    def test_plain_text(self):
-        assert _strip_html("hello world") == "hello world"
+def conn(monkeypatch):
+    """Input: none. Output: a dry-run connector with sleeps disabled."""
+    monkeypatch.setattr(main.time, "sleep", lambda s: None)
+    monkeypatch.setattr(kit.time, "sleep", lambda s: None)
+    return MicrosoftSecurityResearchConnector(dry_run=True)
 
-    def test_strips_tags(self):
-        assert _strip_html("<p>hello <b>world</b></p>") == "hello world"
-
-    def test_decodes_entities(self):
-        assert _strip_html("a &amp; b &lt; c") == "a & b < c"
 
-    def test_strips_whitespace(self):
-        assert _strip_html("  <p> spaced </p>  ") == "spaced"
+# ---------------------------------------------------------------- helpers
 
-    def test_nested_tags(self):
-        assert _strip_html("<div><span>deep</span></div>") == "deep"
+def test_strip_html():
+    assert _strip_html(None) == "" and _strip_html("") == ""
+    assert _strip_html("<p>hello <b>world</b></p>") == "hello world"
+    assert _strip_html("a &amp; b &lt; c") == "a & b < c"
+    assert _strip_html("  <p> padded </p>\n") == "padded"
+    assert _plain_text("<p>one</p><p>two&nbsp;three</p>") == "one two three"
+    assert _plain_text(None) == ""
 
+
+def test_published_iso():
+    assert _published_iso({"date_gmt": "2026-01-15T12:00:00"}) == "2026-01-15T12:00:00+00:00"
+    assert _published_iso({"date_gmt": "", "modified_gmt": "2026-01-16T08:00:00"}) == "2026-01-16T08:00:00+00:00"
+    assert _published_iso({"date_gmt": "1999-12-31T00:00:00"}) is None
+    assert _published_iso({"date_gmt": "garbage"}) is None
+    assert _published_iso({}) is None
+    assert _published_iso({"date_gmt": "2026-01-15T12:00:00",
+                           "modified_gmt": "2026-02-01T00:00:00"}).startswith("2026-01-15")
+
 
-class TestReportId:
-    def test_deterministic(self):
-        url = "https://example.com/article/"
-        assert _report_id(url) == _report_id(url)
-
-    def test_starts_with_report_prefix(self):
-        assert _report_id("https://example.com/a/").startswith("report--")
-
-    def test_different_urls_differ(self):
-        assert _report_id("https://a.com/1/") != _report_id("https://a.com/2/")
-
-    def test_trailing_slash_matters(self):
-        assert _report_id("https://a.com/x") != _report_id("https://a.com/x/")
-
-
-class TestPublishedIso:
-    def test_normal_date_gmt(self):
-        post = {"date_gmt": "2026-03-15T10:30:00", "modified_gmt": "2026-03-16T08:00:00"}
-        assert _published_iso(post) == "2026-03-15T10:30:00+00:00"
-
-    def test_falls_back_to_modified_gmt(self):
-        post = {"date_gmt": "", "modified_gmt": "2025-12-01T09:00:00"}
-        assert _published_iso(post) == "2025-12-01T09:00:00+00:00"
-
-    def test_both_missing(self):
-        assert _published_iso({}) is None
-        assert _published_iso({"date_gmt": None, "modified_gmt": None}) is None
-
-    def test_year_below_2000_rejected(self):
-        post = {"date_gmt": "1999-01-01T00:00:00", "modified_gmt": "1998-06-15T00:00:00"}
-        assert _published_iso(post) is None
-
-    def test_malformed_date(self):
-        post = {"date_gmt": "not-a-date", "modified_gmt": "also-bad"}
-        assert _published_iso(post) is None
-
-    def test_prefers_date_over_modified(self):
-        post = {"date_gmt": "2020-01-01T00:00:00", "modified_gmt": "2026-06-01T00:00:00"}
-        assert _published_iso(post) == "2020-01-01T00:00:00+00:00"
-
-
-class TestSlugFromUrl:
-    def test_trailing_slash(self):
-        assert _slug_from_url(
-            "https://microsoft.com/blog/2026/01/15/my-article/"
-        ) == "my-article"
-
-    def test_no_trailing_slash(self):
-        assert _slug_from_url(
-            "https://microsoft.com/blog/2026/01/15/my-article"
-        ) == "my-article"
-
-    def test_root_url(self):
-        assert _slug_from_url("https://microsoft.com/") == "report"
-
-    def test_empty_string(self):
-        assert _slug_from_url("") == "report"
-
-
-class TestPostTitle:
-    def test_normal(self):
-        post = {"title": {"rendered": "Hello World"}}
-        assert _post_title(post) == "Hello World"
-
-    def test_html_entities(self):
-        post = {"title": {"rendered": "Threat &amp; Response"}}
-        assert _post_title(post) == "Threat & Response"
-
-    def test_missing_title(self):
-        assert _post_title({}) == ""
-        assert _post_title({"title": None}) == ""
-
-    def test_html_tags_stripped(self):
-        post = {"title": {"rendered": "<em>Bold</em> Move"}}
-        assert _post_title(post) == "Bold Move"
-
-
-class TestPostDescription:
-    def test_normal(self):
-        post = {"excerpt": {"rendered": "<p>Short summary.</p>\n"}}
-        assert _post_description(post) == "Short summary."
-
-    def test_missing(self):
-        assert _post_description({}) == ""
-
-
-# --------------------------------------------------------------------------- #
-# Connector method tests
-# --------------------------------------------------------------------------- #
-
-class TestScopeSig:
-    def test_returns_content_type_id_string(self, connector):
-        assert connector._scope_sig() == "3663"
-
-    def test_changes_with_content_type_id(self, connector):
-        connector.content_type_id = 9999
-        assert connector._scope_sig() == "9999"
-
-
-class TestSaveCursor:
-    def test_persists_state(self, connector):
-        connector._save_cursor(3, 7)
-        connector.helper.set_state.assert_called_once_with(
-            {"page": 3, "index": 7, "scope_sig": "3663"}
-        )
-
-
-class TestFetchPage:
-    def test_success(self, connector):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = [{"id": 1}, {"id": 2}]
-        connector.session.get.return_value = mock_resp
-
-        result = connector._fetch_page(1)
-        assert result == [{"id": 1}, {"id": 2}]
-
-    def test_http_400_returns_empty(self, connector):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 400
-        connector.session.get.return_value = mock_resp
-
-        assert connector._fetch_page(99) == []
-
-    def test_http_500_returns_none(self, connector):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 500
-        connector.session.get.return_value = mock_resp
-
-        assert connector._fetch_page(1) is None
-        connector.helper.log_error.assert_called()
-
-    def test_network_error_returns_none(self, connector):
-        connector.session.get.side_effect = ConnectionError("timeout")
-
-        assert connector._fetch_page(1) is None
-        connector.helper.log_error.assert_called()
-
-    def test_non_json_returns_none(self, connector):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.side_effect = ValueError("not json")
-        connector.session.get.return_value = mock_resp
-
-        assert connector._fetch_page(1) is None
-
-    def test_non_list_json_returns_none(self, connector):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {"error": "something"}
-        connector.session.get.return_value = mock_resp
-
-        assert connector._fetch_page(1) is None
-
-    def test_passes_correct_params(self, connector):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = []
-        connector.session.get.return_value = mock_resp
-
-        connector._fetch_page(5)
-        call_kwargs = connector.session.get.call_args
-        params = call_kwargs.kwargs.get("params") or call_kwargs[1].get("params")
-        assert params["content-type"] == 3663
-        assert params["page"] == 5
-        assert params["orderby"] == "id"
-        assert params["order"] == "asc"
-
-
-class TestRenderWithRetry:
-    def test_success_first_try(self, connector):
-        connector._render_pdf = MagicMock(return_value=b"pdf-bytes")
-        result = connector._render_with_retry(MagicMock(), "https://example.com/")
-        assert result == b"pdf-bytes"
-        assert connector._render_pdf.call_count == 1
-
-    def test_retries_on_failure(self, connector):
-        connector._render_pdf = MagicMock(
-            side_effect=[RuntimeError("timeout"), b"pdf-bytes"]
-        )
-        result = connector._render_with_retry(MagicMock(), "https://example.com/")
-        assert result == b"pdf-bytes"
-        assert connector._render_pdf.call_count == 2
-
-    def test_exhausts_retries(self, connector):
-        connector._render_pdf = MagicMock(side_effect=RuntimeError("fail"))
-        result = connector._render_with_retry(MagicMock(), "https://example.com/")
-        assert result is None
-        assert connector._render_pdf.call_count == 3
-
-
-class TestIngestPost:
-    def test_no_url_returns_no_url(self, connector):
-        post = {"id": 1, "title": {"rendered": "X"}}
-        assert connector._ingest_post(MagicMock(), post) == "no_url"
-
-    def test_already_ingested_returns_skipped(self, connector):
-        post = _make_post()
-        connector.helper.api.report.read.return_value = {"id": "existing"}
-        assert connector._ingest_post(MagicMock(), post) == "skipped"
-
-    def test_render_failure_returns_failed(self, connector):
-        post = _make_post()
-        connector.helper.api.report.read.return_value = None
-        connector._render_with_retry = MagicMock(return_value=None)
-        assert connector._ingest_post(MagicMock(), post) == "failed"
-
-    def test_success_returns_created(self, connector):
-        post = _make_post()
-        connector.helper.api.report.read.return_value = None
-        connector._render_with_retry = MagicMock(return_value=b"pdf")
-        connector.helper.api.external_reference.create.return_value = {"id": "ref-1"}
-        connector.helper.api.report.create.return_value = {"id": "report-1"}
-
-        assert connector._ingest_post(MagicMock(), post) == "created"
-        connector.helper.api.report.create.assert_called_once()
-        connector.helper.api.stix_domain_object.add_file.assert_called_once()
-
-    def test_missing_date_uses_ingestion_time(self, connector):
-        post = _make_post(date="")
-        post["modified_gmt"] = ""
-        connector.helper.api.report.read.return_value = None
-        connector._render_with_retry = MagicMock(return_value=b"pdf")
-        connector.helper.api.external_reference.create.return_value = {"id": "ref-1"}
-        connector.helper.api.report.create.return_value = {"id": "report-1"}
-
-        assert connector._ingest_post(MagicMock(), post) == "created"
-        connector.helper.log_warning.assert_called()
-        create_call = connector.helper.api.report.create.call_args
-        published = create_call.kwargs.get("published")
-        assert published is not None
-        assert "+00:00" in published
-
-
-class TestCreateReport:
-    def test_creates_all_graph_objects(self, connector):
-        post = _make_post(title="My Title", excerpt="My desc")
-        connector.helper.api.external_reference.create.return_value = {"id": "ref-1"}
-        connector.helper.api.report.create.return_value = {"id": "report-1"}
-
-        connector._create_report(post, "2026-01-15T12:00:00+00:00", b"pdf")
-
-        connector.helper.api.external_reference.create.assert_called_once()
-        ext_ref_call = connector.helper.api.external_reference.create.call_args
-        assert ext_ref_call.kwargs["source_name"] == "Microsoft Security Research"
-        assert ext_ref_call.kwargs["url"] == post["link"]
-
-        connector.helper.api.report.create.assert_called_once()
-        report_call = connector.helper.api.report.create.call_args
-        assert report_call.kwargs["name"] == "My Title"
-        assert report_call.kwargs["description"] == "My desc"
-        assert report_call.kwargs["confidence"] == 50
-        assert report_call.kwargs["createdBy"] == "test-author-id"
-        assert report_call.kwargs["objectMarking"] == ["test-marking-id"]
-        assert report_call.kwargs["update"] is True
-
-        connector.helper.api.stix_domain_object.add_file.assert_called_once()
-        file_call = connector.helper.api.stix_domain_object.add_file.call_args
-        assert file_call.kwargs["file_name"] == "msft-research-test-post.pdf"
-        assert file_call.kwargs["data"] == b"pdf"
-        assert file_call.kwargs["mime_type"] == "application/pdf"
-
-    def test_falls_back_to_url_as_name(self, connector):
-        post = _make_post(title="")
-        connector.helper.api.external_reference.create.return_value = {"id": "ref-1"}
-        connector.helper.api.report.create.return_value = {"id": "report-1"}
-
-        connector._create_report(post, "2026-01-15T12:00:00+00:00", b"pdf")
-
-        report_call = connector.helper.api.report.create.call_args
-        assert report_call.kwargs["name"] == post["link"]
-
-
-class TestResolveGraphReferences:
-    def test_happy_path(self, connector):
-        connector.helper.api.identity.create.return_value = {"id": "author-1"}
-        connector.helper.api.marking_definition.read.return_value = {"id": "mark-1"}
-        connector._probe_total = MagicMock(return_value=501)
-
-        connector._resolve_graph_references()
-
-        assert connector.author_id == "author-1"
-        assert connector.marking_id == "mark-1"
-        connector.helper.api.vocabulary.create.assert_called_once()
-        connector.helper.log_info.assert_called()
-
-    def test_missing_marking_raises(self, connector):
-        connector.helper.api.identity.create.return_value = {"id": "author-1"}
-        connector.helper.api.marking_definition.read.return_value = None
-
-        with pytest.raises(RuntimeError, match="Could not resolve marking"):
-            connector._resolve_graph_references()
-
-    def test_vocabulary_failure_continues(self, connector):
-        connector.helper.api.identity.create.return_value = {"id": "author-1"}
-        connector.helper.api.marking_definition.read.return_value = {"id": "mark-1"}
-        connector.helper.api.vocabulary.create.side_effect = RuntimeError("conflict")
-        connector._probe_total = MagicMock(return_value=100)
-
-        connector._resolve_graph_references()
-
-        connector.helper.log_warning.assert_called()
-        assert connector.marking_id == "mark-1"
-
-    def test_probe_total_none_logs_error(self, connector):
-        connector.helper.api.identity.create.return_value = {"id": "author-1"}
-        connector.helper.api.marking_definition.read.return_value = {"id": "mark-1"}
-        connector._probe_total = MagicMock(return_value=None)
-
-        connector._resolve_graph_references()
-
-        error_calls = [
-            str(c) for c in connector.helper.log_error.call_args_list
-        ]
-        assert any("unreachable" in c for c in error_calls)
-
-
-class TestProbeTotal:
-    def test_returns_total_from_header(self, connector):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.headers = {"X-WP-Total": "501"}
-        mock_resp.raise_for_status = MagicMock()
-        connector.session.get.return_value = mock_resp
-
-        assert connector._probe_total() == 501
-
-    def test_returns_none_on_network_error(self, connector):
-        connector.session.get.side_effect = ConnectionError()
-        assert connector._probe_total() is None
-
-    def test_returns_zero_on_missing_header(self, connector):
-        mock_resp = MagicMock()
-        mock_resp.headers = {}
-        mock_resp.raise_for_status = MagicMock()
-        connector.session.get.return_value = mock_resp
-
-        assert connector._probe_total() == 0
+def test_title_and_description():
+    assert _post_title({"title": {"rendered": "Storm-0501 &#8211; update"}}) == "Storm-0501 " + chr(0x2013) + " update"
+    assert _post_title({}) == ""
+    assert _post_description({"excerpt": {"rendered": "<p>Short &amp; clear.</p>"}}) == "Short & clear."
+    assert _post_description({}) == ""
+
+
+def test_settings_defaults(conn):
+    assert conn.api_url == f"{BLOG}/wp-json/wp/v2/posts"
+    assert conn.content_type_id == 3663 and conn.per_page == 100
+    assert conn.author_name == "Microsoft Security Research"
+    assert conn.session.headers["User-Agent"] == BROWSER_UA
+
+
+def test_per_page_is_clamped(monkeypatch):
+    monkeypatch.setenv("MICROSOFT_SECURITY_RESEARCH_PER_PAGE", "500")
+    assert MicrosoftSecurityResearchConnector(dry_run=True).per_page == 100
+
+
+# ---------------------------------------------------------------- REST window
+
+def test_fetch_reads_the_window_oldest_first_across_pages(conn):
+    conn.per_page = 2
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(dict(params))
+        return FakeResp(200, {1: [post(1), post(2)], 2: [post(3)]}[params["page"]])
+
+    conn.session.get = fake_get
+    now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
+    items = conn.fetch_items(now=now)
+    assert [p["id"] for p in items] == [1, 2, 3]
+    assert [p["page"] for p in calls] == [1, 2]
+    # 7-day gate window plus one day of margin.
+    assert calls[0]["after"] == "2026-11-27T12:00:00"
+    assert calls[0]["content-type"] == 3663
+    assert calls[0]["orderby"] == "date" and calls[0]["order"] == "asc"
+    assert "content" in calls[0]["_fields"].split(",")
+
+
+def test_fetch_failures(conn):
+    conn.per_page = 1
+    for resp in (FakeResp(500), FakeResp(200, {"not": "a list"}), FakeResp(200, bad_json=True)):
+        conn.session.get = lambda url, params=None, timeout=None, r=resp: r
+        assert conn.fetch_items() is None
+
+    def boom(url, params=None, timeout=None):
+        raise ConnectionError("down")
+
+    conn.session.get = boom
+    assert conn.fetch_items() is None
+    conn.session.get = lambda url, params=None, timeout=None: (
+        FakeResp(200, [post(1)]) if params["page"] == 1 else FakeResp(503))
+    assert [p["id"] for p in conn.fetch_items()] == [1]
+
+
+def test_past_last_page_400_is_empty(conn):
+    conn.per_page = 1
+    conn.session.get = lambda url, params=None, timeout=None: (
+        FakeResp(200, [post(1)]) if params["page"] == 1 else FakeResp(400))
+    assert [p["id"] for p in conn.fetch_items()] == [1]
+
+
+def test_startup_check_logs_total(conn, capsys):
+    conn.session.get = lambda url, params=None, timeout=None: FakeResp(200, [{"id": 1}], total=524)
+    conn.startup_check()
+    assert "524 research posts" in capsys.readouterr().out
+    conn.session.get = lambda url, params=None, timeout=None: FakeResp(503)
+    conn.startup_check()
+    assert "unreachable at startup" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- article
+
+def test_article_fields(conn):
+    a = conn.build_article(post(7))
+    assert a["url"] == f"{BLOG}/2026/12/01/post-7/" and a["title"] == "Unpacking an attack chain"
+    assert a["summary"] == "A test & more." and a["published"].endswith("+00:00")
+    assert a["text"].startswith("Threat actors abused") and a["html"] == ""
+    assert a["selectors"] == CONTENT_SELECTORS and a["strip"] == STRIP_SELECTORS
+    assert a["headers"] == {"User-Agent": BROWSER_UA}
+    # An empty title falls back to the URL.
+    assert conn.build_article(post(8, title=""))["title"] == f"{BLOG}/2026/12/01/post-8/"
+
+
+def test_skip_reasons(conn):
+    assert conn.skip_reason(post(1)) is None
+    assert conn.skip_reason(post(2, age_days=30)).startswith("stale")
+    undated = post(3)
+    undated["date_gmt"] = undated["modified_gmt"] = ""
+    assert conn.skip_reason(undated) == "undated"
+    nolink = post(4)
+    nolink["link"] = ""
+    assert conn.skip_reason(nolink) == "no url"
+
+
+# ---------------------------------------------------------------- one run
+
+def test_run_writes_new_post_with_live_render(conn):
+    from microservices.test_report_connector import FakeHelper, FakeQueue
+    conn.helper = FakeHelper()
+    conn.author_id, conn.marking_id = "author-1", "tlp-clear"
+    conn.queue = FakeQueue()
+    present = post(2)
+    conn.helper.existing.add(report_id(present["link"]))
+    attach = []
+    items = [post(1), present, post(3, age_days=30)]
+    with patch.object(conn, "fetch_items", return_value=items), \
+         patch.object(kit, "render_live_pdf", return_value=b"%PDF") as live, \
+         patch.object(kit, "render_html_pdf") as html_render, \
+         patch.object(kit, "attach_pdf", side_effect=lambda *a: attach.append(a)):
+        counts = conn.process()
+    assert conn.RENDER_MODE == "url"
+    assert counts["created"] == 1 and counts["present"] == 1 and counts["skipped"] == 1
+    html_render.assert_not_called()
+    assert live.call_count == 1
+    assert live.call_args.args[0] == f"{BLOG}/2026/12/01/post-1/"
+    assert live.call_args.args[2] == "Microsoft Security Research"
+    assert live.call_args.kwargs["selectors"] == CONTENT_SELECTORS
+    assert live.call_args.kwargs["strip"] == STRIP_SELECTORS
+    assert live.call_args.kwargs["headers"] == {"User-Agent": BROWSER_UA}
+    rep = conn.helper.created[0]
+    assert rep["stix_id"] == report_id(f"{BLOG}/2026/12/01/post-1/")
+    assert rep["name"] == "Unpacking an attack chain" and rep["description"] == "A test & more."
+    assert rep["report_types"] == ["open-source-reporting"] and rep["update"] is False
+    assert rep["createdBy"] == "author-1" and rep["objectMarking"] == ["tlp-clear"]
+    assert attach[0][2] == "msft-research-post-1.pdf" and attach[0][4] == "tlp-clear"
+    assert conn.queue.added[0] == rep["stix_id"]

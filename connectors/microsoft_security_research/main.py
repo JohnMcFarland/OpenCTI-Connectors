@@ -1,56 +1,33 @@
 """
 Microsoft Security Research OpenCTI connector.
 
-Purpose
--------
 External-import connector that ingests research articles from the Microsoft
 Security Blog (https://www.microsoft.com/en-us/security/blog/content-type/research/)
-and creates one OpenCTI Report container per article, with the source page
-attached as a full-fidelity PDF.
+as OpenCTI Reports, one per post, each with a PDF of the live article page
+attached.
 
-Collection model
-----------------
-The Microsoft Security Blog runs on WordPress 6.x. The WP REST API is open and
-unrestricted (no WAF gating, no API key). Research articles are identified by
-the custom taxonomy ``content-type`` with term id 3663 ("Research", ~501 posts
-as of September 2026, dating back to 2006).
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-Enumeration walks the filtered posts in ascending post-id order
-(orderby=id&order=asc) behind a persisted positional {page, index} cursor held
-in OpenCTI connector state. Ascending id ordering is used rather than date: post
-ids are monotonic and yield a perfectly stable sort (no ties), whereas two posts
-can share a timestamp. New posts always receive the highest ids and land on the
-last page, so one uniform code path covers both backfill and steady state.
+- Source: the WordPress REST API (/wp-json/wp/v2/posts), open and without an
+  API key. Research posts are the ones tagged with the custom taxonomy
+  "content-type" term 3663 ("Research"), filtered server-side.
+- Window: each poll reads only the research posts published inside the
+  freshness window (CONNECTOR_MAX_AGE_DAYS, plus one day of margin for the
+  site's local-time "after" filter), oldest first, up to
+  MICROSOFT_SECURITY_RESEARCH_PER_PAGE per request with CONNECTOR_REQUEST_DELAY
+  seconds between requests. Older posts could never be written (the gate
+  rejects them), so no cursor is kept; the Report id check makes re-reading
+  the window safe.
+- Per post: title, excerpt (description), publication date (date_gmt, else
+  modified_gmt) and link come from the REST payload; the article body
+  (content.rendered) is read as plain text for the report-type classifier.
+- PDF: the shared pdf-renderer loads and prints the live article page
+  (RENDER_MODE "url"), keeping the post body (.entry-content) and dropping
+  the in-article table of contents.
 
-Per-post title, excerpt (description), publication date, and link are read
-directly from the REST payload. Playwright navigates to the article URL and
-prints the rendered page to PDF: enumeration never goes through Playwright.
-
-Deduplication and crash-safety
-------------------------------
-Dedup keys on a deterministic Report STIX id derived from the article URL
-(uuid5 over the URL). Before rendering, the connector checks report.read(id)
-and skips if the Report already exists. For a new post it creates the External
-Reference (upsert-safe), then the Report (with the deterministic stix_id), then
-attaches the PDF. The graph lookup is the correctness backstop; the {page, index}
-cursor is the efficiency layer.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain Objects,
-no Observables, no Relationships, no Labels. Named-entity / IOC extraction is a
-separate, out-of-scope downstream phase.
-
-Key decisions
--------------
-- Container type: Report (external intelligence).
-- TLP: CLEAR (free, publicly published source).
-- Author: "Microsoft Security Research" Organization identity.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: 50 (Medium band).
-- PDF renderer: Playwright (full-fidelity live-page print).
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
 import html
@@ -58,51 +35,61 @@ import os
 import re
 import sys
 import time
-import uuid
-from datetime import datetime, timezone
-from urllib.parse import urlparse
+from datetime import datetime, timedelta, timezone
 
 import requests
-import yaml
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_page_to_pdf
+from microservices.report_connector import Article, ReportConnector  # noqa: E402
 
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
+# Browser-like User-Agent for the REST client and the live page load (the
+# origin refuses some non-browser clients).
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+MAX_PER_PAGE = 100              # WordPress REST cap
+MIN_VALID_YEAR = 2000           # older dates are placeholders, treated as undated
+WINDOW_MARGIN_DAYS = 1          # "after" is in site-local time; the gate decides exactly
+REST_FIELDS = "id,date_gmt,modified_gmt,link,title,excerpt,content"
 
-MAX_PER_PAGE = 100
+# pdf-renderer selectors for the live page: the post body first, then the
+# page's main region as a fallback. The table of contents is navigation only.
+CONTENT_SELECTORS = [".entry-content", "main"]
+STRIP_SELECTORS = [".table-of-contents-block"]
 
-BROWSER_RECYCLE_EVERY = 50
-
-
-# --------------------------------------------------------------------------- #
-# Pure helpers
-# --------------------------------------------------------------------------- #
 
 def _strip_html(value):
-    """Remove HTML tags, decode entities, and strip surrounding whitespace."""
+    """
+    Input:  a string that may contain tags and entities (or None).
+    Process: remove tags, decode entities, strip surrounding whitespace
+             (the title and description keep their inner spacing as published).
+    Output: plain text.
+    """
     if not value:
         return ""
     return html.unescape(re.sub(r"<[^>]+>", "", value)).strip()
 
 
-def _report_id(link):
-    """Return a deterministic STIX Report id derived from the article URL."""
-    return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, link))
+def _plain_text(value):
+    """
+    Input:  article HTML (or None).
+    Process: replace tags with spaces, decode entities, collapse whitespace.
+    Output: plain text of the article body.
+    """
+    if not value:
+        return ""
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", value)).split())
 
 
 def _published_iso(post):
-    """Extract a UTC ISO-8601 publication timestamp from a WP post dict."""
+    """
+    Input:  a REST post dict.
+    Process: date_gmt, else modified_gmt (both naive UTC); a year below
+             MIN_VALID_YEAR or an unparseable value counts as no date.
+    Output: ISO 8601 string with +00:00, or None.
+    """
     for key in ("date_gmt", "modified_gmt"):
         raw = post.get(key)
         if not raw:
@@ -111,505 +98,187 @@ def _published_iso(post):
             dt = datetime.fromisoformat(raw)
         except (TypeError, ValueError):
             continue
-        if dt.year >= 2000:
-            return dt.replace(tzinfo=timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%S+00:00"
-            )
+        if dt.year >= MIN_VALID_YEAR:
+            return dt.replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
     return None
 
 
-def _slug_from_url(url):
-    """Return the last path segment of a URL, or 'report' for root URLs."""
-    path = urlparse(url).path.strip("/")
-    return path.rsplit("/", 1)[-1] if path else "report"
-
-
 def _post_title(post):
-    """Return the plain-text title from a WP post dict."""
+    """
+    Input:  a REST post dict.
+    Process: plain text of title.rendered.
+    Output: title string ("" when missing).
+    """
     return _strip_html((post.get("title") or {}).get("rendered", ""))
 
 
 def _post_description(post):
-    """Return the plain-text excerpt from a WP post dict."""
+    """
+    Input:  a REST post dict.
+    Process: plain text of excerpt.rendered.
+    Output: description string ("" when missing).
+    """
     return _strip_html((post.get("excerpt") or {}).get("rendered", ""))
 
 
-# --------------------------------------------------------------------------- #
-# Connector
-# --------------------------------------------------------------------------- #
+def _window_days():
+    """
+    Input:  CONNECTOR_MAX_AGE_DAYS (the shared freshness gate's setting).
+    Process: same parsing as the gate: a bad or non-positive value means 7.
+    Output: window length in days.
+    """
+    try:
+        v = int(os.environ.get("CONNECTOR_MAX_AGE_DAYS", 7))
+        return v if v > 0 else 7
+    except ValueError:
+        return 7
 
-class MicrosoftSecurityResearchConnector:
-    """External-import connector that mirrors Microsoft Security Research posts into Reports."""
 
-    def __init__(self):
-        """Load configuration and initialise the HTTP session."""
-        config_file_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )
-        config = {}
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
+class MicrosoftSecurityResearchConnector(ReportConnector):
+    """Mirrors Microsoft Security Blog research posts into Reports (source parts only)."""
 
-        self.helper = OpenCTIConnectorHelper(config)
+    NAME = "Microsoft Security Research"
+    AUTHOR_DESCRIPTION = ("Microsoft's security research division. Publishes threat "
+                          "intelligence, vulnerability research, and defense strategies "
+                          "on the Microsoft Security Blog.")
+    FILE_PREFIX = "msft-research"
+    RENDER_MODE = "url"
+    REFERENCE_DESCRIPTION = "Source article on the Microsoft Security Blog"
+    MAIN_FILE = __file__
 
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings (base URL, research term id, page
+                 size clamped to 1..100); prepare the REST session.
+        Output: None.
+        """
         self.base_url = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_BASE_URL",
-            ["microsoft_security_research", "base_url"],
-            config,
-            default="https://www.microsoft.com/en-us/security/blog",
-        ).rstrip("/")
+            "MICROSOFT_SECURITY_RESEARCH_BASE_URL", ["microsoft_security_research", "base_url"], config,
+            default="https://www.microsoft.com/en-us/security/blog").rstrip("/")
         self.api_url = f"{self.base_url}/wp-json/wp/v2/posts"
-
+        # WordPress custom taxonomy "content-type": term 3663 is "Research".
         self.content_type_id = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_CONTENT_TYPE_ID",
-            ["microsoft_security_research", "content_type_id"],
-            config,
-            isNumber=True,
-            default=3663,
-        )
-
+            "MICROSOFT_SECURITY_RESEARCH_CONTENT_TYPE_ID", ["microsoft_security_research", "content_type_id"],
+            config, isNumber=True, default=3663)
         self.per_page = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_PER_PAGE",
-            ["microsoft_security_research", "per_page"],
-            config,
-            isNumber=True,
-            default=MAX_PER_PAGE,
-        )
+            "MICROSOFT_SECURITY_RESEARCH_PER_PAGE", ["microsoft_security_research", "per_page"], config,
+            isNumber=True, default=MAX_PER_PAGE)
         if self.per_page > MAX_PER_PAGE or self.per_page < 1:
             self.per_page = MAX_PER_PAGE
-
-        self.poll_interval = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_POLL_INTERVAL",
-            ["microsoft_security_research", "poll_interval"],
-            config,
-            isNumber=True,
-            default=86400,
-        )
-
-        self.request_delay = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_REQUEST_DELAY",
-            ["microsoft_security_research", "request_delay"],
-            config,
-            isNumber=True,
-            default=3,
-        )
-
-        self.max_reports = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_MAX_REPORTS",
-            ["microsoft_security_research", "max_reports"],
-            config,
-            isNumber=True,
-            default=0,
-        )
-
-        self.nav_timeout_ms = get_config_variable(
-            "PLAYWRIGHT_NAV_TIMEOUT",
-            ["microsoft_security_research", "playwright_nav_timeout"],
-            config,
-            isNumber=True,
-            default=60000,
-        )
-        self.render_retries = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_RENDER_RETRIES",
-            ["microsoft_security_research", "render_retries"],
-            config,
-            isNumber=True,
-            default=3,
-        )
-
-        self.confidence = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_CONFIDENCE",
-            ["microsoft_security_research", "confidence"],
-            config,
-            isNumber=True,
-            default=50,
-        )
-        self.report_type = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_REPORT_TYPE",
-            ["microsoft_security_research", "report_type"],
-            config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_TLP",
-            ["microsoft_security_research", "tlp"],
-            config,
-            default="TLP:CLEAR",
-        )
-        self.author_name = get_config_variable(
-            "MICROSOFT_SECURITY_RESEARCH_AUTHOR_NAME",
-            ["microsoft_security_research", "author_name"],
-            config,
-            default="Microsoft Security Research",
-        )
-
         self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": BROWSER_UA,
-            "Accept": "application/json, */*",
-        })
-
-        self.author_id = None
-        self.marking_id = None
-
-    def _scope_sig(self):
-        """Return a string fingerprint of the current collection scope."""
-        return str(self.content_type_id)
-
-    def _save_cursor(self, page, index):
-        """Persist the positional cursor to OpenCTI connector state."""
-        self.helper.set_state(
-            {"page": page, "index": index, "scope_sig": self._scope_sig()}
-        )
+        self.session.headers.update({"User-Agent": BROWSER_UA, "Accept": "application/json, */*"})
 
     # ------------------------------------------------------------------ #
-    # Initialisation
+    # REST
     # ------------------------------------------------------------------ #
 
-    def _resolve_graph_references(self):
-        """Create or look up the author identity, marking, and vocabulary."""
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name=self.author_name,
-            description="Microsoft's security research division. Publishes threat "
-                        "intelligence, vulnerability research, and defense strategies "
-                        "on the Microsoft Security Blog.",
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(
-            f"Resolved author identity '{self.author_name}': {self.author_id}"
-        )
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
-        try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(
-                f"Ensured report_type vocabulary value: {self.report_type}"
-            )
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
-
-        total = self._probe_total()
-        if total is None:
-            self.helper.log_error(
-                f"REST endpoint {self.api_url} unreachable at startup; entering poll "
-                f"loop anyway and retrying next cycle."
-            )
-        else:
-            self.helper.log_info(
-                f"REST endpoint reachable: {total} research posts "
-                f"(content-type={self.content_type_id})."
-            )
-
-    def _probe_total(self):
-        """Fetch the X-WP-Total header to count available research posts."""
-        params = {
-            "content-type": self.content_type_id,
-            "per_page": 1,
-            "orderby": "id",
-            "order": "asc",
-            "_fields": "id",
-        }
-        try:
-            resp = self.session.get(self.api_url, params=params, timeout=60)
-            resp.raise_for_status()
-        except Exception:
-            return None
-        try:
-            return int(resp.headers.get("X-WP-Total", "0"))
-        except (TypeError, ValueError):
-            return None
-
-    # ------------------------------------------------------------------ #
-    # REST enumeration
-    # ------------------------------------------------------------------ #
-
-    def _fetch_page(self, page):
-        """Fetch one page of posts from the WP REST API."""
-        params = {
-            "content-type": self.content_type_id,
-            "per_page": self.per_page,
-            "page": page,
-            "orderby": "id",
-            "order": "asc",
-            "_fields": "id,date_gmt,modified_gmt,link,title,excerpt",
-        }
+    def _get(self, params, label):
+        """
+        Input:  REST query params; a label for logs.
+        Process: GET the posts endpoint. HTTP 400 (past the last page) is an
+                 empty list; any other failure, a non-JSON body or a non-list
+                 body is None.
+        Output: (list of post dicts, [] or None; total from X-WP-Total or None).
+        """
         try:
             resp = self.session.get(self.api_url, params=params, timeout=90)
-        except Exception as exc:
-            self.helper.log_error(f"Failed to fetch page {page}: {exc}")
-            return None
+        except Exception as exc:  # noqa: BLE001
+            self.log("error", f"Failed to fetch {label}: {exc}")
+            return None, None
         if resp.status_code == 400:
-            return []
+            return [], 0
         if resp.status_code != 200:
-            self.helper.log_error(
-                f"Page {page} returned HTTP {resp.status_code}; skipping this cycle."
-            )
-            return None
+            self.log("error", f"{label} returned HTTP {resp.status_code}.")
+            return None, None
         try:
             data = resp.json()
         except ValueError as exc:
-            self.helper.log_error(f"Page {page} returned non-JSON body: {exc}")
-            return None
-        return data if isinstance(data, list) else None
+            self.log("error", f"{label} returned a non-JSON body: {exc}")
+            return None, None
+        total = resp.headers.get("X-WP-Total")
+        return (data if isinstance(data, list) else None), (int(total) if total and total.isdigit() else None)
 
-    # ------------------------------------------------------------------ #
-    # PDF rendering (Playwright)
-    # ------------------------------------------------------------------ #
-
-    def _render_with_retry(self, browser, url):
-        """Attempt _render_pdf up to render_retries times with exponential backoff."""
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return render_page_to_pdf(browser, url, connector_name="Microsoft Security Research", nav_timeout_ms=self.nav_timeout_ms)
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"Render attempt {attempt}/{self.render_retries} failed for "
-                    f"{url}: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
-
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    def _create_report(self, post, published, pdf_bytes):
-        """Create the External Reference, Report, and attach the PDF."""
-        url = post.get("link")
-        name = _post_title(post) or url
-        description = _post_description(post)
-        stix_id = _report_id(url)
-
-        external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
-            url=url,
-            description="Source article on the Microsoft Security Blog",
-        )
-
-        _report_types = classify_report(
-            title=name, description=description, content=description or "",
-            source="Microsoft Security Research", source_url=url,
-            default_types=[self.report_type],
-        )
-
-        report = self.helper.api.report.create(
-            stix_id=stix_id,
-            name=name,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
-
-        file_name = f"msft-research-{_slug_from_url(url)}.pdf"
-        self.helper.api.stix_domain_object.add_file(
-            id=report["id"],
-            file_name=file_name,
-            data=pdf_bytes,
-            mime_type="application/pdf",
-        )
-        self.helper.log_info(f"Created Report for {url} ({name[:80]})")
-
-    # ------------------------------------------------------------------ #
-    # Per-post ingestion
-    # ------------------------------------------------------------------ #
-
-    def _ingest_post(self, browser, post):
-        """Attempt to ingest a single post.
-
-        Returns:
-            str: "created", "skipped", "failed", or "no_url".
-                 Only "created" means a Playwright render was used.
+    def fetch_items(self, now=None):
         """
-        url = post.get("link")
-        if not url:
-            return "no_url"
-
-        if self.helper.api.report.read(id=_report_id(url)) is not None:
-            return "skipped"
-
-        pdf_bytes = self._render_with_retry(browser, url)
-        if pdf_bytes is None:
-            self.helper.log_warning(
-                f"Skipping {url}: render failed after retries."
-            )
-            return "failed"
-
-        published = _published_iso(post)
-        if not published:
-            published = datetime.now(timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%S+00:00"
-            )
-            self.helper.log_warning(
-                f"No usable date for {url}; using ingestion time."
-            )
-
-        self._create_report(post, published, pdf_bytes)
-        return "created"
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        """Run one full enumeration cycle over all pages of research posts."""
-        from playwright.sync_api import sync_playwright
-
-        state = self.helper.get_state() or {}
-        current_sig = self._scope_sig()
-        stored_sig = state.get("scope_sig")
-        if stored_sig is not None and stored_sig != current_sig:
-            self.helper.log_warning(
-                f"Collection scope changed; resetting cursor to page 1. "
-                f"old={stored_sig!r} new={current_sig!r}."
-            )
-            state = {}
-        cursor_page = max(1, int(state.get("page", 1)))
-        cursor_index = max(0, int(state.get("index", 0)))
-
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "Microsoft Security Research enumeration run"
-        )
-        self.helper.log_info(
-            f"Resuming at page={cursor_page}, index={cursor_index} "
-            f"(per_page={self.per_page}, content-type={self.content_type_id})."
-        )
-
-        processed = 0
-        skipped = 0
-        failed = 0
-        stop = False
-
-        try:
-            with sync_playwright() as pw:
-                browser = pw.chromium.launch(
-                    args=["--no-sandbox", "--disable-dev-shm-usage"]
-                )
-                renders_since_recycle = 0
-                try:
-                    page_num = cursor_page
-                    while not stop:
-                        posts = self._fetch_page(page_num)
-                        if posts is None:
-                            self.helper.log_warning(
-                                f"Page {page_num} fetch failed; ending cycle, "
-                                f"cursor preserved."
-                            )
-                            break
-                        if not posts:
-                            self._save_cursor(page_num, 0)
-                            self.helper.log_info(
-                                f"Caught up at page {page_num}; nothing new."
-                            )
-                            break
-
-                        start = cursor_index if page_num == cursor_page else 0
-                        self.helper.log_info(
-                            f"Page {page_num}: {len(posts)} posts; "
-                            f"starting at index {start}."
-                        )
-
-                        for idx in range(start, len(posts)):
-                            if self.max_reports and processed >= self.max_reports:
-                                self.helper.log_info(
-                                    f"Reached max_reports={self.max_reports}; "
-                                    f"stopping run."
-                                )
-                                stop = True
-                                break
-
-                            if renders_since_recycle >= BROWSER_RECYCLE_EVERY:
-                                browser.close()
-                                browser = pw.chromium.launch(
-                                    args=["--no-sandbox",
-                                          "--disable-dev-shm-usage"]
-                                )
-                                renders_since_recycle = 0
-
-                            outcome = self._ingest_post(browser, posts[idx])
-
-                            if outcome == "created":
-                                processed += 1
-                                renders_since_recycle += 1
-                                time.sleep(self.request_delay)
-                            elif outcome == "skipped":
-                                skipped += 1
-                            elif outcome == "failed":
-                                failed += 1
-
-                            self._save_cursor(page_num, idx + 1)
-
-                        if stop:
-                            break
-
-                        if len(posts) < self.per_page:
-                            self._save_cursor(page_num, len(posts))
-                            break
-
-                        page_num += 1
-                        cursor_index = 0
-                        self._save_cursor(page_num, 0)
-                        time.sleep(self.request_delay)
-                finally:
-                    browser.close()
-
-            message = (
-                f"Run complete: {processed} created, {skipped} already present, "
-                f"{failed} failed (render)."
-            )
-            self.helper.api.work.to_processed(work_id, message)
-            self.helper.log_info(message)
-        except Exception as exc:
-            self.helper.log_error(f"Error during processing: {exc}")
-            self.helper.api.work.to_processed(work_id, str(exc), in_error=True)
-            raise
-
-    def run(self):
-        """Resolve graph references once, then poll forever."""
-        self._resolve_graph_references()
-        self.helper.log_info("Microsoft Security Research connector started.")
+        Input:  now (for tests).
+        Process: read every research post published inside the freshness
+                 window (plus margin), oldest first, one page per request
+                 with request_delay between requests. A failure on the first
+                 page fails the fetch; a later failure keeps the pages
+                 already read.
+        Output: list of post dicts, or None when nothing could be read.
+        """
+        start = (now or datetime.now(timezone.utc)) - timedelta(days=_window_days() + WINDOW_MARGIN_DAYS)
+        after = start.strftime("%Y-%m-%dT%H:%M:%S")
+        posts, page = [], 1
         while True:
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-            time.sleep(self.poll_interval)
+            params = {"content-type": self.content_type_id, "per_page": self.per_page, "page": page,
+                      "after": after, "orderby": "date", "order": "asc", "_fields": REST_FIELDS}
+            batch, _total = self._get(params, f"page {page}")
+            if batch is None:
+                if page == 1:
+                    return None
+                self.log("warning", f"Page {page} failed; using the {len(posts)} posts already read.")
+                return posts
+            posts.extend(batch)
+            if len(batch) < self.per_page:
+                return posts
+            page += 1
+            time.sleep(self.request_delay)
+
+    # ------------------------------------------------------------------ #
+    # Kit hooks
+    # ------------------------------------------------------------------ #
+
+    def item_url(self, item):
+        """Input: a REST post. Output: its link ("" when missing)."""
+        return item.get("link") or ""
+
+    def item_published(self, item):
+        """Input: a REST post. Output: ISO 8601 date, or None."""
+        return _published_iso(item)
+
+    def build_article(self, item):
+        """
+        Input:  a REST post.
+        Process: title (the URL when empty), excerpt as the description,
+                 body text for the classifier, and the pdf-renderer settings
+                 for the live page.
+        Output: Article.
+        """
+        url = item.get("link") or ""
+        return Article(
+            url=url,
+            title=_post_title(item) or url,
+            published=_published_iso(item),
+            summary=_post_description(item),
+            html="",
+            text=_plain_text((item.get("content") or {}).get("rendered", "")),
+            selectors=CONTENT_SELECTORS,
+            strip=STRIP_SELECTORS,
+            headers={"User-Agent": BROWSER_UA},
+        )
+
+    def startup_check(self):
+        """
+        Input:  none.
+        Process: read X-WP-Total for the research term (informational,
+                 non-fatal).
+        Output: None.
+        """
+        _posts, total = self._get({"content-type": self.content_type_id, "per_page": 1, "_fields": "id"}, "probe")
+        if total is None:
+            self.log("error", f"REST endpoint {self.api_url} unreachable at startup; retrying next cycle.")
+        else:
+            self.log("info", f"REST endpoint reachable: {total} research posts "
+                             f"(content-type={self.content_type_id}); window {_window_days()} days.")
 
 
 if __name__ == "__main__":
     try:
-        MicrosoftSecurityResearchConnector().run()
-    except Exception as exc:
+        sys.exit(MicrosoftSecurityResearchConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)

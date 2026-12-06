@@ -1,5 +1,13 @@
-FROM mcr.microsoft.com/playwright/python:v1.63.0-noble
+# Microsoft Security Research connector.
+#
+# No browser in this image: the post list comes from the WordPress REST API
+# and the PDF of the live article page is made by the shared pdf-renderer
+# service. The shared microservices/ package (pdf-renderer client, report-type
+# classifier, freshness gate) is volume-mounted read-only at /microservices,
+# the parent of /app, where main.py looks for it. Required.
+FROM python:3.11-slim
 
+# libmagic1: required by python-magic, a pycti dependency. Installed before pip.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libmagic1 \
     && rm -rf /var/lib/apt/lists/*
@@ -7,7 +15,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
-RUN playwright install chromium
-COPY . .
+COPY main.py config.yml ./
 CMD ["python", "main.py"]

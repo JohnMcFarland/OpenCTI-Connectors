@@ -1,5 +1,5 @@
 # Structure-documenting defaults only. Real platform credentials and instance
-# values are supplied by docker-compose.override.yml (env vars), which is never
+# values come from docker-compose.override.yml (env vars), which is never
 # committed. Environment variables take precedence over anything set here.
 opencti:
   url: ''
@@ -10,15 +10,18 @@ connector:
   name: 'Microsoft Security Research'
   scope: 'microsoft_security_research'
   log_level: 'info'
-microsoft_security_research:
-  base_url: 'https://www.microsoft.com/en-us/security/blog'
-  content_type_id: 3663
+report:                       # connector kit settings (same keys in every kit connector)
   poll_interval: 86400
   request_delay: 3
   max_reports: 0
-  render_retries: 3
-  playwright_nav_timeout: 60000
+  render_timeout: 120
   confidence: 50
-  report_type: 'open-source-reporting'
+  type_default: 'open-source-reporting'
   tlp: 'TLP:CLEAR'
   author_name: 'Microsoft Security Research'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+microsoft_security_research:
+  base_url: 'https://www.microsoft.com/en-us/security/blog'
+  content_type_id: 3663       # WordPress "content-type" term id for "Research"
+  per_page: 100               # posts per REST request (1..100)
