@@ -5,95 +5,67 @@ Purpose
 -------
 External-import connector that ingests articles from
 https://www.hellenicshippingnews.com as container-only OpenCTI Reports, one per
-post, with the live source page attached as a full-fidelity PDF.
+post, each with a PDF of the article attached.
 
-Collection model (category-filtered WordPress REST backfill + steady state)
----------------------------------------------------------------------------
-Hellenic Shipping News is a WordPress site (single post type `post`). Unlike the
-Jamestown origin, this origin leaves the structured surfaces open to a browser-UA
-client: the WordPress REST API (/wp-json/wp/v2/posts), the RSS feed, and the XML
-sitemap all return HTTP 200. The REST API is therefore the enumeration surface,
-because it supports server-side category filtering and stable ordering.
+Collection model
+----------------
+Hellenic Shipping News is a WordPress site. The WordPress REST API
+(/wp-json/wp/v2/posts) is the only surface the connector reads: it supports
+server-side category filtering, stable ordering, and returns each post's title,
+excerpt, dates, link and full article HTML (content.rendered) in one request
+per 100 posts. The live page is never loaded.
 
-The full corpus is ~94k posts, the bulk of which are routine daily/weekly
-market-data tickers (currency ratings, bunker prices, index quotes) with no
-intelligence value. Collection is deliberately SCOPED to a fixed category
-allowlist (HSN_CATEGORIES), server-side filtered via the REST `categories`
-parameter. The default allowlist is the security/legal/risk and
-geopolitics/energy/economy tiers (~30k posts); the high-volume shipping-operations
-and Greek-market tiers and all pure market-data ticker categories are excluded.
+Collection is scoped to a category allowlist (HSN_CATEGORIES), filtered
+server-side. Recurring machine-generated data series that share categories
+with real articles are dropped client-side by title (HSN_TITLE_EXCLUDE).
 
-Enumeration walks the filtered posts in ascending post-id order
-(orderby=id&order=asc) behind a persisted positional {page, index} cursor held in
-OpenCTI connector state. Ascending id is used, not date: ~thousands of legacy posts
-carry a broken placeholder publication date (year -0001) that a date cursor cannot
-disambiguate, whereas post ids are monotonic and stable. New posts always receive
-the highest ids and land on the last page, so a positional cursor walked from page 1
-is stable for the historical backfill and, once it reaches the tail, naturally picks
-up freshly-appended posts on each subsequent poll. One uniform code path covers both
-backfill and steady state (mirrors the ScienceDaily connector).
+Enumeration walks the filtered posts in ascending post-id order behind a
+persisted positional {page, index} cursor held in OpenCTI connector state. Post
+ids are monotonic and stable (some legacy posts carry a broken -0001 date, so
+a date cursor cannot be used). New posts receive the highest ids and land on
+the last page, so the cursor rests on the tail and picks them up on each poll.
+HSN_BACKFILL_START_DATE optionally bounds the set with the WordPress `after`
+filter; the category allowlist and the floor are fingerprinted into the state,
+and a change resets the cursor to page 1 (Report-id dedup makes that safe).
+A shared freshness gate (CONNECTOR_MAX_AGE_DAYS) skips posts older than the
+configured age and undated posts.
 
-How far back the backfill reaches is bounded by HSN_BACKFILL_START_DATE: when set,
-it is passed as the WordPress `after` filter so the origin returns only posts
-published on/after that date (which also excludes the -0001 placeholder posts). It
-must be an absolute date (e.g. 2023-07-19 for a two-year backfill at deployment),
-NOT a relative window: the positional id cursor is only stable if the filtered set
-is stable across restarts, so a drifting floor would silently mis-position it. Empty
-means the full filtered corpus. The scope (category allowlist + floor) is fingerprinted
-into connector state; changing it resets the cursor to page 1 rather than
-mis-positioning it, and graph dedup makes the re-scan safe.
+PDF
+---
+Each article's HTML is sent to the shared pdf-renderer service
+(POST /render/html, PDF_RENDERER_URL). When a post has too little body text
+(under MIN_BODY_CHARS), the PDF is built from the title and excerpt with a
+note that the body was not available. A renderer outage leaves the post for the
+next poll (the cursor does not move past it). The file is marked TLP:CLEAR.
 
-Per-post title, excerpt (description), publication date, link, and category ids are
-read directly from the REST payload. Playwright is used purely to render the article
-page to PDF: enumeration never goes through Playwright.
+Report type
+-----------
+Reports are written with HSN_REPORT_TYPE. When CRUCIBLE_COLLECTOR_URL is set, a
+background worker (classify_queue.py) asks the classifier service for the type
+using the article text and replaces report_types when it answers. The poll
+never waits on the classifier.
 
-Publication date comes from the post's date_gmt (falling back to modified_gmt),
-parsed as UTC. A post whose only available dates are the broken -0001 placeholder is
-dated to ingestion time with a warning rather than dropped, because these are real
-in-scope articles with a CMS date defect and no other date signal.
+Dedup and crash-safety
+----------------------
+The Report STIX id is uuid5 over the article URL. Before rendering, the
+connector checks report.read(id) and skips existing Reports, so every write is
+idempotent and a crash anywhere leaves the post "not done" for the next poll.
 
-Deduplication and crash-safety
-------------------------------
-Dedup keys on a deterministic Report STIX id derived from the article URL
-(uuid5 over the URL). Before rendering, the connector checks report.read(id) and
-skips if the Report already exists. For a new post it creates the External Reference
-(upsert-safe), then the Report (with the deterministic stix_id), then attaches the
-PDF. Because the existence check keys on the Report id (not on the External
-Reference), every sub-write is idempotent and a crash anywhere leaves the post still
-"not done"; the next poll re-enters and completes it. The graph lookup is the
-correctness backstop (idempotent even if the cursor state is lost); the {page, index}
-cursor is the efficiency layer that avoids re-reading the whole corpus every poll.
+Container-only: Reports, their External Reference and file; no Domain Objects,
+Observables, Relationships or Labels.
 
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain Objects, no
-Observables, no Relationships, no Labels. Named-entity / IOC extraction is a
-separate, out-of-scope downstream phase. Keeping this connector container-only makes
-it purely additive and prevents it from acting as a graph-contamination vector.
+Dry run: HSN_DRY_RUN=true (or `python main.py --dry-run`) reads the newest
+in-scope posts and prints what would be written. Nothing is sent to OpenCTI,
+nothing is rendered, the state is not touched and the classifier is not called.
 
-Politeness: the site's robots.txt requests Crawl-Delay: 30 and signals reference use
-as permitted. The connector runs under a plain browser User-Agent for reference-use
-ingestion and defaults HSN_REQUEST_DELAY to 30 seconds to honor the crawl delay.
-
-Key decisions (see CONNECTOR_SCOPE.md)
---------------------------------------
-- Container type: Report (external intelligence). Never Incident Response.
-- TLP: CLEAR (free, publicly published source).
-- Author: the single "Hellenic Shipping News" Organization identity. Never the
-  connector account.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: a single blanket value (Medium band: secondary trade-news aggregation).
-- Category ids drive server-side filtering only; they are NOT bound to Reports,
-  Labels, or the External Reference.
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack. ASCII only.
 """
 
+import html
 import os
 import re
 import sys
 import time
-import html
 import uuid
 from datetime import datetime, timezone
 
@@ -101,24 +73,27 @@ import requests
 import yaml
 from pycti import OpenCTIConnectorHelper, get_config_variable
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_page_to_pdf
-from microservices.freshness import is_fresh  # CRUCIBLE-FRESHNESS-V1
+HERE = os.path.dirname(os.path.abspath(__file__))
+# microservices/ is mounted at /microservices in the container (the parent of
+# /app) and sits next to this folder in the repo.
+sys.path.insert(0, os.path.join(HERE, ".."))
+from microservices.freshness import is_fresh  # noqa: E402
+from microservices.make_pdf import (  # noqa: E402
+    ContentUnavailable,
+    RendererUnavailable,
+    attach_pdf,
+    render_html_pdf,
+)
 
-# Playwright is imported lazily inside the renderer so a syntax/import check of
-# this module does not require the browser stack to be present.
+from classify_queue import ClassifyQueue, ClassifyWorker, can_update  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
 
-# Browser User-Agent for BOTH the REST client and the Playwright context. A
-# realistic UA keeps enumeration and rendering consistent and avoids UA gating
-# (the origin is Cloudflare-fronted). This is deliberately NOT ClaudeBot: the
-# connector performs reference-use ingestion, the one use the site's robots.txt
-# content-signal permits.
+# Browser User-Agent for the REST client (the origin is Cloudflare-fronted and
+# answers browser clients).
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -127,59 +102,189 @@ BROWSER_UA = (
 # WordPress REST caps per_page at 100.
 MAX_PER_PAGE = 100
 
-# Recycle the Chromium browser after this many renders to cap memory growth on a
-# host that co-locates Elasticsearch.
-BROWSER_RECYCLE_EVERY = 50
-
-# Earliest plausible real publication year. Anything below this (notably the
-# WordPress -0001 placeholder date defect) is treated as "no usable date".
+# Earliest plausible real publication year; the WordPress -0001 placeholder
+# date and anything before this count as "no usable date".
 MIN_VALID_YEAR = 1990
 
+# Below this much article text the PDF is built from title + excerpt instead.
+MIN_BODY_CHARS = 200
 
-def _strip_html(value: str) -> str:
-    """Strip tags and decode HTML entities from a text fragment.
+# Description cap (characters).
+MAX_DESCRIPTION_CHARS = 2000
 
-    Args:
-        value: raw string that may contain tags/entities (may be empty/None).
+CONNECTOR_NAME = "Hellenic Shipping News"
+REST_FIELDS = "id,date_gmt,modified_gmt,link,title,excerpt,content,categories"
 
-    Returns:
-        Plain text, tags removed and entities decoded.
+URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+# "Source: Platts" as the last line of an aggregated article.
+SOURCE_RE = re.compile(r"Source:\s*([^\r\n]{2,80}?)\s*$", re.IGNORECASE)
+# A publisher name, not a sentence.
+MAX_SOURCE_WORDS = 6
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers (no I/O; unit-tested)
+# --------------------------------------------------------------------------- #
+
+def _strip_html(value):
+    """
+    Input:  raw string that may contain tags/entities (may be empty/None).
+    Process: remove tags, decode entities, collapse whitespace.
+    Output: plain text.
     """
     if not value:
         return ""
-    no_tags = re.sub(r"<[^>]+>", "", value)
-    return html.unescape(no_tags).strip()
+    no_tags = re.sub(r"<[^>]+>", " ", value)
+    return " ".join(html.unescape(no_tags).split())
 
+
+def _strip_urls(text):
+    """
+    Input:  plain text.
+    Process: remove http(s):// and www. URLs (no live links in descriptions),
+             collapse whitespace.
+    Output: text without URLs.
+    """
+    return " ".join(URL_RE.sub("", text or "").split())
+
+
+def _original_source(text):
+    """
+    Input:  the article's plain text.
+    Process: look for a closing "Source: X" in the last 200 characters.
+    Output: the publisher name X (at most MAX_SOURCE_WORDS words), or None.
+    """
+    m = SOURCE_RE.search((text or "")[-200:])
+    if not m:
+        return None
+    # Drop URLs and the empty brackets or separators they leave behind.
+    name = re.sub(r"\(\s*\)", "", _strip_urls(m.group(1)))
+    name = name.strip(" ,;:.-")
+    if name.count("(") > name.count(")"):
+        name = name.rstrip(" (,;:.-")
+    if not name or len(name.split()) > MAX_SOURCE_WORDS:
+        return None
+    return name
+
+
+def _build_description(excerpt, original_source):
+    """
+    Input:  the post excerpt (plain text); the original publisher or None.
+    Process: "Original source: X." first when known, then the excerpt; URLs
+             removed; capped at MAX_DESCRIPTION_CHARS.
+    Output: description string.
+    """
+    parts = []
+    if original_source:
+        parts.append(f"Original source: {original_source}.")
+    body = _strip_urls(excerpt)
+    if body:
+        parts.append(body)
+    return " ".join(parts)[:MAX_DESCRIPTION_CHARS]
+
+
+def _pdf_body(content_html, text, excerpt):
+    """
+    Input:  the article HTML, its plain text, and the excerpt.
+    Process: use the article HTML when it holds at least MIN_BODY_CHARS of
+             text; otherwise build a short body from the excerpt with a note
+             that the article body was not available from the source.
+    Output: (html, short) where short is True for the excerpt fallback.
+    """
+    if len(text or "") >= MIN_BODY_CHARS:
+        return content_html, False
+    body = (f"<p>{html.escape(excerpt or '')}</p>"
+            "<p><em>Article body not available from source.</em></p>")
+    return body, True
+
+
+def _report_id(link):
+    """
+    Input:  article URL.
+    Process: uuid5 over the URL.
+    Output: deterministic Report STIX id (same URL, same id).
+    """
+    return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, link))
+
+
+def _published_iso(post):
+    """
+    Input:  a REST post dict.
+    Process: date_gmt, else modified_gmt (both naive UTC); a year below
+             MIN_VALID_YEAR or an unparseable value (the -0001 placeholder)
+             counts as no date.
+    Output: ISO 8601 string with +00:00, or None.
+    """
+    for key in ("date_gmt", "modified_gmt"):
+        raw = post.get(key)
+        if not raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            continue
+        if dt.year >= MIN_VALID_YEAR:
+            return dt.replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    return None
+
+
+def _post_parts(post):
+    """
+    Input:  a REST post dict.
+    Process: pull title, excerpt, article HTML and article text.
+    Output: dict url, title, excerpt, content_html, text.
+    """
+    url = post.get("link") or ""
+    content_html = (post.get("content") or {}).get("rendered", "") or ""
+    return {
+        "url": url,
+        "title": _strip_html((post.get("title") or {}).get("rendered", "")) or url,
+        "excerpt": _strip_html((post.get("excerpt") or {}).get("rendered", "")),
+        "content_html": content_html,
+        "text": _strip_html(content_html),
+    }
+
+
+def _as_bool(value):
+    """Input: env/config value. Output: True for true/1/yes/on."""
+    return str(value or "").strip().lower() in ("true", "1", "yes", "on")
+
+
+def _load_config():
+    """Input: none. Process: read config.yml next to this file. Output: dict."""
+    path = os.path.join(HERE, "config.yml")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            return yaml.safe_load(fh) or {}
+    return {}
+
+
+# --------------------------------------------------------------------------- #
+# Connector
+# --------------------------------------------------------------------------- #
 
 class HellenicShippingNewsConnector:
     """External-import connector that mirrors Hellenic Shipping News posts into Reports."""
 
-    def __init__(self):
-        """Load configuration, build the OpenCTI helper, and prepare the HTTP
-        client. Fixed graph references are resolved later in run() via
-        _resolve_graph_references().
+    def __init__(self, dry_run=False):
         """
-        config_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yml")
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
-        else:
-            config = {}
+        Input:  dry_run flag (no OpenCTI helper in a dry run).
+        Process: load settings (env, then config.yml, then defaults), build the
+                 OpenCTI helper (not in a dry run) and the REST session.
+        Output: connector instance; graph references are resolved in run().
+        """
+        config = _load_config()
+        self.is_dry_run = dry_run
+        self.helper = None if dry_run else OpenCTIConnectorHelper(config)
 
-        self.helper = OpenCTIConnectorHelper(config)
-
-        # --- Source configuration ------------------------------------------ #
+        # --- Source ------------------------------------------------------- #
         self.base_url = get_config_variable(
             "HSN_BASE_URL", ["hsn", "base_url"], config,
             default="https://www.hellenicshippingnews.com",
         ).rstrip("/")
         self.api_url = f"{self.base_url}/wp-json/wp/v2/posts"
 
-        # Comma-separated WordPress category ids to ingest (server-side OR filter).
-        # Default: security/legal/risk + geopolitics/energy/economy + shipping-ops.
-        # (120 Report/Analysis dropped: verified 100% recurring charter-estimate
-        # tables, no analysis. 122 Dry Bulk Market kept: ~56% Baltic Dry Index
-        # tickers but ~44% substantive dry-bulk/commodity-flow reporting.)
+        # Comma-separated WordPress category ids (server-side OR filter):
         #   27  International Shipping News  101 Commodity News
         #   103 Oil & Companies News        105 Shipbuilding News
         #   107 World Economy News          108 General Energy News
@@ -199,12 +304,7 @@ class HellenicShippingNewsConnector:
         if self.per_page > MAX_PER_PAGE or self.per_page < 1:
             self.per_page = MAX_PER_PAGE
 
-        # Optional backfill floor: only ingest posts published on/after this date
-        # (server-side WordPress `after` filter). Empty = full corpus. For a
-        # two-year backfill, set this to the date two years before deployment
-        # (e.g. 2023-07-19). An ABSOLUTE date is required, not a relative window:
-        # the positional id cursor is only stable if the filtered set is stable
-        # across restarts, so the floor must not drift. Fail-closed on a bad value.
+        # Optional absolute floor (WordPress `after`); empty = no floor.
         self.backfill_after = self._parse_start_date(
             get_config_variable(
                 "HSN_BACKFILL_START_DATE", ["hsn", "backfill_start_date"], config,
@@ -212,23 +312,9 @@ class HellenicShippingNewsConnector:
             )
         )
 
-        # Optional title-exclusion filter: a single case-insensitive regex matched
-        # against each post's title; matches are skipped before render. Empty = off.
-        # This is a CLIENT-SIDE refinement of the category-filtered stream, used to
-        # drop recurring machine-generated "sub reports" that share a category with
-        # substantive posts and so cannot be separated server-side (e.g. the "Baltic
-        # Dry Index ..." daily tickers inside Dry Bulk Market, which carry no
-        # distinguishing tag or sub-category). Because it does not change the set or
-        # ordering of posts the API returns, it does NOT affect the positional cursor
-        # and is deliberately excluded from the scope signature: editing it takes
-        # effect going forward without a cursor reset. Fail-closed on a bad regex.
-        # Default drops the recurring machine-generated data/listing series that
-        # share categories with substantive posts (~2.7/day, ~1k/yr, ~4-5% of
-        # inflow): Baltic Dry Index tickers, GAC port bulletins, Drewry/Intra-Asia
-        # container indices and weekly Container Reports, ENGINE bunker-availability
-        # outlooks, vessel auction (Bidding Announcement) listings, and Fujairah
-        # inventory reports. Editorial recurring series (ING "The Commodities Feed",
-        # "The Week in Alt Fuels", GTT newbuild-order PRs) are intentionally kept.
+        # Case-insensitive title regex; matching posts are skipped. Drops the
+        # recurring machine-generated series (index tickers, port bulletins,
+        # container indices, bunker outlooks, auction listings, inventories).
         self.title_exclude_re = self._compile_title_exclude(
             get_config_variable(
                 "HSN_TITLE_EXCLUDE", ["hsn", "title_exclude"], config,
@@ -240,39 +326,26 @@ class HellenicShippingNewsConnector:
             )
         )
 
-        # Poll interval (seconds) between enumeration runs. Daily is ample: the
-        # backfill resumes from its cursor, and the site adds tens of new in-scope
-        # posts per day.
         self.poll_interval = get_config_variable(
             "HSN_POLL_INTERVAL", ["hsn", "poll_interval"], config,
-            isNumber=True, default=86400,  # 24 hours
+            isNumber=True, default=86400,
         )
-
-        # Politeness delay (seconds) between successive renders. Defaults to 30 to
-        # honor the site's robots.txt Crawl-Delay: 30.
+        # Seconds between REST page requests (the site asks for 30).
         self.request_delay = get_config_variable(
             "HSN_REQUEST_DELAY", ["hsn", "request_delay"], config,
             isNumber=True, default=30,
         )
-
-        # Per-run cap on new Reports. 0 == unlimited. Set small (e.g. 3) for a
-        # bounded test before the full backfill.
+        # New Reports per run; 0 = unlimited (3 for a bounded test).
         self.max_reports = get_config_variable(
             "HSN_MAX_REPORTS", ["hsn", "max_reports"], config,
             isNumber=True, default=0,
         )
+        self.render_timeout = get_config_variable(
+            "HSN_RENDER_TIMEOUT", ["hsn", "render_timeout"], config,
+            isNumber=True, default=120,
+        )
 
-        # --- Render configuration ------------------------------------------ #
-        self.nav_timeout_ms = get_config_variable(
-            "PLAYWRIGHT_NAV_TIMEOUT", ["hsn", "playwright_nav_timeout"], config,
-            isNumber=True, default=60000,
-        )
-        self.render_retries = get_config_variable(
-            "HSN_RENDER_RETRIES", ["hsn", "render_retries"], config,
-            isNumber=True, default=3,
-        )
-        # --- Report field configuration ------------------------------------ #
-        # OpenCTI confidence 0-100. Medium band: secondary trade-news aggregation.
+        # --- Report fields ------------------------------------------------ #
         self.confidence = get_config_variable(
             "HSN_CONFIDENCE", ["hsn", "confidence"], config,
             isNumber=True, default=50,
@@ -282,39 +355,46 @@ class HellenicShippingNewsConnector:
             default="open-source-reporting",
         )
         self.tlp_name = get_config_variable(
-            "HSN_TLP", ["hsn", "tlp"], config,
-            default="TLP:CLEAR",
+            "HSN_TLP", ["hsn", "tlp"], config, default="TLP:CLEAR",
         )
         self.author_name = get_config_variable(
             "HSN_AUTHOR_NAME", ["hsn", "author_name"], config,
-            default="Hellenic Shipping News",
+            default=CONNECTOR_NAME,
         )
 
-        # HTTP session for REST enumeration: browser UA + JSON accept.
+        # --- Async classification ---------------------------------------- #
+        self.classify_retries = max(1, get_config_variable(
+            "HSN_CLASSIFY_RETRIES", ["hsn", "classify_retries"], config,
+            isNumber=True, default=3,
+        ))
+        self.classify_queue_dir = get_config_variable(
+            "HSN_CLASSIFY_QUEUE_DIR", ["hsn", "classify_queue_dir"], config,
+            default="/state/classify-queue",
+        )
+        self.queue = None
+        self.worker = None
+
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": BROWSER_UA,
             "Accept": "application/json, */*",
         })
 
-        # Resolved at startup.
-        self.author_id = None          # author Organization internal UUID
-        self.marking_id = None         # TLP marking internal UUID
+        self.author_id = None
+        self.marking_id = None
+
+    # ------------------------------------------------------------------ #
+    # Settings validation
+    # ------------------------------------------------------------------ #
 
     @staticmethod
     def _parse_start_date(raw):
-        """Validate HSN_BACKFILL_START_DATE and return a WordPress `after` string.
-
-        Accepts an empty value (no floor -> None) or an ISO 8601 date / datetime.
-        A date-only value is anchored to midnight. Fail-closed: a set-but-unparseable
-        value raises, so a typo can never silently widen the backfill to the whole
-        corpus.
-
-        Returns:
-            str: "YYYY-MM-DDTHH:MM:SS" for the WordPress `after` query, or None.
-
-        Raises:
-            RuntimeError: if a non-empty value is not ISO 8601.
+        """
+        Input:  HSN_BACKFILL_START_DATE value.
+        Process: empty -> no floor; else ISO 8601 date/datetime. Fail-closed:
+                 a set-but-unparseable value refuses to start, so a typo can
+                 never widen the scope.
+        Output: "YYYY-MM-DDTHH:MM:SS" for the WordPress `after` query, or None.
         """
         raw = (raw or "").strip()
         if not raw:
@@ -330,16 +410,11 @@ class HellenicShippingNewsConnector:
 
     @staticmethod
     def _compile_title_exclude(raw):
-        """Compile HSN_TITLE_EXCLUDE into a case-insensitive regex, or None.
-
-        Empty value -> None (filter off). Fail-closed: an invalid regex raises so a
-        malformed pattern can never silently pass all titles through unfiltered.
-
-        Returns:
-            re.Pattern or None.
-
-        Raises:
-            RuntimeError: if a non-empty value is not a valid regex.
+        """
+        Input:  HSN_TITLE_EXCLUDE value.
+        Process: empty -> filter off; else compile case-insensitively.
+                 Fail-closed on an invalid regex.
+        Output: re.Pattern or None.
         """
         raw = (raw or "").strip()
         if not raw:
@@ -348,42 +423,37 @@ class HellenicShippingNewsConnector:
             return re.compile(raw, re.IGNORECASE)
         except re.error as exc:
             raise RuntimeError(
-                f"HSN_TITLE_EXCLUDE is not a valid regex ({exc}): {raw!r}. "
-                f"Refusing to start."
+                f"HSN_TITLE_EXCLUDE is not a valid regex ({exc}): {raw!r}. Refusing to start."
             )
 
     def _scope_sig(self):
-        """Signature of the collection scope (category allowlist + backfill floor).
-
-        Persisted alongside the cursor so a scope change invalidates the positional
-        cursor instead of silently mis-positioning it.
-        """
+        """Input: none. Output: the scope fingerprint (categories + floor) kept with the cursor."""
         return f"{self.categories}|{self.backfill_after or ''}"
 
     def _save_cursor(self, page, index):
-        """Persist the positional cursor plus the current scope signature."""
-        self.helper.set_state(
-            {"page": page, "index": index, "scope_sig": self._scope_sig()}
-        )
+        """Input: page, index. Process: persist the cursor and scope fingerprint. Output: None."""
+        self.helper.set_state({"page": page, "index": index, "scope_sig": self._scope_sig()})
+
+    def _log(self, level, msg):
+        """Input: level, message. Process: helper logger, or stdout in a dry run. Output: None."""
+        if self.helper is None:
+            print(f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} {level.upper():7s} {msg}", flush=True)
+            return
+        {"error": self.helper.log_error, "warning": self.helper.log_warning}.get(
+            level, self.helper.log_info)(msg)
 
     # ------------------------------------------------------------------ #
-    # Initialisation
+    # Start-up
     # ------------------------------------------------------------------ #
 
     def _resolve_graph_references(self):
-        """Resolve fixed graph objects, register the vocabulary, and probe the API.
-
-        Resolves internal OpenCTI UUIDs for the author identity and the TLP
-        marking, registers the report_type vocabulary value, logs the resolved
-        category allowlist, and probes the REST endpoint once. The marking
-        resolution is fail-closed (raises); the API probe is NOT fail-closed (a
-        transient blip logs and the connector enters the poll loop anyway).
-
-        Raises:
-            RuntimeError: if the marking cannot be resolved, since Reports must not
-                be created without a resolved marking UUID.
         """
-        # Author: identity.create is upsert-safe (returns existing if present).
+        Input:  none.
+        Process: upsert the author Organization, resolve the TLP marking
+                 (fail-closed), ensure the report_type vocabulary value, log
+                 the category allowlist and probe the REST endpoint (not fatal).
+        Output: None; sets author_id and marking_id.
+        """
         author = self.helper.api.identity.create(
             type="Organization",
             name=self.author_name,
@@ -391,15 +461,12 @@ class HellenicShippingNewsConnector:
                         "Source organization for ingested reports.",
         )
         self.author_id = author["id"]
-        self.helper.log_info(f"Resolved author identity '{self.author_name}': {self.author_id}")
+        self._log("info", f"Resolved author identity '{self.author_name}': {self.author_id}")
 
-        # Marking: read to an internal UUID (TLP markings ship with the platform).
         marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
+            filters={"mode": "and",
+                     "filters": [{"key": "definition", "values": [self.tlp_name]}],
+                     "filterGroups": []}
         )
         if not marking:
             raise RuntimeError(
@@ -407,61 +474,68 @@ class HellenicShippingNewsConnector:
                 f"Reports without a resolved marking UUID."
             )
         self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
+        self._log("info", f"Resolved marking {self.tlp_name}: {self.marking_id}")
 
-        # report_type open-vocabulary registration. Idempotent; harmless failure if
-        # the vocabulary is locked (operator adds it via Settings).
         try:
             self.helper.api.vocabulary.create(
                 name=self.report_type,
                 category="report_types_ov",
                 description="Open-source reporting ingested from public OSINT publishers.",
             )
-            self.helper.log_info(f"Ensured report_type vocabulary value: {self.report_type}")
         except Exception as exc:  # noqa: BLE001 - non-fatal, operator-actionable
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
+            self._log("warning", f"Could not register report_type '{self.report_type}' ({exc}). "
+                                 f"Add it under Settings -> Taxonomies -> Report types if missing.")
 
-        # Log the resolved category allowlist (names) for operator visibility. The
-        # filter is applied server-side; names are informational only.
         self._log_category_allowlist()
-
-        # API probe (non-fatal). Logs reachability and the in-scope post count.
         total = self._probe_total()
         if total is None:
-            self.helper.log_error(
-                f"REST endpoint {self.api_url} unreachable at startup; entering poll "
-                f"loop anyway and retrying next cycle."
-            )
+            self._log("error", f"REST endpoint {self.api_url} unreachable at startup; "
+                               f"entering the poll loop anyway.")
         else:
-            floor = self.backfill_after or "none (full corpus)"
-            self.helper.log_info(
-                f"REST endpoint reachable: {total} in-scope posts "
-                f"(categories={self.categories}, backfill floor={floor})."
-            )
+            self._log("info", f"REST endpoint reachable: {total} in-scope posts "
+                              f"(categories={self.categories}, floor={self.backfill_after or 'none'}).")
+
+    def _start_classify(self):
+        """
+        Input:  none.
+        Process: with CRUCIBLE_COLLECTOR_URL set, open the file queue and start
+                 the one background worker, provided this account may update
+                 Reports; without that right jobs are still queued for later.
+        Output: None; sets queue and worker.
+        """
+        url = os.environ.get("CRUCIBLE_COLLECTOR_URL", "").strip()
+        if not url:
+            self._log("info", "classify: CRUCIBLE_COLLECTOR_URL not set; Reports keep the default type")
+            return
+        self.queue = ClassifyQueue(self.classify_queue_dir, self.report_type, self.classify_retries)
+        try:
+            ok, names = can_update(self.helper.api)
+        except Exception as exc:  # noqa: BLE001
+            ok, names = False, [f"check failed: {type(exc).__name__}: {exc}"]
+        if not ok:
+            self._log("error", "classify: this account cannot update Reports (needs KNOWLEDGE_KNUPDATE); "
+                               f"worker NOT started, jobs stay queued. capabilities={names}")
+            return
+        self.worker = ClassifyWorker(self.queue, self.helper.api, url, self._log, CONNECTOR_NAME)
+        self.worker.start()
+        self._log("info", f"classify: worker started, {len(self.queue.jobs())} job(s) queued")
 
     def _log_category_allowlist(self):
-        """Best-effort: resolve configured category ids to names and log them."""
+        """Input: none. Process: best-effort log of the category names. Output: None."""
         try:
             resp = self.session.get(
                 f"{self.base_url}/wp-json/wp/v2/categories",
-                params={"include": self.categories, "per_page": MAX_PER_PAGE,
-                        "_fields": "id,name,count"},
+                params={"include": self.categories, "per_page": MAX_PER_PAGE, "_fields": "id,name,count"},
                 timeout=30,
             )
             resp.raise_for_status()
-            names = [f"{c.get('name')} (id={c.get('id')}, count={c.get('count')})"
-                     for c in resp.json()]
-            self.helper.log_info(f"Category allowlist: {names}")
-        except Exception as exc:  # noqa: BLE001 - purely informational
-            self.helper.log_warning(
-                f"Could not resolve category names for {self.categories}: {exc}"
-            )
+            names = [f"{c.get('name')} (id={c.get('id')}, count={c.get('count')})" for c in resp.json()]
+            self._log("info", f"Category allowlist: {names}")
+        except Exception as exc:  # noqa: BLE001 - informational only
+            self._log("warning", f"Could not resolve category names for {self.categories}: {exc}")
 
     def _probe_total(self):
-        """Return the total in-scope post count (X-WP-Total), or None on failure."""
+        """Input: none. Output: the in-scope post count (X-WP-Total), or None on failure."""
         params = {"categories": self.categories, "per_page": 1,
                   "orderby": "id", "order": "asc", "_fields": "id"}
         if self.backfill_after:
@@ -469,360 +543,288 @@ class HellenicShippingNewsConnector:
         try:
             resp = self.session.get(self.api_url, params=params, timeout=60)
             resp.raise_for_status()
+            return int(resp.headers.get("X-WP-Total", "0"))
         except Exception:  # noqa: BLE001
             return None
-        try:
-            return int(resp.headers.get("X-WP-Total", "0"))
-        except (TypeError, ValueError):
-            return None
 
     # ------------------------------------------------------------------ #
-    # REST enumeration and helpers
+    # REST enumeration
     # ------------------------------------------------------------------ #
 
-    def _fetch_page(self, page):
-        """Fetch one page of in-scope posts in ascending id order.
-
-        Args:
-            page: 1-based page number.
-
-        Returns:
-            list[dict]: posts on this page (possibly empty if past the last page),
-            or None on a transient/HTTP error (caller retries next cycle from the
-            same cursor). A WordPress HTTP 400 (rest_post_invalid_page_number) is
-            treated as a legitimate end-of-list and returns [].
+    def _get_posts(self, params, label):
         """
-        params = {
-            "categories": self.categories,
-            "per_page": self.per_page,
-            "page": page,
-            "orderby": "id",
-            "order": "asc",
-            "_fields": "id,date_gmt,modified_gmt,link,title,excerpt,categories",
-        }
-        if self.backfill_after:
-            # Server-side floor: exclude posts published before the backfill date
-            # (also excludes the ancient -0001 placeholder-date posts).
-            params["after"] = self.backfill_after
+        Input:  REST query params; a label for logs.
+        Process: GET the posts endpoint. HTTP 400 (past the last page) is an
+                 empty list; any other failure is None (retry next cycle).
+        Output: list of post dicts, [] or None.
+        """
         try:
             resp = self.session.get(self.api_url, params=params, timeout=90)
-        except Exception as exc:  # noqa: BLE001 - cycle retries next poll
-            self.helper.log_error(f"Failed to fetch page {page}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            self._log("error", f"Failed to fetch {label}: {exc}")
             return None
         if resp.status_code == 400:
-            # Past the last page: WordPress returns rest_post_invalid_page_number.
             return []
         if resp.status_code != 200:
-            self.helper.log_error(
-                f"Page {page} returned HTTP {resp.status_code}; skipping this cycle."
-            )
+            self._log("error", f"{label} returned HTTP {resp.status_code}; skipping this cycle.")
             return None
         try:
             data = resp.json()
         except ValueError as exc:
-            self.helper.log_error(f"Page {page} returned non-JSON body: {exc}")
+            self._log("error", f"{label} returned a non-JSON body: {exc}")
             return None
         return data if isinstance(data, list) else None
 
-    @staticmethod
-    def _report_id(link):
-        """Deterministic Report STIX id derived from the article URL.
+    def _fetch_page(self, page):
+        """Input: 1-based page. Output: that page of in-scope posts in ascending id order, [] or None."""
+        params = {"categories": self.categories, "per_page": self.per_page, "page": page,
+                  "orderby": "id", "order": "asc", "_fields": REST_FIELDS}
+        if self.backfill_after:
+            params["after"] = self.backfill_after
+        return self._get_posts(params, f"page {page}")
 
-        Same URL always maps to the same Report id, which makes the existence check
-        and every write idempotent.
+    def _fetch_newest(self, count):
+        """Input: number of posts. Output: the newest in-scope posts (dry run), [] or None."""
+        params = {"categories": self.categories, "per_page": min(count, MAX_PER_PAGE),
+                  "orderby": "date", "order": "desc", "_fields": REST_FIELDS}
+        return self._get_posts(params, "newest posts")
+
+    # ------------------------------------------------------------------ #
+    # Per post
+    # ------------------------------------------------------------------ #
+
+    def _skip_reason(self, post):
         """
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, link))
-
-    @staticmethod
-    def _published_iso(post):
-        """Parse a post's publication timestamp to ISO 8601 UTC.
-
-        Prefers date_gmt, falling back to modified_gmt. Both WordPress GMT fields
-        are naive UTC. Returns None if neither yields a plausible year (the -0001
-        placeholder-date defect raises on fromisoformat and is thus skipped), so the
-        caller can decide the fallback.
-
-        Returns:
-            str ISO 8601 timestamp with +00:00 offset, or None.
+        Input:  a REST post dict.
+        Process: the cheap gates, in order: no link, title exclusion, freshness.
+        Output: None to go ahead, else a short reason ("excluded", "stale ...").
         """
-        for key in ("date_gmt", "modified_gmt"):
-            raw = post.get(key)
-            if not raw:
-                continue
-            try:
-                dt = datetime.fromisoformat(raw)
-            except (TypeError, ValueError):
-                continue
-            if dt.year >= MIN_VALID_YEAR:
-                return dt.replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        if not post.get("link"):
+            return "no link"
+        if self.title_exclude_re is not None:
+            title = _strip_html((post.get("title") or {}).get("rendered", ""))
+            if title and self.title_exclude_re.search(title):
+                return "excluded"
+        fresh, why = is_fresh(_published_iso(post))
+        if not fresh:
+            return why
         return None
 
-    # ------------------------------------------------------------------ #
-    # PDF rendering (Playwright)
-    # ------------------------------------------------------------------ #
-
-    def _render_with_retry(self, browser, url):
-        """Render with bounded exponential backoff.
-
-        Returns:
-            bytes: PDF on success, or None if all retries are exhausted.
+    def _render(self, parts, published):
         """
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return render_page_to_pdf(browser, url, connector_name="Hellenic Shipping News", nav_timeout_ms=self.nav_timeout_ms)
-            except Exception as exc:  # noqa: BLE001 - retried, then skipped
-                self.helper.log_warning(
-                    f"Render attempt {attempt}/{self.render_retries} failed for {url}: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
-
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    def _create_report(self, post, published, pdf_bytes):
-        """Create one Report container for a post and attach its PDF.
-
-        Container-only: no object_refs. The Report carries a deterministic stix_id
-        derived from the article URL so the write is idempotent. Category ids are
-        deliberately NOT written to the Report or the External Reference.
-
-        Args:
-            post: REST post dict.
-            published: ISO 8601 published timestamp (already validated non-None).
-            pdf_bytes: rendered article PDF.
+        Input:  post parts (from _post_parts); ISO published date.
+        Process: choose the PDF body (article or excerpt fallback) and render it
+                 with pdf-renderer /render/html.
+        Output: (pdf_bytes, short). Raises RendererUnavailable / ContentUnavailable.
         """
-        url = post.get("link")
-        name = _strip_html((post.get("title") or {}).get("rendered", "")) or url
-        description = _strip_html((post.get("excerpt") or {}).get("rendered", ""))
-        report_id = self._report_id(url)
+        body, short = _pdf_body(parts["content_html"], parts["text"], parts["excerpt"])
+        pdf = render_html_pdf(
+            body, parts["title"], parts["url"], CONNECTOR_NAME,
+            byline={"publisher": CONNECTOR_NAME, "published": published[:10]},
+            min_chars=0, timeout=self.render_timeout,
+        )
+        return pdf, short
 
+    def _create_report(self, parts, published, pdf_bytes):
+        """
+        Input:  post parts; ISO published date; the article PDF.
+        Process: External Reference, then the Report (deterministic id, default
+                 type, update=False), then the PDF marked TLP:CLEAR, then the
+                 classification job.
+        Output: None.
+        """
+        url = parts["url"]
+        description = _build_description(parts["excerpt"], _original_source(parts["text"]))
+        report_id = _report_id(url)
         external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
-            url=url,
+            source_name=self.author_name, url=url,
             description="Source article on hellenicshippingnews.com",
         )
-
-        _report_types = classify_report(
-            title=name, description=description, content=description or "",
-            source="Hellenic Shipping News", source_url=url,
-            default_types=[self.report_type],
-        )
-
         report = self.helper.api.report.create(
             stix_id=report_id,
-            name=name,
+            name=parts["title"],
             description=description,
             published=published,
-            report_types=_report_types,
+            report_types=[self.report_type],
             confidence=self.confidence,
             createdBy=self.author_id,
             objectMarking=[self.marking_id],
             externalReferences=[external_reference["id"]],
-            update=True,
+            update=False,
         )
-
         slug = url.rstrip("/").rsplit("/", 1)[-1] or "report"
-        file_name = f"hellenic-{slug}.pdf"
-        self.helper.api.stix_domain_object.add_file(
-            id=report["id"],
-            file_name=file_name,
-            data=pdf_bytes,
-            mime_type="application/pdf",
-        )
-        self.helper.log_info(f"Created Report for {url} ({name[:80]})")
+        attach_pdf(self.helper, report["id"], f"hellenic-{slug}.pdf", pdf_bytes, self.marking_id)
+        if self.queue is not None:
+            try:
+                self.queue.enqueue(report_id, url, parts["title"], description, parts["text"])
+            except Exception as exc:  # noqa: BLE001 - never undo the write
+                self._log("warning", f"classify: could not queue {url}: {type(exc).__name__}: {exc}")
+        self._log("info", f"Created Report for {url} ({parts['title'][:80]})")
 
     # ------------------------------------------------------------------ #
     # Run loop
     # ------------------------------------------------------------------ #
 
     def _process(self):
-        """Execute one enumeration-and-ingest pass from the persisted cursor.
-
-        Walks the category-filtered posts in ascending id order starting at the
-        persisted {page, index} cursor, rendering each not-yet-ingested post to a
-        Report+PDF and advancing the cursor one post at a time. A full page
-        (per_page items) advances to the next page; a partial page is the current
-        tail, so the cursor rests on it and the next poll re-reads it to pick up
-        freshly-appended posts. One uniform path covers backfill and steady state.
         """
-        from playwright.sync_api import sync_playwright  # lazy import
-
+        Input:  none (cursor and scope fingerprint from the connector state).
+        Process: walk the filtered posts in ascending id order from the cursor;
+                 for each post: gates, dedup, render, write; the cursor moves
+                 one post at a time. A full page moves to the next page; a
+                 partial page is the tail, where the cursor rests. A renderer
+                 outage ends the cycle without moving past the post.
+        Output: None; one OpenCTI work per run.
+        """
         state = self.helper.get_state() or {}
-        # A scope change (category allowlist or backfill floor) invalidates the
-        # positional id cursor, which is only meaningful relative to a fixed
-        # filtered set. Reset to page 1 rather than silently mis-positioning it;
-        # graph dedup makes the re-scan safe (already-ingested posts are skipped).
         current_sig = self._scope_sig()
         stored_sig = state.get("scope_sig")
         if stored_sig is not None and stored_sig != current_sig:
-            self.helper.log_warning(
-                f"Collection scope changed; resetting cursor to page 1. "
-                f"old={stored_sig!r} new={current_sig!r}. Graph dedup prevents "
-                f"duplicates; already-ingested posts are skipped on the re-scan."
-            )
+            self._log("warning", f"Collection scope changed; resetting cursor to page 1. "
+                                 f"old={stored_sig!r} new={current_sig!r}.")
             state = {}
         cursor_page = max(1, int(state.get("page", 1)))
         cursor_index = max(0, int(state.get("index", 0)))
 
         work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "Hellenic Shipping News enumeration run"
-        )
-        self.helper.log_info(
-            f"Resuming at page={cursor_page}, index={cursor_index} "
-            f"(per_page={self.per_page}, categories={self.categories}, "
-            f"backfill floor={self.backfill_after or 'none'}, "
-            f"title_exclude={self.title_exclude_re.pattern if self.title_exclude_re else 'none'})."
-        )
+            self.helper.connect_id, "Hellenic Shipping News enumeration run")
+        self._log("info", f"Resuming at page={cursor_page}, index={cursor_index}.")
 
-        processed = 0   # new Reports created
-        skipped = 0     # already present in the graph
-        excluded = 0    # dropped by the title-exclusion filter
-        failed = 0      # render failed
+        processed = skipped = excluded = failed = short = 0
         stop = False
+        page_num = cursor_page
+        while not stop:
+            posts = self._fetch_page(page_num)
+            if posts is None:
+                self._log("warning", f"Page {page_num} fetch failed; ending cycle, cursor preserved.")
+                break
+            if not posts:
+                self._save_cursor(page_num, 0)
+                self._log("info", f"Caught up at page {page_num}; nothing new.")
+                break
 
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
-            renders_since_recycle = 0
-            try:
-                page_num = cursor_page
-                while not stop:
-                    posts = self._fetch_page(page_num)
-                    if posts is None:
-                        # Transient error: stop this cycle, keep the cursor, retry
-                        # next poll from the same page.
-                        self.helper.log_warning(
-                            f"Page {page_num} fetch failed; ending cycle, cursor preserved."
-                        )
-                        break
-                    if not posts:
-                        # Past the tail: caught up. Rest here; do not advance the
-                        # page, so the next poll re-checks this page for new posts.
-                        self._save_cursor(page_num, 0)
-                        self.helper.log_info(f"Caught up at page {page_num}; nothing new.")
-                        break
+            start = cursor_index if page_num == cursor_page else 0
+            for idx in range(start, len(posts)):
+                post = posts[idx]
+                reason = self._skip_reason(post)
+                if reason is not None:
+                    excluded += 1
+                    self._save_cursor(page_num, idx + 1)
+                    continue
+                if self.max_reports and processed >= self.max_reports:
+                    self._log("info", f"Reached HSN_MAX_REPORTS={self.max_reports}; stopping run.")
+                    stop = True
+                    break
+                parts = _post_parts(post)
+                if self.helper.api.report.read(id=_report_id(parts["url"])) is not None:
+                    skipped += 1
+                    self._save_cursor(page_num, idx + 1)
+                    continue
+                published = _published_iso(post)  # non-None: the freshness gate passed
+                try:
+                    pdf_bytes, was_short = self._render(parts, published)
+                except RendererUnavailable as exc:
+                    self._log("warning", f"pdf-renderer unavailable ({exc}); ending cycle at "
+                                         f"{parts['url']}, retried next poll.")
+                    stop = True
+                    break
+                except ContentUnavailable as exc:
+                    failed += 1
+                    self._log("warning", f"Skipping {parts['url']}: renderer refused ({exc}).")
+                    self._save_cursor(page_num, idx + 1)
+                    continue
+                if was_short:
+                    short += 1
+                    self._log("warning", f"Short article body for {parts['url']}; PDF built from the excerpt.")
+                self._create_report(parts, published, pdf_bytes)
+                processed += 1
+                self._save_cursor(page_num, idx + 1)
 
-                    start = cursor_index if page_num == cursor_page else 0
-                    self.helper.log_info(
-                        f"Page {page_num}: {len(posts)} posts; starting at index {start}."
-                    )
+            if stop:
+                break
+            if len(posts) < self.per_page:
+                self._save_cursor(page_num, len(posts))
+                break
+            page_num += 1
+            cursor_index = 0
+            self._save_cursor(page_num, 0)
+            time.sleep(self.request_delay)
 
-                    for idx in range(start, len(posts)):
-                        post = posts[idx]
-                        url = post.get("link")
-                        if not url:
-                            self._save_cursor(page_num, idx + 1)
-                            continue
-
-                        # Client-side title-exclusion filter (e.g. Baltic Dry Index
-                        # tickers). Applied before dedup/render so excluded posts
-                        # cost nothing; the cursor still advances past them.
-                        if self.title_exclude_re is not None:
-                            title = _strip_html((post.get("title") or {}).get("rendered", ""))
-                            if title and self.title_exclude_re.search(title):
-                                excluded += 1
-                                self._save_cursor(page_num, idx + 1)
-                                continue
-
-                        if self.max_reports and processed >= self.max_reports:
-                            self.helper.log_info(
-                                f"Reached HSN_MAX_REPORTS={self.max_reports}; stopping run."
-                            )
-                            stop = True
-                            break
-
-                        # CRUCIBLE-FRESHNESS-V1: forward-only gate before dedup and render (undated = skip)
-                        _fresh, _why = is_fresh(self._published_iso(post))
-                        if not _fresh:
-                            excluded += 1
-                            self.helper.log_info(f"Skipping {url}: {_why}")
-                            self._save_cursor(page_num, idx + 1)
-                            continue
-
-                        # Dedup BEFORE rendering, keyed on the deterministic Report id.
-                        if self.helper.api.report.read(id=self._report_id(url)) is not None:
-                            skipped += 1
-                            self._save_cursor(page_num, idx + 1)
-                            continue
-
-                        if renders_since_recycle >= BROWSER_RECYCLE_EVERY:
-                            browser.close()
-                            browser = pw.chromium.launch(
-                                args=["--no-sandbox", "--disable-dev-shm-usage"]
-                            )
-                            renders_since_recycle = 0
-
-                        pdf_bytes = self._render_with_retry(browser, url)
-                        renders_since_recycle += 1
-
-                        if pdf_bytes is None:
-                            failed += 1
-                            self.helper.log_warning(f"Skipping {url}: render failed after retries.")
-                            # Advance past a persistently-failing post so it does not
-                            # block the backfill; it is logged for operator review.
-                            self._save_cursor(page_num, idx + 1)
-                            continue
-
-                        published = self._published_iso(post)
-                        if not published:
-                            # In-scope article with only the -0001 placeholder date:
-                            # date it to ingestion time rather than dropping it.
-                            published = datetime.now(timezone.utc).strftime(
-                                "%Y-%m-%dT%H:%M:%S+00:00"
-                            )
-                            self.helper.log_warning(
-                                f"No usable date_gmt/modified_gmt for {url} "
-                                f"(placeholder-date defect); using ingestion time."
-                            )
-
-                        self._create_report(post, published, pdf_bytes)
-                        processed += 1
-                        self._save_cursor(page_num, idx + 1)
-                        time.sleep(self.request_delay)
-
-                    if stop:
-                        break
-
-                    if len(posts) < self.per_page:
-                        # Partial page == current tail. Rest on it (cursor already at
-                        # its end); next poll re-reads it for freshly-appended posts.
-                        self._save_cursor(page_num, len(posts))
-                        break
-
-                    # Full page consumed: advance to the next page.
-                    page_num += 1
-                    cursor_index = 0
-                    self._save_cursor(page_num, 0)
-                    time.sleep(self.request_delay)  # politeness between page fetches
-            finally:
-                browser.close()
-
-        message = (
-            f"Run complete: {processed} created, {skipped} already present, "
-            f"{excluded} title/freshness-excluded, {failed} failed (render)."
-        )
+        message = (f"Run complete: {processed} created ({short} from excerpt), {skipped} already "
+                   f"present, {excluded} excluded/stale, {failed} refused by renderer.")
         self.helper.api.work.to_processed(work_id, message)
-        self.helper.log_info(message)
+        self._log("info", message)
+
+    def dry_run(self, count=20):
+        """
+        Input:  number of newest posts to look at.
+        Process: read the newest in-scope posts and print, for each, the gate
+                 outcome or what would be written. No OpenCTI, no render, no
+                 state, no classifier.
+        Output: dict outcome -> count.
+        """
+        posts = self._fetch_newest(count)
+        totals = {}
+        for post in posts or []:
+            reason = self._skip_reason(post)
+            parts = _post_parts(post)
+            if reason is not None:
+                outcome = "excluded" if reason in ("excluded", "no link") else "stale"
+                self._log("info", f"SKIP ({reason}) :: {parts['title'][:90]}")
+            else:
+                outcome = "would-write"
+                _body, was_short = _pdf_body(parts["content_html"], parts["text"], parts["excerpt"])
+                src = _original_source(parts["text"])
+                self._log("info", f"WOULD WRITE {_published_iso(post)[:10]} words={len(parts['text'].split())}"
+                                  f"{' SHORT' if was_short else ''} source={src or '-'} :: "
+                                  f"{parts['title'][:90]} :: {parts['url']}")
+            totals[outcome] = totals.get(outcome, 0) + 1
+        self._log("info", "DRY RUN totals: " + ", ".join(f"{k}={v}" for k, v in totals.items()))
+        return totals
 
     def run(self):
-        """Connector entrypoint: resolve references once, then poll forever."""
+        """
+        Input:  none.
+        Process: resolve references, start the classifier worker, then poll
+                 forever; after each run log the classify queue depth.
+        Output: never returns under normal operation.
+        """
         self._resolve_graph_references()
-        self.helper.log_info("Hellenic Shipping News connector started.")
+        self._start_classify()
+        self._log("info", "Hellenic Shipping News connector started.")
         while True:
             try:
                 self._process()
             except Exception as exc:  # noqa: BLE001 - keep the connector alive
-                self.helper.log_error(f"Unhandled error during run: {exc}")
+                self._log("error", f"Unhandled error during run: {exc}")
+            if self.queue is not None:
+                self._log("info", f"classify queue: {len(self.queue.jobs())} pending, "
+                                  f"{self.worker.done_count if self.worker else 0} done since start"
+                                  + ("" if self.worker else " (worker not running)"))
             time.sleep(self.poll_interval)
+
+
+def main():
+    """
+    Input:  argv (--dry-run) and HSN_DRY_RUN.
+    Process: a dry run prints what would be written (once from the command
+             line; once per poll interval in the container); otherwise run.
+    Output: exit code.
+    """
+    if "--dry-run" in sys.argv[1:]:
+        HellenicShippingNewsConnector(dry_run=True).dry_run()
+        return 0
+    if _as_bool(os.environ.get("HSN_DRY_RUN")):
+        conn = HellenicShippingNewsConnector(dry_run=True)
+        while True:
+            conn.dry_run()
+            time.sleep(conn.poll_interval)
+    HellenicShippingNewsConnector().run()
+    return 0
 
 
 if __name__ == "__main__":
     try:
-        HellenicShippingNewsConnector().run()
+        sys.exit(main())
     except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
