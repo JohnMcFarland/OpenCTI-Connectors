@@ -1,0 +1,28 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'The Texas Tribune'
+  scope: 'texas_tribune'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 21600
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
+  confidence: 50
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  author_name: 'The Texas Tribune'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+texas_tribune:
+  base_url: 'https://www.texastribune.org'
+  category_ids: '14'   # WordPress category ids (14 = Immigration)
+  tag_ids: '1779,1780,1812,1838'   # WordPress tag ids (border topics); OR with categories
+  promo_exclude: ''   # regex; empty = built-in default, off = rule off
