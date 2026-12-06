@@ -1,68 +1,32 @@
 """
-Brookings Institution Foreign Policy OpenCTI connector.
+Brookings Institution OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests foreign-policy articles from
-https://www.brookings.edu as container-only OpenCTI Reports, one per
-article, with a WeasyPrint PDF attached per Report.
+External-import connector that ingests articles from https://www.brookings.edu
+as OpenCTI Reports, one per article, each with a PDF of the article attached.
 
-Collection model (WordPress VIP REST API + ascending-id cursor)
----------------------------------------------------------------
-Brookings runs on WordPress VIP with Yoast SEO. The WordPress REST API
-exposes a custom post type ``article`` at /wp-json/wp/v2/article. The
-site carries ~54,488 articles total, but only ~6,636 belong to the
-foreign-policy topic (topic ID 69).
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-Server-side topic filtering is broken (``?topics=69`` is silently
-ignored), so enumeration walks ALL articles in ascending post-id order
-and filters client-side: an article is kept only when ``69`` is present
-in its ``topics`` array.
+- Source: the WordPress REST API custom post type ``article``
+  (/wp-json/wp/v2/article). A lightweight listing pass (``_fields``) reads
+  every article in the freshness window. All topics are kept by default;
+  BROOKINGS_INSTITUTION_TOPIC_IDS (comma-separated topic ids) narrows this
+  client-side, because the site ignores server-side topic filters. Topic ids
+  are read from ``acf.helper_taxonomies.topics``.
+- Each kept article is then re-fetched on its own for the full ACF content.
+  The body is not in ``content.rendered``; it is the HTML of the
+  ``layout_wysiwyg`` blocks in ``acf.page_layout``.
+- Skipped: podcasts, videos, and entries with no ACF body (links to pieces
+  published on other sites carry none).
+- Window: each poll reads only the articles published inside the freshness
+  window (CONNECTOR_MAX_AGE_DAYS), oldest first. Older articles could never
+  be written (the gate rejects them), so no cursor is kept; the Report id
+  check makes re-reading the window safe.
+- Description: the article excerpt when the API exposes one, else the SEO
+  description (yoast_head_json).
 
-Enumeration uses a lightweight listing pass with ``_fields`` to minimise
-bandwidth for the ~88% of articles that will be discarded. Matched
-articles are re-fetched individually for full ACF content.
-
-Article content is NOT in ``content.rendered`` (which is empty). The body
-lives in ``acf.page_layout``: an array of layout blocks where blocks of
-type ``layout_wysiwyg`` carry the HTML in
-``component_wysiwyg.content``.
-
-The cursor is a persisted positional {page, index} held in OpenCTI
-connector state. Ascending id order means the cursor walks from page 1
-and naturally picks up freshly-appended posts on each subsequent poll.
-A sliding-window shift (via WP ``after`` parameter) handles the 100-page
-cap.
-
-Content filtering
------------------
-- Only articles with topic ID 69 (foreign policy) are processed.
-- Articles where ``acf.details.article_parent_type`` is ``podcast`` are
-  skipped.
-
-Deduplication and crash-safety
-------------------------------
-Dedup keys on a deterministic Report STIX id derived from the article
-URL (uuid5 over the URL). Before rendering, the connector checks
-report.read(id) and skips if the Report already exists. Sub-writes are
-idempotent; a crash anywhere leaves the article "not done" and the next
-poll re-enters and completes it.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain
-Objects, no Observables, no Relationships, no Labels. Named-entity / IOC
-extraction is a separate, out-of-scope downstream phase.
-
-Key decisions
--------------
-- Container type: Report (external intelligence).
-- TLP: CLEAR (free, publicly published source).
-- Author: the single "Brookings Institution" Organization identity.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: 50 (Medium band: editorial secondary analysis).
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
 import html as html_mod
@@ -70,675 +34,434 @@ import os
 import re
 import sys
 import time
-import uuid
-from datetime import datetime, timezone
-from urllib.parse import urlparse
+from datetime import datetime, timedelta, timezone
 
 import requests
-import yaml
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
+from microservices.report_connector import (  # noqa: E402
+    MAX_DESCRIPTION_CHARS,
+    Article,
+    ReportConnector,
+)
 
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
+# Browser User-Agent for the REST client (the origin is CDN-fronted).
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-MAX_PER_PAGE = 100
-MAX_WP_PAGES = 100
+MAX_PER_PAGE = 100              # WordPress REST cap
+MIN_VALID_YEAR = 2000           # older dates are treated as placeholders (undated)
 
-MAX_CONTENT_BYTES = 2 * 1024 * 1024  # 2 MB
-MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
+# Fields for the lightweight listing pass: no body, only what the topic and
+# podcast filters need (nested ACF fields are selected individually).
+LISTING_FIELDS = ("id,title,link,date_gmt,modified_gmt,class_list,"
+                  "acf.helper_taxonomies,acf.details.article_parent_type")
+PODCAST_CLASS = "article-type-podcast"   # class_list marker of a podcast entry
+VIDEO_CLASS = "article-type-video"       # class_list marker of a video entry
 
-FOREIGN_POLICY_TOPIC_ID = 69
-
-# Fields for the lightweight listing pass (no ACF content).
-LISTING_FIELDS = "id,title,link,date_gmt,modified_gmt,topics,excerpt"
 
 def _strip_html(value):
-    """Remove HTML tags and unescape entities from a string."""
+    """
+    Input:  a string that may contain tags and entities (or None).
+    Process: remove tags, decode entities, trim (no whitespace collapsing,
+             so titles keep their exact source form).
+    Output: plain text.
+    """
     if not value:
         return ""
     return html_mod.unescape(re.sub(r"<[^>]+>", "", value)).strip()
 
 
-class BrookingsInstitutionConnector:
-    """External-import connector that mirrors Brookings foreign-policy articles into Reports."""
+def _plain_text(value):
+    """
+    Input:  article HTML (or None).
+    Process: replace tags with spaces, decode entities, collapse whitespace.
+    Output: plain text of the article body.
+    """
+    if not value:
+        return ""
+    no_tags = re.sub(r"<[^>]+>", " ", value)
+    return " ".join(html_mod.unescape(no_tags).split())
 
-    def __init__(self):
-        """Initialize connector configuration and HTTP session."""
-        config_file_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )
-        config = {}
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
 
-        self.helper = OpenCTIConnectorHelper(config)
+def _acf(article, key):
+    """
+    Input:  a REST article dict and an ACF group name.
+    Process: read acf[key] defensively (ACF groups can be False or absent).
+    Output: dict ({} when missing or not a dict).
+    """
+    acf = article.get("acf") if isinstance(article.get("acf"), dict) else {}
+    value = acf.get(key)
+    return value if isinstance(value, dict) else {}
 
-        self.base_url = get_config_variable(
-            "BROOKINGS_INSTITUTION_BASE_URL",
-            ["brookings_institution", "base_url"],
-            config,
-            default="https://www.brookings.edu",
-        ).rstrip("/")
-        self.api_url = f"{self.base_url}/wp-json/wp/v2/article"
 
-        self.per_page = get_config_variable(
-            "BROOKINGS_INSTITUTION_PER_PAGE",
-            ["brookings_institution", "per_page"],
-            config,
-            isNumber=True,
-            default=MAX_PER_PAGE,
-        )
-        if self.per_page > MAX_PER_PAGE or self.per_page < 1:
-            self.per_page = MAX_PER_PAGE
-
-        self.poll_interval = get_config_variable(
-            "BROOKINGS_INSTITUTION_POLL_INTERVAL",
-            ["brookings_institution", "poll_interval"],
-            config,
-            isNumber=True,
-            default=86400,
-        )
-
-        self.request_delay = get_config_variable(
-            "BROOKINGS_INSTITUTION_REQUEST_DELAY",
-            ["brookings_institution", "request_delay"],
-            config,
-            isNumber=True,
-            default=2,
-        )
-
-        self.max_reports = get_config_variable(
-            "BROOKINGS_INSTITUTION_MAX_REPORTS",
-            ["brookings_institution", "max_reports"],
-            config,
-            isNumber=True,
-            default=0,
-        )
-
-        self.render_retries = get_config_variable(
-            "BROOKINGS_INSTITUTION_RENDER_RETRIES",
-            ["brookings_institution", "render_retries"],
-            config,
-            isNumber=True,
-            default=3,
-        )
-
-        self.pdf_render_timeout = get_config_variable(
-            "BROOKINGS_INSTITUTION_PDF_RENDER_TIMEOUT",
-            ["brookings_institution", "pdf_render_timeout"],
-            config,
-            isNumber=True,
-            default=120,
-        )
-
-        self.confidence = get_config_variable(
-            "BROOKINGS_INSTITUTION_CONFIDENCE",
-            ["brookings_institution", "confidence"],
-            config,
-            isNumber=True,
-            default=50,
-        )
-        self.report_type = get_config_variable(
-            "BROOKINGS_INSTITUTION_REPORT_TYPE",
-            ["brookings_institution", "report_type"],
-            config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "BROOKINGS_INSTITUTION_TLP",
-            ["brookings_institution", "tlp"],
-            config,
-            default="TLP:CLEAR",
-        )
-        self.author_name = get_config_variable(
-            "BROOKINGS_INSTITUTION_AUTHOR_NAME",
-            ["brookings_institution", "author_name"],
-            config,
-            default="Brookings Institution",
-        )
-
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": BROWSER_UA,
-                "Accept": "application/json, */*",
-            }
-        )
-
-        self.author_id = None
-        self.marking_id = None
-
-    # ------------------------------------------------------------------ #
-    # Cursor helpers
-    # ------------------------------------------------------------------ #
-
-    def _scope_sig(self):
-        """Return the current collection scope signature."""
-        return "all_articles"
-
-    def _save_cursor(self, page, index, window_after=None):
-        """Persist the enumeration cursor to connector state."""
-        self.helper.set_state(
-            {
-                "page": page,
-                "index": index,
-                "window_after": window_after,
-                "scope_sig": self._scope_sig(),
-            }
-        )
-
-    # ------------------------------------------------------------------ #
-    # Initialisation
-    # ------------------------------------------------------------------ #
-
-    def _resolve_graph_references(self):
-        """Resolve or create author identity, marking, and vocabulary."""
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name=self.author_name,
-            description=(
-                "American research group and think tank founded in 1916. "
-                "Source organization for ingested foreign-policy reports."
-            ),
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(
-            f"Resolved author identity '{self.author_name}': {self.author_id}"
-        )
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
-        try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(
-                f"Ensured report_type vocabulary value: {self.report_type}"
-            )
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
-
-        total = self._probe_total()
-        if total is None:
-            self.helper.log_error(
-                f"REST endpoint {self.api_url} unreachable at startup; entering poll "
-                f"loop anyway and retrying next cycle."
-            )
-        else:
-            self.helper.log_info(
-                f"REST endpoint reachable: {total} articles reported by API "
-                f"(all articles, no topic filter)."
-            )
-
-    def _probe_total(self):
-        """Query the API for the total article count."""
-        try:
-            resp = self.session.get(
-                self.api_url,
-                params={
-                    "per_page": 1,
-                    "orderby": "id",
-                    "order": "asc",
-                    "_fields": "id",
-                },
-                timeout=60,
-            )
-            resp.raise_for_status()
-            return int(resp.headers.get("X-WP-Total", "0"))
-        except Exception:
-            return None
-
-    # ------------------------------------------------------------------ #
-    # REST enumeration
-    # ------------------------------------------------------------------ #
-
-    def _fetch_listing_page(self, page, window_after=None):
-        """Fetch a lightweight listing page for enumeration and topic filtering."""
-        params = {
-            "per_page": self.per_page,
-            "page": page,
-            "orderby": "id",
-            "order": "asc",
-            "_fields": LISTING_FIELDS,
-        }
-        if window_after:
-            params["after"] = window_after
-        try:
-            resp = self.session.get(self.api_url, params=params, timeout=90)
-        except Exception as exc:
-            self.helper.log_error(f"Failed to fetch listing page {page}: {exc}")
-            return None
-        if resp.status_code == 400:
-            return []
-        if resp.status_code != 200:
-            self.helper.log_error(
-                f"Listing page {page} returned HTTP {resp.status_code}; "
-                f"skipping this cycle."
-            )
-            return None
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            self.helper.log_error(
-                f"Listing page {page} returned non-JSON body: {exc}"
-            )
-            return None
-        return data if isinstance(data, list) else None
-
-    def _fetch_full_article(self, article_id):
-        """Re-fetch a single article with full ACF content."""
-        try:
-            resp = self.session.get(
-                f"{self.api_url}/{article_id}", timeout=90
-            )
-        except Exception as exc:
-            self.helper.log_error(
-                f"Failed to fetch full article {article_id}: {exc}"
-            )
-            return None
-        if resp.status_code != 200:
-            self.helper.log_error(
-                f"Full article {article_id} returned HTTP {resp.status_code}."
-            )
-            return None
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            self.helper.log_error(
-                f"Full article {article_id} returned non-JSON body: {exc}"
-            )
-            return None
-        return data if isinstance(data, dict) else None
-
-    # ------------------------------------------------------------------ #
-    # Filtering helpers
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _is_foreign_policy(article):
-        """Return True if the article belongs to the foreign-policy topic."""
-        topics = article.get("topics")
-        if not topics or not isinstance(topics, list):
-            return False
-        return FOREIGN_POLICY_TOPIC_ID in topics
-
-    @staticmethod
-    def _is_podcast(article):
-        """Return True if the article is a podcast (skip these)."""
-        details = (article.get("acf") or {}).get("details") or {}
-        parent_type = details.get("article_parent_type", "")
-        if isinstance(parent_type, str) and parent_type.lower() == "podcast":
-            return True
-        return False
-
-    # ------------------------------------------------------------------ #
-    # Content extraction
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _extract_content(article):
-        """Extract HTML body from ACF page_layout wysiwyg blocks."""
-        page_layout = (article.get("acf") or {}).get("page_layout") or []
-        if not isinstance(page_layout, list):
-            return ""
-        body_parts = []
-        for block in page_layout:
-            if not isinstance(block, dict):
-                continue
-            if block.get("acf_fc_layout") == "layout_wysiwyg":
-                html = (block.get("component_wysiwyg") or {}).get("content", "")
-                if html:
-                    body_parts.append(html)
-        return "\n".join(body_parts)
-
-    @staticmethod
-    def _report_id(link):
-        """Derive a deterministic STIX Report id from the article URL."""
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, link))
-
-    @staticmethod
-    def _published_iso(article):
-        """Parse date_gmt or modified_gmt into an ISO 8601 timestamp."""
-        for key in ("date_gmt", "modified_gmt"):
-            raw = article.get(key)
-            if not raw:
-                continue
+def _topics(article):
+    """
+    Input:  a REST article dict (listing or full).
+    Process: read the topic ids from acf.helper_taxonomies.topics, or from a
+             top-level "topics" list when the API exposes one; ids may be
+             ints or numeric strings.
+    Output: set of int topic ids.
+    """
+    ids = set()
+    for source in (_acf(article, "helper_taxonomies").get("topics"), article.get("topics")):
+        if not isinstance(source, list):
+            continue
+        for value in source:
             try:
-                dt = datetime.fromisoformat(raw)
+                ids.add(int(value))
             except (TypeError, ValueError):
                 continue
-            if dt.year >= 2000:
-                return dt.replace(tzinfo=timezone.utc).strftime(
-                    "%Y-%m-%dT%H:%M:%S+00:00"
-                )
-        return None
+    return ids
 
-    @staticmethod
-    def _post_title(article):
-        """Extract the plain-text article title from rendered HTML."""
-        return _strip_html((article.get("title") or {}).get("rendered", ""))
 
-    @staticmethod
-    def _build_description(article):
-        """Build Report description from excerpt."""
-        excerpt = _strip_html((article.get("excerpt") or {}).get("rendered", ""))
-        return excerpt or ""
+def _parse_topic_ids(value):
+    """
+    Input:  the BROOKINGS_INSTITUTION_TOPIC_IDS setting (e.g. "69,45"), or empty.
+    Process: split on commas; keep the numeric ids.
+    Output: set of int topic ids (empty set = all topics).
+    """
+    ids = set()
+    for part in str(value or "").split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.add(int(part))
+    return ids
 
-    # ------------------------------------------------------------------ #
-    # PDF rendering (WeasyPrint)
-    # ------------------------------------------------------------------ #
 
-    def _retry(self, fn, label):
-        """Retry a callable with exponential backoff."""
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return fn()
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"{label} attempt {attempt}/{self.render_retries} failed: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
+def _in_topics(article, topic_ids):
+    """
+    Input:  a REST article dict; the wanted topic ids (empty = all).
+    Process: with no topic ids every article matches; otherwise the article
+             must carry at least one of them.
+    Output: True when the article is in scope.
+    """
+    return not topic_ids or bool(topic_ids & _topics(article))
 
-    def _render_with_retry(self, title, content_html, url):
-        """Render a PDF with retries, using render_html_to_pdf."""
-        return self._retry(
-            lambda: render_html_to_pdf(title, str(content_html), url, session=self.session, timeout=self.pdf_render_timeout),
-            f"PDF render for {url}",
-        )
 
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
+def _is_podcast(article):
+    """
+    Input:  a REST article dict.
+    Process: a podcast is marked either by acf.details.article_parent_type
+             "podcast" or by the "article-type-podcast" class.
+    Output: True for a podcast entry.
+    """
+    parent_type = _acf(article, "details").get("article_parent_type", "")
+    if isinstance(parent_type, str) and parent_type.lower() == "podcast":
+        return True
+    return PODCAST_CLASS in (article.get("class_list") or [])
 
-    def _create_report(self, article, published, pdf):
-        """Create an OpenCTI Report with attached PDF for a single article."""
-        url = article.get("link")
-        name = self._post_title(article) or url
-        description = self._build_description(article)
-        report_id = self._report_id(url)
 
-        external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
-            url=url,
-            description="Source article on brookings.edu",
-        )
+def _is_video(article):
+    """
+    Input:  a REST article dict.
+    Process: a video is marked by acf.details.article_parent_type "video" or
+             by the "article-type-video" class.
+    Output: True for a video entry.
+    """
+    parent_type = _acf(article, "details").get("article_parent_type", "")
+    if isinstance(parent_type, str) and parent_type.lower() == "video":
+        return True
+    return VIDEO_CLASS in (article.get("class_list") or [])
 
-        _report_types = classify_report(
-            title=name, description=description, content=description,
-            source="Brookings Institution", source_url=url,
-            default_types=[self.report_type],
-        )
 
-        report = self.helper.api.report.create(
-            stix_id=report_id,
-            name=name,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
+def _media_kind(article):
+    """
+    Input:  a REST article dict.
+    Process: podcast first, then video.
+    Output: "podcast", "video", or "" for a written article.
+    """
+    if _is_podcast(article):
+        return "podcast"
+    if _is_video(article):
+        return "video"
+    return ""
 
-        slug = urlparse(url).path.strip("/").rsplit("/", 1)[-1] or "article"
 
-        if len(pdf) > MAX_PDF_BYTES:
-            self.helper.log_warning(
-                f"Skipping oversized PDF for {url} ({len(pdf):,} bytes)."
-            )
-        else:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"],
-                file_name=f"brookings-{slug}.pdf",
-                data=pdf,
-                mime_type="application/pdf",
-            )
+def _extract_content(article):
+    """
+    Input:  a full REST article dict.
+    Process: join the HTML of the layout_wysiwyg blocks in acf.page_layout,
+             in page order; other block types (images, related content,
+             author boxes) are left out.
+    Output: article body HTML ("" when there is none).
+    """
+    acf = article.get("acf") if isinstance(article.get("acf"), dict) else {}
+    page_layout = acf.get("page_layout") or []
+    if not isinstance(page_layout, list):
+        return ""
+    body_parts = []
+    for block in page_layout:
+        if not isinstance(block, dict):
+            continue
+        if block.get("acf_fc_layout") == "layout_wysiwyg":
+            content = (block.get("component_wysiwyg") or {}).get("content", "")
+            if content:
+                body_parts.append(content)
+    return "\n".join(body_parts)
 
-        self.helper.log_info(f"Created Report for {url} ({name[:80]})")
 
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        """Run a single enumeration cycle over the article corpus."""
-        state = self.helper.get_state() or {}
-
-        current_sig = self._scope_sig()
-        stored_sig = state.get("scope_sig")
-        if stored_sig is not None and stored_sig != current_sig:
-            self.helper.log_warning(
-                f"Collection scope changed; resetting cursor to page 1. "
-                f"old={stored_sig!r} new={current_sig!r}."
-            )
-            state = {}
-
-        cursor_page = max(1, int(state.get("page", 1)))
-        cursor_index = max(0, int(state.get("index", 0)))
-        window_after = state.get("window_after")
-
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "Brookings Institution enumeration run"
-        )
-        self.helper.log_info(
-            f"Resuming at page={cursor_page}, index={cursor_index}, "
-            f"window_after={window_after or 'none'} "
-            f"(per_page={self.per_page})."
-        )
-
-        processed = 0
-        skipped = 0
-        filtered_podcast = 0
-        no_content = 0
-        failed = 0
-        stop = False
-        last_post_date = None
+def _published_iso(article):
+    """
+    Input:  a REST article dict.
+    Process: date_gmt, else modified_gmt (both naive UTC); a year below
+             MIN_VALID_YEAR or an unparseable value counts as no date.
+    Output: ISO 8601 string with +00:00, or None.
+    """
+    for key in ("date_gmt", "modified_gmt"):
+        raw = article.get(key)
+        if not raw:
+            continue
         try:
+            dt = datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            continue
+        if dt.year >= MIN_VALID_YEAR:
+            return dt.replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    return None
 
-            page_num = cursor_page
-            while not stop:
-                articles = self._fetch_listing_page(page_num, window_after)
-                if articles is None:
-                    self.helper.log_warning(
-                        f"Page {page_num} fetch failed; ending cycle, cursor preserved."
-                    )
-                    break
-                if not articles:
-                    self._save_cursor(page_num, 0, window_after)
-                    self.helper.log_info(
-                        f"Caught up at page {page_num}; nothing new."
-                    )
-                    break
 
-                start = cursor_index if page_num == cursor_page else 0
-                self.helper.log_info(
-                    f"Page {page_num}: {len(articles)} articles; "
-                    f"starting at index {start}."
-                )
+def _post_title(article):
+    """
+    Input:  a REST article dict.
+    Process: plain text of title.rendered.
+    Output: title string ("" when missing).
+    """
+    return _strip_html((article.get("title") or {}).get("rendered", ""))
 
-                for idx in range(start, len(articles)):
-                    listing = articles[idx]
-                    last_post_date = (
-                        listing.get("date_gmt") or listing.get("modified_gmt")
-                    )
 
-                    if self.max_reports and processed >= self.max_reports:
-                        self.helper.log_info(
-                            f"Reached max_reports={self.max_reports}; stopping run."
-                        )
-                        stop = True
-                        break
+def _build_description(article):
+    """
+    Input:  a full REST article dict.
+    Process: the excerpt when the API exposes one, else the SEO description
+             from yoast_head_json; capped at MAX_DESCRIPTION_CHARS.
+    Output: description string ("" when neither is present).
+    """
+    excerpt = _strip_html((article.get("excerpt") or {}).get("rendered", ""))
+    if not excerpt:
+        yoast = article.get("yoast_head_json") if isinstance(article.get("yoast_head_json"), dict) else {}
+        excerpt = _strip_html(yoast.get("description") or yoast.get("og_description") or "")
+    return excerpt[:MAX_DESCRIPTION_CHARS]
 
-                    url = listing.get("link", "")
-                    if not url:
-                        self._save_cursor(page_num, idx + 1, window_after)
-                        continue
 
-                    # Graph dedup: skip if Report already exists.
-                    if (
-                        self.helper.api.report.read(id=self._report_id(url))
-                        is not None
-                    ):
-                        skipped += 1
-                        self._save_cursor(page_num, idx + 1, window_after)
-                        continue
+def _window_days():
+    """
+    Input:  CONNECTOR_MAX_AGE_DAYS (the shared freshness gate's setting).
+    Process: same parsing as the gate: a bad or non-positive value means 7.
+    Output: window length in days.
+    """
+    try:
+        v = int(os.environ.get("CONNECTOR_MAX_AGE_DAYS", 7))
+        return v if v > 0 else 7
+    except ValueError:
+        return 7
 
-                    # Filter: only foreign-policy articles (topic 69).
-                    if not self._is_foreign_policy(listing):
-                        self._save_cursor(page_num, idx + 1, window_after)
-                        continue
 
-                    # Fetch full article for ACF content.
-                    full = self._fetch_full_article(listing["id"])
-                    if full is None:
-                        failed += 1
-                        self.helper.log_warning(
-                            f"Skipping article {listing['id']}: full fetch failed."
-                        )
-                        self._save_cursor(page_num, idx + 1, window_after)
-                        continue
+class BrookingsInstitutionConnector(ReportConnector):
+    """Mirrors Brookings articles into Reports (source parts only)."""
 
-                    # Skip podcasts.
-                    if self._is_podcast(full):
-                        filtered_podcast += 1
-                        self._save_cursor(page_num, idx + 1, window_after)
-                        continue
+    NAME = "Brookings Institution"
+    AUTHOR_DESCRIPTION = ("American research group and think tank founded in 1916. "
+                          "Source organization for ingested reports.")
+    FILE_PREFIX = "brookings"
+    RENDER_MODE = "html"
+    REFERENCE_DESCRIPTION = "Source article on brookings.edu"
+    MAIN_FILE = __file__
 
-                    # Extract HTML body from ACF layout blocks.
-                    content_html = self._extract_content(full)
-                    if not content_html:
-                        no_content += 1
-                        self.helper.log_warning(
-                            f"No ACF content for {url}; skipping."
-                        )
-                        self._save_cursor(page_num, idx + 1, window_after)
-                        continue
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings; prepare the REST session and the
+                 per-cycle counter used in the run log.
+        Output: None.
+        """
+        self.base_url = get_config_variable(
+            "BROOKINGS_INSTITUTION_BASE_URL", ["brookings_institution", "base_url"], config,
+            default="https://www.brookings.edu").rstrip("/")
+        self.api_url = f"{self.base_url}/wp-json/wp/v2/article"
+        self.per_page = get_config_variable(
+            "BROOKINGS_INSTITUTION_PER_PAGE", ["brookings_institution", "per_page"], config,
+            isNumber=True, default=MAX_PER_PAGE)
+        if self.per_page > MAX_PER_PAGE or self.per_page < 1:
+            self.per_page = MAX_PER_PAGE
+        self.topic_ids = _parse_topic_ids(get_config_variable(
+            "BROOKINGS_INSTITUTION_TOPIC_IDS", ["brookings_institution", "topic_ids"], config,
+            default=""))
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": BROWSER_UA, "Accept": "application/json, */*"})
+        self.listed = 0         # articles in the window (all topics), last fetch
 
-                    title = self._post_title(full)
+    # ------------------------------------------------------------------ #
+    # REST
+    # ------------------------------------------------------------------ #
 
-                    # Render PDF via WeasyPrint.
-                    pdf = self._render_with_retry(title, content_html, url)
-                    if pdf is None:
-                        failed += 1
-                        self.helper.log_warning(
-                            f"Skipping {url}: PDF render failed after retries."
-                        )
-                        self._save_cursor(page_num, idx + 1, window_after)
-                        continue
+    def _get(self, url, params, label):
+        """
+        Input:  request URL, query params, a label for logs.
+        Process: GET with the REST session. HTTP 400 (past the last page) is
+                 an empty list; any other failure is None.
+        Output: (parsed JSON, [] or None; total from X-WP-Total or None).
+        """
+        try:
+            resp = self.session.get(url, params=params, timeout=90)
+        except Exception as exc:  # noqa: BLE001
+            self.log("error", f"Failed to fetch {label}: {exc}")
+            return None, None
+        if resp.status_code == 400:
+            return [], 0
+        if resp.status_code != 200:
+            self.log("error", f"{label} returned HTTP {resp.status_code}.")
+            return None, None
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            self.log("error", f"{label} returned a non-JSON body: {exc}")
+            return None, None
+        total = resp.headers.get("X-WP-Total")
+        return data, (int(total) if total and total.isdigit() else None)
 
-                    published = self._published_iso(full)
-                    if not published:
-                        published = datetime.now(timezone.utc).strftime(
-                            "%Y-%m-%dT%H:%M:%S+00:00"
-                        )
-                        self.helper.log_warning(
-                            f"No usable date for {url}; using ingestion time."
-                        )
-
-                    try:
-                        self._create_report(full, published, pdf)
-                        processed += 1
-                    except Exception as exc:
-                        failed += 1
-                        self.helper.log_warning(
-                            f"Report creation failed for {url}: {exc}"
-                        )
-                    self._save_cursor(page_num, idx + 1, window_after)
-                    time.sleep(self.request_delay)
-
-                if stop:
-                    break
-
-                if len(articles) < self.per_page:
-                    self._save_cursor(page_num, len(articles), window_after)
-                    break
-
-                if page_num >= MAX_WP_PAGES and last_post_date:
-                    self.helper.log_info(
-                        f"Reached WP page limit ({MAX_WP_PAGES}); shifting window "
-                        f"forward past {last_post_date}."
-                    )
-                    window_after = last_post_date
-                    page_num = 1
-                    cursor_index = 0
-                    self._save_cursor(page_num, 0, window_after)
-                    time.sleep(self.request_delay)
-                    continue
-
-                if page_num >= MAX_WP_PAGES and last_post_date is None:
-                    self.helper.log_warning(
-                        f"Reached WP page limit ({MAX_WP_PAGES}) but no post date "
-                        f"available for sliding-window shift; stopping to avoid "
-                        f"stuck cursor."
-                    )
-                    break
-
-                page_num += 1
-                cursor_index = 0
-                self._save_cursor(page_num, 0, window_after)
-                time.sleep(self.request_delay)
-
-        finally:
-            message = (
-                f"Run complete: {processed} created, {skipped} already present, "
-                f"{filtered_podcast} filtered (podcast), "
-                f"{no_content} skipped (no ACF content), {failed} failed."
-            )
-            self.helper.api.work.to_processed(work_id, message)
-            self.helper.log_info(message)
-
-    def run(self):
-        """Start the connector and enter the main poll loop."""
-        self._resolve_graph_references()
-        self.helper.log_info("Brookings Institution connector started.")
+    def _list_window(self, now=None):
+        """
+        Input:  now (for tests).
+        Process: read the listing of every article published inside the
+                 freshness window, oldest first, one page per request with
+                 request_delay between requests. A failure on the first page
+                 fails the listing; a later failure keeps the pages read.
+        Output: list of listing dicts, or None when nothing could be read.
+        """
+        after = ((now or datetime.now(timezone.utc)) - timedelta(days=_window_days())).strftime("%Y-%m-%dT%H:%M:%S")
+        listings, page = [], 1
         while True:
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-            time.sleep(self.poll_interval)
+            params = {"per_page": self.per_page, "page": page, "after": after,
+                      "orderby": "date", "order": "asc", "_fields": LISTING_FIELDS}
+            batch, _total = self._get(self.api_url, params, f"listing page {page}")
+            if not isinstance(batch, list):
+                if page == 1:
+                    return None
+                self.log("warning", f"Listing page {page} failed; using the {len(listings)} articles already read.")
+                return listings
+            listings.extend(batch)
+            if len(batch) < self.per_page:
+                return listings
+            page += 1
+            time.sleep(self.request_delay)
+
+    def _fetch_full_article(self, article_id):
+        """
+        Input:  a WordPress article id.
+        Process: GET the single article (full ACF content).
+        Output: article dict, or None on failure.
+        """
+        data, _total = self._get(f"{self.api_url}/{article_id}", None, f"full article {article_id}")
+        return data if isinstance(data, dict) and data else None
+
+    def fetch_items(self, now=None):
+        """
+        Input:  now (for tests).
+        Process: list the window, keep the articles in the topic scope
+                 (all topics by default), re-fetch each written article (not a
+                 podcast or video) for its full content (request_delay
+                 apart). An article whose re-fetch fails is kept as its
+                 listing with an "error" key, so it is skipped this poll and
+                 retried on the next.
+        Output: list of article dicts, or None when the listing failed.
+        """
+        listings = self._list_window(now)
+        if listings is None:
+            return None
+        self.listed = len(listings)
+        items, fetched = [], 0
+        for listing in listings:
+            if not _in_topics(listing, self.topic_ids):
+                continue
+            if _media_kind(listing):
+                items.append(listing)       # skipped as podcast/video; no re-fetch needed
+                continue
+            if fetched:
+                time.sleep(self.request_delay)
+            fetched += 1
+            full = self._fetch_full_article(listing.get("id"))
+            items.append(full if full is not None else dict(listing, error="full article fetch failed"))
+        return items
+
+    # ------------------------------------------------------------------ #
+    # Kit hooks
+    # ------------------------------------------------------------------ #
+
+    def item_url(self, item):
+        """Input: an article dict. Output: its link ("" when missing)."""
+        return item.get("link") or ""
+
+    def item_published(self, item):
+        """Input: an article dict. Output: ISO 8601 date, or None."""
+        return _published_iso(item)
+
+    def skip_reason(self, item):
+        """
+        Input:  an article dict.
+        Process: a failed re-fetch, a podcast or video, or no ACF body first, then the
+                 kit's checks (no URL, freshness).
+        Output: a reason string, or None when the article may be written.
+        """
+        if item.get("error"):
+            return item["error"]
+        kind = _media_kind(item)
+        if kind:
+            return kind
+        if not _extract_content(item):
+            return "no ACF content"
+        return super().skip_reason(item)
+
+    def build_article(self, item):
+        """
+        Input:  a full article dict.
+        Process: title, description, article body HTML and its plain text.
+        Output: Article.
+        """
+        url = item.get("link") or ""
+        body = _extract_content(item)
+        return Article(
+            url=url,
+            title=_post_title(item) or url,
+            published=_published_iso(item),
+            summary=_build_description(item),
+            html=body,
+            text=_plain_text(body),
+        )
+
+    def describe_cycle(self, items):
+        """Input: the kept articles. Output: the window and scope counts, for the log."""
+        return (f"{self.listed} articles in the {_window_days()}-day window, "
+                f"{len(items)} in scope ({self._scope_label()})")
+
+    def _scope_label(self):
+        """Input: none. Output: "all topics" or "topics 69,45" for the log."""
+        if not self.topic_ids:
+            return "all topics"
+        return "topics " + ",".join(str(t) for t in sorted(self.topic_ids))
+
+    def startup_check(self):
+        """
+        Input:  none.
+        Process: probe the endpoint for the site-wide article total
+                 (informational, non-fatal).
+        Output: None.
+        """
+        _data, total = self._get(self.api_url, {"per_page": 1, "_fields": "id"}, "probe")
+        if total is None:
+            self.log("error", f"REST endpoint {self.api_url} unreachable at startup; retrying next cycle.")
+        else:
+            self.log("info", f"REST endpoint reachable: {total} articles site-wide; "
+                             f"window {_window_days()} days, {self._scope_label()}.")
 
 
 if __name__ == "__main__":
     try:
-        BrookingsInstitutionConnector().run()
-    except Exception as exc:
+        sys.exit(BrookingsInstitutionConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)
