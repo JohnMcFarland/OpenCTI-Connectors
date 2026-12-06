@@ -533,20 +533,33 @@ class DefenseOneConnector:
                 continue
 
             rss_pdf = self._render_rss_with_retry(entry)
-            if rss_pdf is None:
-                failed += 1
-                self.helper.log_warning(
-                    f"Skipping {url}: RSS content PDF render failed after retries."
-                )
-                continue
-
             title = self._entry_title(entry)
             byline = self._format_byline(entry)
-            live_pdf = self._render_live_with_retry(url, title, byline)
-            if live_pdf is None:
-                self.helper.log_warning(
-                    f"Live HTML PDF failed for {url}; attaching RSS content PDF only."
+
+            if rss_pdf is None:
+                # RSS body absent; try live page as primary
+                self.helper.log_info(
+                    f"RSS content PDF unavailable for {url}; "
+                    f"falling back to live-page render."
                 )
+                live_pdf = self._render_live_with_retry(url, title, byline)
+                if live_pdf is None:
+                    failed += 1
+                    self.helper.log_warning(
+                        f"Skipping {url}: both RSS and live PDF renders "
+                        f"failed after retries."
+                    )
+                    continue
+                # Promote live PDF to primary slot; no secondary
+                rss_pdf = live_pdf
+                live_pdf = None
+            else:
+                live_pdf = self._render_live_with_retry(url, title, byline)
+                if live_pdf is None:
+                    self.helper.log_warning(
+                        f"Live HTML PDF failed for {url}; "
+                        f"attaching RSS content PDF only."
+                    )
 
             published = self._entry_published_iso(entry)
             if not published:
