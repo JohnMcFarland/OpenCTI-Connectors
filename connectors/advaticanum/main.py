@@ -1,527 +1,364 @@
 """
 AdVaticanum OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests AdVaticanum Catholic news articles and
-creates one OpenCTI Report container per article, with the source article
-attached as a full-fidelity PDF.
+External-import connector that ingests articles from https://advaticanum.com
+(Catholic news and analysis covering the Vatican and the wider Church) as
+OpenCTI Reports, one per article, each with a PDF of the article attached.
 
-Collection model
-----------------
-AdVaticanum is a Next.js site with Cloudflare bot protection. There is no
-public API, RSS feed, or XML sitemap. Non-browser HTTP clients receive 403.
-Collection therefore uses Playwright for both enumeration and rendering:
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-  - Listing pages: /category/latest/page/{n}/ (newest-first, ~6 articles/page)
-  - Article pages: /article/{slug}/
+- Source: the "Latest" category listing, {base_url}/category/latest/page/{n}/
+  (newest first, about 6 articles per page). The site has no API, RSS feed or
+  sitemap. The listing is fetched with a plain HTTP client; each article card
+  carries the link, title, excerpt, article text, author byline and the date
+  (format "Sep. 8, 2026"), so the article page is never fetched here.
+- Walk: from page 1 forward. It stops at the first page with no article
+  inside the freshness window (everything after it is older still), at a page
+  that is out of range (HTTP 404, a page that is not the "Latest" listing, or
+  no article cards), or at MAX_LISTING_PAGES.
+- Title: the card title with a trailing "- AdVaticanum" / "| AdVaticanum"
+  removed; the URL slug when the card has no title.
+- Published: the card date, parsed to midnight UTC. An undated or unparseable
+  card is skipped by the freshness gate.
+- Description: the card excerpt.
+- Author: the publisher Organization; the article's byline is written in the
+  External Reference description ("By X. Source article on advaticanum.com")
+  and in the PDF byline.
+- PDF: the shared pdf-renderer loads and prints the live article page
+  (RENDER_MODE "url").
 
-Enumeration walks the "Latest" category listing from page 1 (newest) forward.
-An early-stop optimisation halts the walk when an entire listing page contains
-only articles already present in the graph, since everything older is also
-known.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain Objects,
-no Observables, no Relationships. Entity extraction is a separate phase.
-
-Key decisions
--------------
-- Container type: Report (external intelligence).
-- TLP: CLEAR (public source).
-- Author: the AdVaticanum Organization identity.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: 50 (Medium band, general news source).
-- Deduplication: graph-driven via deterministic Report STIX ID
-  (uuid5 of article URL). No cursor/state; every poll re-walks the listing
-  with early-stop, which makes an interrupted backfill inherently resumable.
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
+import html
 import os
 import re
 import sys
 import time
-import html
-import uuid
 from datetime import datetime, timezone
+from urllib.parse import urljoin
 
-import yaml
-from pycti import OpenCTIConnectorHelper, get_config_variable
+import requests
+from bs4 import BeautifulSoup, Comment
+from pycti import get_config_variable
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_page_to_pdf
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from microservices.freshness import is_fresh  # noqa: E402
+from microservices.report_connector import Article, ReportConnector  # noqa: E402
 
-# Playwright is imported lazily inside _process() so a syntax/import check of
-# this module does not require the browser stack to be present.
-
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
+# Browser-like User-Agent for listing requests and the renderer's page load
+# (the origin is CDN-fronted).
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
+# Hard ceiling on listing pages per poll (the freshness stop normally ends the
+# walk after a few pages).
 MAX_LISTING_PAGES = 200
 
-BROWSER_RECYCLE_EVERY = 50
-
+# Markers of a CDN bot-challenge page served instead of the listing.
 CHALLENGE_MARKERS = ("just a moment", "attention required", "cf-browser-verification")
 
+# The card date, e.g. "Sep. 8, 2026" or "September 8, 2026".
+DATE_RE = re.compile(r"^[A-Z][a-z]+\.?\s+\d{1,2},?\s+\d{4}$")
 
-def _strip_html(value: str) -> str:
+# A trailing site name on a title ("Title - AdVaticanum", "Title | AdVaticanum").
+TITLE_SUFFIX_RE = re.compile(r"\s*[-|]\s*advaticanum\s*$", re.IGNORECASE)
+
+# Excerpt length when a card has no separate excerpt (first part of the text).
+EXCERPT_FALLBACK_CHARS = 500
+
+REFERENCE_DESCRIPTION = "Source article on advaticanum.com"
+
+
+def _clean_text(value):
+    """
+    Input:  a string that may contain tags and entities (or None).
+    Process: remove tags, decode entities, collapse whitespace.
+    Output: plain text.
+    """
     if not value:
         return ""
-    no_tags = re.sub(r"<[^>]+>", "", value)
-    return html.unescape(no_tags).strip()
+    no_tags = re.sub(r"<[^>]+>", " ", value)
+    return re.sub(r"\s+", " ", html.unescape(no_tags)).strip()
 
 
-def _parse_date(date_text: str) -> str | None:
-    """Parse AdVaticanum date text (e.g. 'Sep. 8, 2026') into ISO-8601."""
+def _clean_title(value):
+    """
+    Input:  a raw title (or None).
+    Process: plain text, then drop a trailing site name.
+    Output: the title ("" when empty).
+    """
+    return TITLE_SUFFIX_RE.sub("", _clean_text(value)).strip()
+
+
+def _parse_date(date_text):
+    """
+    Input:  AdVaticanum date text, e.g. "Sep. 8, 2026" (or None).
+    Process: drop the dots, try the short and long month formats.
+    Output: ISO 8601 string at midnight UTC, or None when unparseable.
+    """
     if not date_text:
         return None
     cleaned = date_text.replace(".", "").strip()
-    for fmt in ("%b %d, %Y", "%B %d, %Y", "%b %d %Y"):
+    for fmt in ("%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y"):
         try:
-            dt = datetime.strptime(cleaned, fmt)
-            return dt.replace(tzinfo=timezone.utc).isoformat()
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc).isoformat()
         except ValueError:
             continue
     return None
 
 
-class AdVaticanumConnector:
-    """External-import connector that mirrors AdVaticanum articles into Reports."""
+def _slug(url):
+    """
+    Input:  an article URL.
+    Process: last path segment.
+    Output: the slug ("article" when empty).
+    """
+    return url.rstrip("/").rsplit("/", 1)[-1] or "article"
 
-    def __init__(self):
-        config_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yml")
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as f:
-                config = yaml.safe_load(f)
-        else:
-            config = {}
 
-        self.helper = OpenCTIConnectorHelper(config)
+def _card_excerpt_and_text(card):
+    """
+    Input:  one article card (BeautifulSoup element).
+    Process: the card paragraph holds the excerpt, an HTML comment, then the
+             article text. Split on the comment; with no comment the whole
+             paragraph is the text and its start is the excerpt.
+    Output: (excerpt, text), both plain text ("" when missing).
+    """
+    para = None
+    for a in card.find_all("a", href=True):
+        if "/article/" in a["href"] and a.find("p"):
+            para = a.find("p")
+            break
+    if para is None:
+        return "", ""
+    before, after, seen_comment = [], [], False
+    for node in para.contents:
+        if isinstance(node, Comment):
+            seen_comment = True
+            continue
+        part = node.get_text(" ") if hasattr(node, "get_text") else str(node)
+        (after if seen_comment else before).append(part)
+    first = _clean_text(" ".join(before))
+    rest = _clean_text(" ".join(after))
+    if seen_comment and rest:
+        return first, rest
+    return first[:EXCERPT_FALLBACK_CHARS], first
 
-        # --- Source configuration ------------------------------------------ #
+
+def parse_listing(page_html, base_url):
+    """
+    Input:  HTML of one "Latest" listing page and the site root.
+    Process: find the article cards; per card read the article URL, title,
+             excerpt, text, author byline and date text. Cards are
+             de-duplicated by URL; URLs are absolute with a trailing slash.
+    Output: (page title in lower case, list of item dicts with keys url,
+             title, excerpt, text, author, date_text).
+    """
+    soup = BeautifulSoup(page_html, "html.parser")
+    page_title = (soup.title.get_text() if soup.title else "").strip().lower()
+    container = soup.find(attrs={"data-content-id": "category-content-list"})
+    cards = container.find_all(recursive=False) if container else []
+    items, seen = [], set()
+    for card in cards:
+        link = card.find("a", href=lambda h: h and "/article/" in h)
+        if link is None:
+            continue
+        url = urljoin(base_url + "/", link["href"])
+        if not url.endswith("/"):
+            url += "/"
+        if url in seen:
+            continue
+        seen.add(url)
+        # Title: the card heading, else the image alt text, else the slug.
+        heading = card.find(["h2", "h3"])
+        title = _clean_title(heading.get_text(" ") if heading else "")
+        if not title:
+            img = card.find("img", alt=True)
+            title = _clean_title(img["alt"]) if img else ""
+        author_el = card.find("a", href=lambda h: h and "/author/" in h)
+        # Date: the last short element whose whole text is a date (the
+        # byline row follows the excerpt, so the last match is the card date).
+        date_text = None
+        for el in card.find_all(["p", "span", "time"]):
+            candidate = el.get_text(" ", strip=True)
+            if DATE_RE.match(candidate):
+                date_text = candidate
+        excerpt, text = _card_excerpt_and_text(card)
+        items.append({
+            "url": url,
+            "title": title or _slug(url),
+            "excerpt": excerpt,
+            "text": text,
+            "author": author_el.get_text(" ", strip=True) if author_el else "",
+            "date_text": date_text,
+        })
+    return page_title, items
+
+
+class AdVaticanumConnector(ReportConnector):
+    """Mirrors AdVaticanum "Latest" articles into Reports (source parts only)."""
+
+    NAME = "AdVaticanum"
+    AUTHOR_DESCRIPTION = ("Catholic news and analysis site covering the Vatican and the "
+                          "wider Church. Source organization for ingested reports.")
+    FILE_PREFIX = "advaticanum"
+    RENDER_MODE = "url"
+    REFERENCE_DESCRIPTION = REFERENCE_DESCRIPTION
+    MAIN_FILE = __file__
+
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings; prepare the HTTP session.
+        Output: None.
+        """
         self.base_url = get_config_variable(
             "ADVATICANUM_BASE_URL", ["advaticanum", "base_url"], config,
-            default="https://advaticanum.com",
-        ).rstrip("/")
-
-        self.poll_interval = get_config_variable(
-            "ADVATICANUM_POLL_INTERVAL", ["advaticanum", "poll_interval"], config,
-            isNumber=True, default=21600,
-        )
-
-        self.request_delay = get_config_variable(
-            "ADVATICANUM_REQUEST_DELAY", ["advaticanum", "request_delay"], config,
-            isNumber=True, default=3,
-        )
-
-        self.max_reports = get_config_variable(
-            "ADVATICANUM_MAX_REPORTS", ["advaticanum", "max_reports"], config,
-            isNumber=True, default=0,
-        )
-
-        # --- Render configuration ------------------------------------------ #
-        self.nav_timeout_ms = get_config_variable(
-            "ADVATICANUM_PLAYWRIGHT_NAV_TIMEOUT", ["advaticanum", "playwright_nav_timeout"], config,
-            isNumber=True, default=60000,
-        )
-        self.render_retries = get_config_variable(
-            "ADVATICANUM_RENDER_RETRIES", ["advaticanum", "render_retries"], config,
-            isNumber=True, default=3,
-        )
-
-        # --- Report field configuration ------------------------------------ #
-        self.confidence = get_config_variable(
-            "ADVATICANUM_CONFIDENCE", ["advaticanum", "confidence"], config,
-            isNumber=True, default=50,
-        )
-        self.report_type = get_config_variable(
-            "ADVATICANUM_REPORT_TYPE", ["advaticanum", "report_type"], config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "ADVATICANUM_TLP", ["advaticanum", "tlp"], config,
-            default="TLP:CLEAR",
-        )
-        self.author_name = get_config_variable(
-            "ADVATICANUM_AUTHOR_NAME", ["advaticanum", "author_name"], config,
-            default="AdVaticanum",
-        )
-
-        self.author_id = None
-        self.marking_id = None
+            default="https://advaticanum.com").rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": BROWSER_UA,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        })
 
     # ------------------------------------------------------------------ #
-    # Initialisation
+    # Listing
     # ------------------------------------------------------------------ #
 
-    def _resolve_graph_references(self):
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name=self.author_name,
-            description="Catholic news and analysis site covering the Vatican and the "
-                        "wider Church. Source organization for ingested reports.",
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(f"Resolved author identity: {self.author_id}")
+    def listing_url(self, page_num):
+        """Input: page number (1 = newest). Output: the "Latest" listing URL."""
+        return f"{self.base_url}/category/latest/page/{page_num}/"
 
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
+    def fetch_listing(self, page_num):
+        """
+        Input:  page number.
+        Process: GET the listing page and parse it. HTTP 404 or a page that is
+                 not the "Latest" listing means past the last page; a bot
+                 challenge or any other error is a failure.
+        Output: list of items ([] past the end), or None on failure.
+        """
+        url = self.listing_url(page_num)
         try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(f"Ensured report_type vocabulary value: {self.report_type}")
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
-
-    # ------------------------------------------------------------------ #
-    # Deduplication
-    # ------------------------------------------------------------------ #
-
-    def _report_id(self, url):
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, url))
-
-    def _already_ingested(self, url):
-        return self.helper.api.report.read(id=self._report_id(url)) is not None
-
-    # ------------------------------------------------------------------ #
-    # Listing-page enumeration (Playwright)
-    # ------------------------------------------------------------------ #
-
-    def _scrape_listing_page(self, page, page_num):
-        """Navigate to a listing page and return unique article URLs.
-
-        Returns an empty list if the page is out of range (redirect to
-        homepage) or contains no article links.
-        """
-        url = f"{self.base_url}/category/latest/page/{page_num}/"
-        page.goto(url, wait_until="networkidle", timeout=self.nav_timeout_ms)
-
-        title = (page.title() or "").lower()
-        if any(marker in title for marker in CHALLENGE_MARKERS):
-            self.helper.log_warning(f"Cloudflare challenge on listing page {page_num}")
+            resp = self.session.get(url, timeout=60)
+        except Exception as exc:  # noqa: BLE001 - reported to the caller
+            self.log("error", f"Failed to fetch listing page {page_num} ({url}): {exc}")
+            return None
+        if resp.status_code == 404:
             return []
-
-        if "latest" not in title:
+        # The server sends no charset; the pages are UTF-8.
+        page_html = resp.content.decode("utf-8", errors="replace")
+        head = page_html[:5000].lower()
+        if any(marker in head for marker in CHALLENGE_MARKERS):
+            self.log("warning", f"Bot challenge on listing page {page_num} (HTTP {resp.status_code}).")
+            return None
+        if resp.status_code != 200:
+            self.log("error", f"Listing page {page_num} returned HTTP {resp.status_code}.")
+            return None
+        page_title, items = parse_listing(page_html, self.base_url)
+        if "latest" not in page_title:
+            # Out of range: the site answers with another page (e.g. the home page).
             return []
+        return items
 
-        article_urls = page.evaluate(
-            """
-            () => {
-              const links = document.querySelectorAll('a[href*="/article/"]');
-              const seen = new Set();
-              const urls = [];
-              for (const a of links) {
-                let href = a.href;
-                if (!href.endsWith('/')) href += '/';
-                if (!seen.has(href)) {
-                  seen.add(href);
-                  urls.push(href);
-                }
-              }
-              return urls;
-            }
-            """
-        )
-        return article_urls or []
-
-    # ------------------------------------------------------------------ #
-    # PDF rendering + metadata extraction (Playwright)
-    # ------------------------------------------------------------------ #
-
-    def _extract_metadata(self, page):
-        """Read title, published date, and description from the article page.
-
-        AdVaticanum has no JSON-LD or article:published_time meta. The date is
-        in a visible span near the h1 (format 'Sep. 8, 2026'). The description
-        comes from og:description or the first paragraph.
+    def fetch_items(self):
         """
-        return page.evaluate(
-            """
-            () => {
-              const h1 = document.querySelector('h1');
-              const title = h1 ? h1.textContent.trim() : document.title;
-
-              // Date: look for a span sibling of the author containing a date pattern
-              const headerDiv = h1 ? h1.parentElement : null;
-              let dateText = null;
-              if (headerDiv) {
-                const spans = headerDiv.querySelectorAll('span');
-                for (const s of spans) {
-                  const t = s.textContent.trim();
-                  if (/^[A-Z][a-z]+\\.?\\s+\\d{1,2},?\\s+\\d{4}$/.test(t)) {
-                    dateText = t;
-                    break;
-                  }
-                }
-              }
-
-              // Description: og:description or first paragraph
-              const ogDesc = document.querySelector('meta[property="og:description"]');
-              let description = ogDesc ? ogDesc.getAttribute('content') : '';
-              if (!description) {
-                const firstP = document.querySelector('main p');
-                description = firstP ? firstP.textContent.trim().substring(0, 500) : '';
-              }
-
-              // Author byline (for external reference description, not createdBy)
-              const authorEl = headerDiv ? headerDiv.querySelector('h2') : null;
-              const author = authorEl ? authorEl.textContent.trim() : null;
-
-              return { title, dateText, description, author };
-            }
-            """
-        )
-
-    def _render_and_extract(self, browser, url):
-        """Render an article to PDF and extract its metadata.
-
-        Uses render_page_to_pdf for the PDF, then opens a separate page to
-        extract metadata via _extract_metadata.
+        Input:  none.
+        Process: walk the listing from page 1 (newest), request_delay seconds
+                 between pages. Stop after the first page with no fresh
+                 article, at an out-of-range page, or at MAX_LISTING_PAGES.
+                 URLs are de-duplicated across pages (the listing shifts when
+                 new articles appear). A failure on page 1 fails the fetch; a
+                 later failure keeps the pages already read.
+        Output: list of item dicts (newest first), or None when page 1 failed.
         """
-        pdf_bytes = render_page_to_pdf(browser, url, connector_name="AdVaticanum", nav_timeout_ms=self.nav_timeout_ms)
-
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 1696},
-            user_agent=BROWSER_UA,
-        )
-        page = context.new_page()
-        try:
-            page.goto(url, wait_until="networkidle", timeout=self.nav_timeout_ms)
-            meta = self._extract_metadata(page)
-        finally:
-            page.close()
-            context.close()
-
-        return pdf_bytes, meta
-
-    def _render_with_retry(self, browser, url):
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return self._render_and_extract(browser, url)
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"Render attempt {attempt}/{self.render_retries} failed for {url}: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None, None
+        items, seen = [], set()
+        for page_num in range(1, MAX_LISTING_PAGES + 1):
+            batch = self.fetch_listing(page_num)
+            if batch is None:
+                if page_num == 1:
+                    return None
+                self.log("warning", f"Listing page {page_num} failed; using the {len(items)} items already read.")
+                break
+            if not batch:
+                break
+            any_fresh = False
+            for it in batch:
+                if it["url"] in seen:
+                    continue
+                seen.add(it["url"])
+                items.append(it)
+                any_fresh = any_fresh or is_fresh(_parse_date(it["date_text"]))[0]
+            if not any_fresh:
+                break
+            time.sleep(self.request_delay)
+        return items
 
     # ------------------------------------------------------------------ #
-    # Report creation
+    # Kit hooks
     # ------------------------------------------------------------------ #
 
-    def _slug_from_url(self, url):
-        return url.rstrip("/").split("/")[-1] or "article"
+    def item_url(self, item):
+        """Input: a listing item. Output: its article URL ("" when missing)."""
+        return item.get("url") or ""
 
-    def _create_report(self, url, meta, pdf_bytes):
-        name = _strip_html(meta.get("title") or "")
-        name = re.sub(r"\s*[-|]\s*[Aa]dvaticanum\s*$", "", name).strip()
-        if not name:
-            name = self._slug_from_url(url)
+    def item_published(self, item):
+        """Input: a listing item. Output: ISO 8601 date (midnight UTC), or None."""
+        return _parse_date(item.get("date_text"))
 
-        description = _strip_html(meta.get("description") or "")
-        published = _parse_date(meta.get("dateText"))
-
-        ref_desc = "Source article on advaticanum.com"
-        byline = meta.get("author")
-        if byline:
-            ref_desc = f"By {byline}. {ref_desc}"
-
-        external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
+    def build_article(self, item):
+        """
+        Input:  a listing item.
+        Process: title, published date, excerpt and text from the card; the
+                 byline goes to the PDF and the External Reference
+                 description; the renderer loads the live page with the
+                 browser User-Agent and generic article extraction.
+        Output: Article.
+        """
+        url = item["url"]
+        author = (item.get("author") or "").strip()
+        article = Article(
             url=url,
-            description=ref_desc,
+            title=item.get("title") or _slug(url),
+            published=_parse_date(item.get("date_text")),
+            summary=item.get("excerpt") or "",
+            text=item.get("text") or item.get("excerpt") or "",
+            selectors="generic",
+            headers={"User-Agent": BROWSER_UA},
+            reference_description=(f"By {author}. {REFERENCE_DESCRIPTION}" if author
+                                   else REFERENCE_DESCRIPTION),
         )
+        if author:
+            article["byline"] = {"author": author}
+        return article
 
-        _report_types = classify_report(
-            title=name, description=description, content=description,
-            source="AdVaticanum", source_url=url,
-            default_types=[self.report_type],
-        )
+    def create_report(self, article, pdf_bytes):
+        """
+        Input:  an Article and its PDF.
+        Process: set the External Reference description for this article
+                 (it carries the byline), then let the kit write the Report.
+        Output: the created Report.
+        """
+        self.REFERENCE_DESCRIPTION = article.get("reference_description") or REFERENCE_DESCRIPTION
+        return super().create_report(article, pdf_bytes)
 
-        report = self.helper.api.report.create(
-            name=name,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            stix_id=self._report_id(url),
-            update=True,
-        )
-
-        file_name = f"advaticanum-{self._slug_from_url(url)}.pdf"
-        self.helper.api.stix_domain_object.add_file(
-            id=report["id"],
-            file_name=file_name,
-            data=pdf_bytes,
-            mime_type="application/pdf",
-        )
-        self.helper.log_info(f"Created Report for {url} ({name[:80]})")
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        from playwright.sync_api import sync_playwright
-
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "AdVaticanum enumeration run"
-        )
-        try:
-
-            processed = 0
-            skipped = 0
-            failed = 0
-
-            with sync_playwright() as pw:
-                browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
-                renders_since_recycle = 0
-                try:
-                    listing_ctx = browser.new_context(user_agent=BROWSER_UA)
-                    listing_page = listing_ctx.new_page()
-
-                    for page_num in range(1, MAX_LISTING_PAGES + 1):
-                        if self.max_reports and processed >= self.max_reports:
-                            self.helper.log_info(
-                                f"Reached ADVATICANUM_MAX_REPORTS={self.max_reports}; stopping run."
-                            )
-                            break
-
-                        article_urls = self._scrape_listing_page(listing_page, page_num)
-                        if not article_urls:
-                            self.helper.log_info(
-                                f"Listing page {page_num} empty or out of range; enumeration complete."
-                            )
-                            break
-
-                        self.helper.log_info(
-                            f"Listing page {page_num}: {len(article_urls)} articles"
-                        )
-
-                        all_known = True
-                        for url in article_urls:
-                            if self.max_reports and processed >= self.max_reports:
-                                break
-
-                            if self._already_ingested(url):
-                                skipped += 1
-                                continue
-
-                            all_known = False
-
-                            if renders_since_recycle >= BROWSER_RECYCLE_EVERY:
-                                listing_page.close()
-                                listing_ctx.close()
-                                browser.close()
-                                browser = pw.chromium.launch(
-                                    args=["--no-sandbox", "--disable-dev-shm-usage"]
-                                )
-                                renders_since_recycle = 0
-                                listing_ctx = browser.new_context(user_agent=BROWSER_UA)
-                                listing_page = listing_ctx.new_page()
-
-                            pdf_bytes, meta = self._render_with_retry(browser, url)
-                            renders_since_recycle += 1
-
-                            if pdf_bytes is None:
-                                failed += 1
-                                self.helper.log_warning(f"Skipping {url}: render failed after retries.")
-                                continue
-
-                            if not meta or not meta.get("dateText"):
-                                failed += 1
-                                self.helper.log_warning(
-                                    f"Skipping {url}: no published date in page metadata."
-                                )
-                                continue
-
-                            parsed_date = _parse_date(meta["dateText"])
-                            if not parsed_date:
-                                failed += 1
-                                self.helper.log_warning(
-                                    f"Skipping {url}: could not parse date '{meta['dateText']}'."
-                                )
-                                continue
-
-                            self._create_report(url, meta, pdf_bytes)
-                            processed += 1
-                            time.sleep(self.request_delay)
-
-                        if all_known and article_urls:
-                            self.helper.log_info(
-                                f"All articles on page {page_num} already ingested; stopping walk."
-                            )
-                            break
-
-                        time.sleep(self.request_delay)
-
-                    listing_page.close()
-                    listing_ctx.close()
-                finally:
-                    browser.close()
-
-            message = (
-                f"Run complete: {processed} created, {skipped} already present, "
-                f"{failed} failed (render or missing date)."
-            )
-            self.helper.api.work.to_processed(work_id, message)
-            self.helper.log_info(message)
-        except Exception as e:
-            self.helper.log_error(f"Error processing: {e}")
-            self.helper.api.work.to_processed(work_id, str(e), in_error=True)
-            raise
-
-    def run(self):
-        self._resolve_graph_references()
-        self.helper.log_info("AdVaticanum connector started.")
-        while True:
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-            time.sleep(self.poll_interval)
+    def startup_check(self):
+        """Input: none. Process: probe listing page 1 once (non-fatal). Output: None."""
+        items = self.fetch_listing(1)
+        if items is None:
+            self.log("error", f"Listing {self.listing_url(1)} unreachable at startup; retrying next cycle.")
+        else:
+            self.log("info", f"Listing reachable at {self.listing_url(1)}: {len(items)} articles on page 1.")
 
 
 if __name__ == "__main__":
     try:
-        AdVaticanumConnector().run()
-    except Exception as exc:
+        sys.exit(AdVaticanumConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)
