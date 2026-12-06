@@ -1,123 +1,98 @@
 # The Jamestown Foundation OpenCTI Connector
 
-External-import connector that ingests new analytical articles from
+External-import connector that ingests new articles from
 [The Jamestown Foundation](https://jamestown.org) into OpenCTI as Report
-containers, one per RSS feed item, each with the source page attached as a
-full-fidelity PDF.
+containers, one per RSS feed item, each with a PDF of the article attached.
 
-## Functionality
+## How it works
 
-Polls the site's main RSS feed (`{base_url}/feed/`) on a fixed interval and creates
-one OpenCTI **Report** per feed item. Each Report carries the verbatim title, the
-source publication date (RSS `pubDate`), the "The Jamestown Foundation" organization
-as author, a TLP:CLEAR marking, the `open-source-reporting` report-type, a
-Medium-band confidence, and an External Reference to the canonical article URL. The
-live article page is rendered to PDF with headless Chromium (Playwright) and attached
-to the Report.
+Built on the shared connector kit (`microservices/report_connector.py`): the
+kit writes the Reports, makes and attaches the PDF, sets the report type in the
+background, applies the freshness gate and the cap, and runs the poll loop.
+`main.py` holds only the feed-specific parts.
 
-The feed fetch uses a plain HTTP client (browser User-Agent); Playwright is used
-only to render article pages, never to fetch the feed.
+- **One source surface.** The main RSS feed (`{base_url}/feed/`) is fetched with a
+  plain HTTP client. Each item carries the full article HTML (`content:encoded`),
+  so the article page itself is never loaded.
+- **PDF.** Made by the shared `pdf-renderer` service (`POST /render/html`) from the
+  article HTML, with the title, date and source URL. If an item has under 200
+  characters of text, the PDF is made from the title and summary with the note
+  "Article body not available from source".
+- **Freshness gate.** Items older than `CONNECTOR_MAX_AGE_DAYS` (default 7) and
+  items without a parseable date are skipped.
+- **Forward-only.** The feed exposes a recent-items window, not the archive.
+  Collection starts when the connector is turned on; the hourly poll keeps the
+  window sampled often enough that items do not roll off between polls.
 
-## Collection model (forward-only RSS)
+## Report shape
 
-The Jamestown origin (nginx behind Cloudflare) blocks the WordPress REST API
-(`/wp-json/`) and the XML sitemaps (`/sitemap*.xml`): both return HTTP 403 to a plain
-HTTP client, to headless Chromium, and to a cleared same-origin in-page fetch. The
-RSS feed is the only reachable structured surface, and article pages render at 200.
+- **ID:** `uuid5(NAMESPACE_URL, article URL)`. An existing Report is skipped before
+  anything is rendered, so every write is idempotent (`update=False`).
+- **Name:** the item title. **Published:** the RSS `pubDate`.
+- **Description:** the feed summary (at most 2,000 characters).
+- **Author:** the Organization "The Jamestown Foundation". **Marking:** TLP:CLEAR
+  on the Report and on the file. **Confidence:** 50.
+- **External Reference:** the article URL.
+- **File:** `jamestown-<slug>.pdf`.
+- **Report type:** written as `open-source-reporting`, then set by a background
+  worker (shared `microservices/classify_queue.py`) that asks the classifier
+  service (`/classify`) when `CRUCIBLE_COLLECTOR_URL` is set. The poll never
+  waits on the classifier. Jobs are files under `/state/classify-queue` and
+  survive restarts; a classifier fallback is retried 30 minutes later, up to
+  `CLASSIFY_RETRIES` times. On the first run after a start, items
+  already present with the default type are queued once. The connector's
+  account needs the right to update Reports.
+- **No labels, entities, observables or relationships.** Feed category terms are
+  logged per run, not written.
 
-Consequences, stated plainly:
+## Failure handling
 
-- **Posts stream only.** The main feed is the WordPress posts stream. There is no
-  custom-post-type ingestion (brief / report / interview / book) and no per-series
-  feed polling.
-- **No historical backfill.** RSS exposes only a recent-items window, not the
-  archive. Collection is **forward-only from the moment the connector is turned on**.
-  Articles published before turn-on are not retrievable on this origin.
-- **Burst-day window risk.** The feed window has a fixed depth (a small number of
-  most-recent items). If a single interval produces more new articles than fit in the
-  window before the next poll, the overflow items roll off the window and are dropped
-  silently. The hourly default keeps this margin wide, but a heavy publishing burst
-  between two polls can still drop items. This is the connector's one accepted
-  failure mode.
-
-### Deduplication and crash-safety
-
-Deduplication keys on a **deterministic Report STIX id** derived from the article URL
-(`uuid5` over the URL). Before rendering, the connector checks `report.read(id)` and
-skips if the Report already exists (so duplicate feed items never trigger a wasted
-render). For a new item it creates the External Reference (upsert-safe), then the
-Report (with the deterministic `stix_id`), then attaches the PDF. Because the
-existence check keys on the Report id and not on the External Reference, every
-sub-write is idempotent: a crash at any point leaves the item still "not done", and
-the next poll re-enters and completes it while the item is still in the feed window.
-No compensating deletes and no orphan-marker suppression.
-
-## Design philosophy
-
-**Container-only.** The connector creates Report containers and nothing else: no
-Domain Objects, no Observables, no Relationships, no Labels. Named-entity / IOC
-extraction is a separate, out-of-scope downstream phase. Keeping the connector
-container-only makes it purely additive to the knowledge graph and prevents it from
-acting as a contamination vector.
-
-Category terms on each feed item are parsed and the distinct set is logged once per
-poll cycle for visibility, but they are **not** bound to Reports, Labels, or the
-External Reference.
+- **Feed error:** the cycle is skipped; the next poll retries.
+- **pdf-renderer unavailable or busy:** the run stops at that item and writes
+  nothing for it; the next poll retries it while it is still in the feed.
+- **Renderer refuses the content (HTTP 403/422):** the item is logged and skipped.
+- **Classifier unreachable or busy:** the Report keeps the default type; the job
+  stays queued and is retried (5 minutes after an error, 30 after a fallback).
 
 ## Configuration
 
-All configuration is supplied via environment variables (in
-`docker-compose.override.yml`). Environment variables take precedence over
-`config.yml`.
+Environment variables (in `docker-compose.override.yml`) take precedence over
+`config.yml`. The connector-kit settings have the same names in every kit connector.
 
-| Variable | Type | Default | Description |
-|---|---|---|---|
-| `OPENCTI_URL` | string | (none) | Platform URL (pycti `opencti.url`). |
-| `OPENCTI_TOKEN` | string | (none) | Connector service-account token. |
-| `CONNECTOR_ID` | uuid | (none) | Unique connector ID (`uuidgen`). |
-| `CONNECTOR_TYPE` | string | `EXTERNAL_IMPORT` | Connector type. |
-| `CONNECTOR_NAME` | string | `The Jamestown Foundation` | Connector name. |
-| `CONNECTOR_SCOPE` | string | `jamestown` | Connector scope. |
-| `CONNECTOR_LOG_LEVEL` | string | `info` | Log verbosity. |
-| `JAMESTOWN_BASE_URL` | string | `https://jamestown.org` | Source site root. |
-| `JAMESTOWN_FEED_URL` | string | (empty) | RSS feed URL. Empty resolves to `{base_url}/feed/`. |
-| `JAMESTOWN_POLL_INTERVAL` | int (s) | `3600` | Seconds between forward feed polls (1h). |
-| `JAMESTOWN_REQUEST_DELAY` | int (s) | `2` | Delay between successive renders. |
-| `JAMESTOWN_MAX_REPORTS` | int | `0` | Per-run cap on new Reports. `0` = unlimited. Set small for a bounded test. |
-| `PLAYWRIGHT_NAV_TIMEOUT` | int (ms) | `60000` | Page navigation timeout. |
-| `JAMESTOWN_RENDER_RETRIES` | int | `3` | Render attempts before skipping an article. |
-| `JAMESTOWN_CONFIDENCE` | int | `50` | OpenCTI confidence 0-100 (Medium band). |
-| `JAMESTOWN_REPORT_TYPE` | string | `open-source-reporting` | report_type vocabulary value. |
-| `JAMESTOWN_TLP` | string | `TLP:CLEAR` | Marking applied to every Report. |
-| `JAMESTOWN_AUTHOR_NAME` | string | `The Jamestown Foundation` | Author Organization name. |
+| Variable | Default | Description |
+|---|---|---|
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | (none) | Platform URL and the connector's service-account token. |
+| `CONNECTOR_ID` | (none) | Unique connector ID (`uuidgen`). |
+| `CONNECTOR_NAME`, `CONNECTOR_SCOPE` | `The Jamestown Foundation`, `jamestown` | Connector name and scope. |
+| `CONNECTOR_POLL_INTERVAL` | `3600` | Seconds between polls. |
+| `CONNECTOR_REQUEST_DELAY` | `2` | Seconds between items. |
+| `CONNECTOR_MAX_REPORTS` | `0` | New Reports per run; 0 = unlimited, 3 for a bounded test. |
+| `CONNECTOR_DRY_RUN` | `false` | `true`: print what would be written; write nothing. |
+| `CONNECTOR_MAX_AGE_DAYS` | `7` | Freshness gate. |
+| `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service. |
+| `PDF_RENDER_TIMEOUT` | `120` | Render timeout in seconds. |
+| `REPORT_CONFIDENCE` | `50` | OpenCTI confidence. |
+| `REPORT_TYPE_DEFAULT` | `open-source-reporting` | Type written first, and kept when the classifier has no answer. |
+| `REPORT_TLP` | `TLP:CLEAR` | Marking on the Report and file. |
+| `REPORT_AUTHOR_NAME` | `The Jamestown Foundation` | Author Organization name. |
+| `CRUCIBLE_COLLECTOR_URL` | (empty) | Classifier service base URL; empty = default type only. |
+| `CLASSIFY_RETRIES` | `3` | Tries when the classifier falls back. |
+| `CLASSIFY_QUEUE_DIR` | `/state/classify-queue` | Classify job folder (on the `./state` volume). |
+| `JAMESTOWN_BASE_URL` | `https://jamestown.org` | Source site root. |
+| `JAMESTOWN_FEED_URL` | (empty) | Feed URL; empty = `{base_url}/feed/`. |
+
+## Running and tests
+
+```
+python -m pytest -q test_main.py      # offline
+python main.py --dry-run              # reads the feed, writes nothing
+```
 
 ## Deployment
 
-1. Place under `~/opencti-docker/connectors/custom/jamestown/`.
-2. Add the service to `docker-compose.override.yml` with real values
-   (`OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID`).
-3. Build with `--no-cache` and bring up; tail logs and watch for the resolved author
-   and marking UUIDs, the feed item count, and the distinct-categories line.
-4. Validate with a bounded test (`JAMESTOWN_MAX_REPORTS=3`) before running unbounded
-   (`=0`) on the hourly interval.
-
-## Known limitations
-
-- **Forward-only, no backfill.** Pre-turn-on articles are not retrievable (origin
-  blocks the API and sitemaps). See Collection model.
-- **Burst-day window risk.** A publishing burst that exceeds the feed window between
-  two polls drops the overflow items silently. The hourly poll keeps the margin wide
-  but does not eliminate the risk.
-- **Posts stream only.** No custom post types and no per-series scoping.
-- **Items without a parseable pubDate are skipped** (logged), never dated to
-  ingestion time.
-- **Live-page rendering** archives current page state, which can drift from the
-  publication snapshot (consent banners, late edits).
-- **Cloudflare.** A transient challenge backs off and retries; a persistently blocked
-  article is skipped and retried on the next poll while it remains in the window.
-
-## License note
-
-Jamestown Foundation content is publicly published. Internal ingestion under
-TLP:CLEAR with attribution to the source organization is consistent with fair use of
-public OSINT; any future redistribution must respect the publisher's terms.
+- The connector folder sits next to the shared `microservices/` folder in the
+  compose project of the OpenCTI host, and the `pdf-renderer` service must be
+  reachable on the same Docker network.
+- A local `docker-compose.override.yml` (never committed) supplies `OPENCTI_URL`,
+  `OPENCTI_TOKEN`, `CONNECTOR_ID` and `CRUCIBLE_COLLECTOR_URL`.
+- Start with `CONNECTOR_MAX_REPORTS=3`, check the Reports and PDFs, then set it to `0`.

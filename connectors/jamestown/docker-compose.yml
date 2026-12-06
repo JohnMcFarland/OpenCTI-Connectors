@@ -1,38 +1,44 @@
-# The Jamestown Foundation OpenCTI connector - GitHub template compose file.
-# Contains NO credentials, tokens, UUIDs, or instance-specific values.
-# The local docker-compose.override.yml supplies real values and is never
-# committed.
-version: '3'
+# The Jamestown Foundation OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+# Built on the shared connector kit: the settings under "Connector kit" have the
+# same names in every kit connector.
 services:
   jamestown:
     build: .
     container_name: opencti-connector-jamestown
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
+      # Classify job queue; survives restarts.
+      - ./state:/state
     environment:
       # --- OpenCTI platform connection ---
-      # OPENCTI_URL is the canonical platform pointer (pycti opencti.url).
-      # Value (e.g. http://opencti:8080) lives in the override.
       - OPENCTI_URL=
-      # Connector service-account token. Local override key: JAMESTOWN_OPENCTI_TOKEN
-      - OPENCTI_TOKEN=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
       # --- Connector identity ---
-      - CONNECTOR_ID=            # generate once: uuidgen
+      - CONNECTOR_ID=                           # generate once: uuidgen
       - CONNECTOR_TYPE=EXTERNAL_IMPORT
       - CONNECTOR_NAME=The Jamestown Foundation
       - CONNECTOR_SCOPE=jamestown
       - CONNECTOR_LOG_LEVEL=info
-      # --- Source / behaviour (non-sensitive; defaults shown) ---
+      # --- Connector kit (microservices/report_connector.py; defaults shown) ---
+      - CONNECTOR_POLL_INTERVAL=3600            # seconds between polls
+      - CONNECTOR_REQUEST_DELAY=2               # seconds between items
+      - CONNECTOR_MAX_REPORTS=0                 # 0 = unlimited; 3 for a bounded test
+      - CONNECTOR_DRY_RUN=false                 # true: print what would be written, write nothing
+      - CONNECTOR_MAX_AGE_DAYS=7                # freshness gate
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
+      - PDF_RENDER_TIMEOUT=120                  # seconds, enforced by pdf-renderer
+      - REPORT_CONFIDENCE=50
+      - REPORT_TYPE_DEFAULT=open-source-reporting
+      - REPORT_TLP=TLP:CLEAR
+      - REPORT_AUTHOR_NAME=The Jamestown Foundation
+      - CRUCIBLE_COLLECTOR_URL=                 # classifier service; blank = default type only
+      - CLASSIFY_RETRIES=3                      # tries when the classifier itself falls back
+      - CLASSIFY_QUEUE_DIR=/state/classify-queue
+      # --- Source ---
       - JAMESTOWN_BASE_URL=https://jamestown.org
       - JAMESTOWN_FEED_URL=                     # empty = {base_url}/feed/
-      - JAMESTOWN_POLL_INTERVAL=3600            # seconds between forward feed polls (1h)
-      - JAMESTOWN_REQUEST_DELAY=2               # seconds between successive renders
-      - JAMESTOWN_MAX_REPORTS=0                 # 0 = unlimited; set to 3 for a bounded test run
-      - PLAYWRIGHT_NAV_TIMEOUT=60000            # ms; page navigation timeout
-      - JAMESTOWN_RENDER_RETRIES=3
-      - JAMESTOWN_CONFIDENCE=50                 # OpenCTI confidence 0-100 (Medium band)
-      - JAMESTOWN_REPORT_TYPE=open-source-reporting
-      - JAMESTOWN_TLP=TLP:CLEAR
-      - JAMESTOWN_AUTHOR_NAME=The Jamestown Foundation
     restart: always
-    # Caps Chromium memory to protect Elasticsearch co-located on the OpenCTI
-    # host. Tune to verified RAM headroom on the target VM.
-    mem_limit: 2g
+    mem_limit: 512m

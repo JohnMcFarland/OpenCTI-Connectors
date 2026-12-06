@@ -1,5 +1,5 @@
 # Structure-documenting defaults only. Real platform credentials and instance
-# values are supplied by docker-compose.override.yml (env vars), which is never
+# values come from docker-compose.override.yml (env vars), which is never
 # committed. Environment variables take precedence over anything set here.
 opencti:
   url: ''
@@ -10,15 +10,17 @@ connector:
   name: 'The Jamestown Foundation'
   scope: 'jamestown'
   log_level: 'info'
-jamestown:
-  base_url: 'https://jamestown.org'
-  feed_url: ''                # empty = {base_url}/feed/
+report:                       # connector kit settings (same keys in every kit connector)
   poll_interval: 3600
   request_delay: 2
   max_reports: 0
-  playwright_nav_timeout: 60000
-  render_retries: 3
+  render_timeout: 120
   confidence: 50
-  report_type: 'open-source-reporting'
+  type_default: 'open-source-reporting'
   tlp: 'TLP:CLEAR'
   author_name: 'The Jamestown Foundation'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+jamestown:
+  base_url: 'https://jamestown.org'
+  feed_url: ''                # empty = {base_url}/feed/
