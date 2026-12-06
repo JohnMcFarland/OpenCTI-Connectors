@@ -1,35 +1,47 @@
-# US News OpenCTI connector - GitHub template compose file.
-# Contains NO credentials, tokens, UUIDs, or instance-specific values.
-# The local docker-compose.override.yml supplies real values and is never
-# committed.
-version: '3'
+# U.S. News & World Report OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+# Built on the shared connector kit: the settings under "Connector kit" have the
+# same names in every kit connector.
 services:
   usnews:
     build: .
     container_name: opencti-connector-usnews
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
+      # Classify job queue; survives restarts.
+      - ./state:/state
     environment:
       # --- OpenCTI platform connection ---
       - OPENCTI_URL=
-      - OPENCTI_TOKEN=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
       # --- Connector identity ---
-      - CONNECTOR_ID=            # generate once: uuidgen
+      - CONNECTOR_ID=                           # generate once: uuidgen
       - CONNECTOR_TYPE=EXTERNAL_IMPORT
       - CONNECTOR_NAME=US News
       - CONNECTOR_SCOPE=usnews
       - CONNECTOR_LOG_LEVEL=info
-      # --- Source / behaviour (non-sensitive; defaults shown) ---
+      # --- Connector kit (microservices/report_connector.py) ---
+      - CONNECTOR_POLL_INTERVAL=86400           # seconds between polls (daily for this source)
+      - CONNECTOR_REQUEST_DELAY=2               # seconds between items
+      - CONNECTOR_MAX_REPORTS=0                 # 0 = unlimited; 3 for a bounded test
+      - CONNECTOR_DRY_RUN=false                 # true: print what would be written, write nothing
+      - CONNECTOR_MAX_AGE_DAYS=7                # freshness gate
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
+      - PDF_RENDER_TIMEOUT=120                  # seconds, enforced by pdf-renderer
+      - REPORT_CONFIDENCE=50
+      - REPORT_TYPE_DEFAULT=open-source-reporting
+      - REPORT_TLP=TLP:CLEAR
+      - REPORT_AUTHOR_NAME=US News
+      - CRUCIBLE_COLLECTOR_URL=                 # classifier service; blank = default type only
+      - CLASSIFY_RETRIES=3                      # tries when the classifier itself falls back
+      - CLASSIFY_QUEUE_DIR=/state/classify-queue
+      # --- Source ---
       # Comma-separated feed keys: money, news, health, education, opinion, travel
       - USNEWS_FEEDS=money,health,education,opinion
-      - USNEWS_POLL_INTERVAL=86400             # seconds between enumeration runs (24h)
-      - USNEWS_REQUEST_DELAY=3                 # seconds between article page loads
-      - USNEWS_MAX_REPORTS=0                   # 0 = unlimited; set to 3 for a bounded test run
-      - PLAYWRIGHT_NAV_TIMEOUT=60000           # ms; page navigation timeout
-      - USNEWS_RENDER_RETRIES=3
-      - USNEWS_CONFIDENCE=50                   # OpenCTI confidence 0-100 (Medium band)
-      - USNEWS_REPORT_TYPE=open-source-reporting
-      - USNEWS_TLP=TLP:CLEAR
-      - USNEWS_AUTHOR_NAME=US News
+      - USNEWS_NAV_TIMEOUT=60000                # ms; browser page load for the feed fetch
     restart: always
-    # Caps Chromium memory to protect Elasticsearch co-located on the OpenCTI
-    # host. Tune to verified RAM headroom on the target VM.
+    # Chromium runs in this container for the feed fetch, so the limit stays
+    # above the 512m of browser-free kit connectors.
     mem_limit: 2g
