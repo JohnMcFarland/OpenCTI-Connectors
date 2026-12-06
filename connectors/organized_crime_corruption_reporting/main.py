@@ -69,7 +69,14 @@ from pycti import OpenCTIConnectorHelper, get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
+# OCCRP-LIVEPDF-V1: pdf-renderer service client (live PDF, TLP:CLEAR file marking)
+from microservices.make_pdf import (
+    ContentUnavailable,
+    RendererUnavailable,
+    attach_pdf,
+    render_live_pdf,
+    resolve_marking_id,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -272,6 +279,8 @@ class OccrpConnector:
             )
         self.marking_id = marking["id"]
         self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
+        # OCCRP-LIVEPDF-V1: PDF file marking pinned to TLP:CLEAR
+        self.file_marking_id = resolve_marking_id(self.helper, "TLP:CLEAR")
 
         try:
             self.helper.api.vocabulary.create(
@@ -468,35 +477,40 @@ class OccrpConnector:
                     delay *= 2
         return None
 
-    def _fetch_and_render(self, url):
-        """Fetch an article page, extract content and metadata, render PDF.
+    def _fetch_metadata(self, url):
+        """Fetch an article page and extract (title, description, published_raw).
 
-        Returns (title, description, published_iso, pdf_bytes) or None on failure.
+        OCCRP-LIVEPDF-V1: metadata only; the PDF comes from the pdf-renderer.
         """
         resp = self.session.get(url, timeout=60)
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code} fetching {url}")
-
         soup = BeautifulSoup(resp.text, "lxml")
-
         title, description, published = self._extract_metadata(soup)
-        if not title:
-            title = url
-
-        content = self._extract_content(soup)
-        if content is None:
-            raise RuntimeError("No article content container found")
-
-        content_html = str(content)
-
-        pdf_bytes = render_html_to_pdf(title, str(content_html), url, session=self.session, timeout=self.pdf_render_timeout)
-        return title, description, published, pdf_bytes
+        return title or url, description, published
 
     def _fetch_and_render_with_retry(self, url):
-        return self._retry(
-            lambda: self._fetch_and_render(url),
-            f"PDF render for {url}",
-        )
+        """Metadata (retried) + live PDF via the pdf-renderer (OCCRP-LIVEPDF-V1).
+
+        Returns:
+            (title, description, published_raw, pdf_bytes_or_None), or None if
+            the metadata fetch failed after retries.
+        Raises:
+            RendererUnavailable: renderer unreachable; caller ends the cycle
+            without advancing the cursor.
+        """
+        meta = self._retry(lambda: self._fetch_metadata(url), f"Metadata fetch for {url}")
+        if meta is None:
+            return None
+        title, description, published = meta
+        byline = {"publisher": self.author_name,
+                  "published": (self._parse_published_iso(published) or "")[:10]}
+        try:
+            pdf_bytes = render_live_pdf(url, title, connector="OCCRP", byline=byline)
+        except ContentUnavailable as exc:
+            self.helper.log_warning(f"No usable live content for {url}: {exc}; Report kept without PDF")
+            pdf_bytes = None
+        return title, description, published, pdf_bytes
 
     # ------------------------------------------------------------------ #
     # Date parsing
@@ -551,19 +565,15 @@ class OccrpConnector:
 
         slug = urlparse(url).path.strip("/").rsplit("/", 1)[-1] or "article"
 
-        if len(pdf_bytes) > MAX_PDF_BYTES:
-            self.helper.log_warning(
-                f"Skipping oversized PDF for {url} ({len(pdf_bytes):,} bytes)."
-            )
+        # OCCRP-LIVEPDF-V1: one live PDF, file marked TLP:CLEAR; None -> no PDF
+        if pdf_bytes and len(pdf_bytes) > MAX_PDF_BYTES:
+            self.helper.log_warning(f"Skipping oversized PDF for {url} ({len(pdf_bytes):,} bytes).")
+            pdf_bytes = None
+        if pdf_bytes:
+            attach_pdf(self.helper, report["id"], f"occrp-{slug}-live.pdf", pdf_bytes, self.file_marking_id)
+            self.helper.log_info(f"Created Report for {url} ({title[:80]}) with live PDF")
         else:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"],
-                file_name=f"occrp-{slug}.pdf",
-                data=pdf_bytes,
-                mime_type="application/pdf",
-            )
-
-        self.helper.log_info(f"Created Report for {url} ({title[:80]})")
+            self.helper.log_info(f"Created Report for {url} ({title[:80]}) without PDF")
 
     # ------------------------------------------------------------------ #
     # Run loop
@@ -648,7 +658,16 @@ class OccrpConnector:
                         self._save_cursor(sm_idx, url_idx + 1)
                         continue
 
-                    result = self._fetch_and_render_with_retry(article_url)
+                    # OCCRP-LIVEPDF-V1: renderer down -> end cycle, cursor NOT advanced
+                    try:
+                        result = self._fetch_and_render_with_retry(article_url)
+                    except RendererUnavailable as exc:
+                        self.helper.log_error(
+                            f"pdf-renderer unavailable ({exc}); ending cycle, cursor left "
+                            f"at sitemap_idx={sm_idx} url_idx={url_idx} for retry."
+                        )
+                        stop = True
+                        break
                     if result is None:
                         failed += 1
                         self.helper.log_warning(
@@ -659,14 +678,6 @@ class OccrpConnector:
                         continue
 
                     title, description, published_raw, pdf_bytes = result
-                    if pdf_bytes is None:
-                        failed += 1
-                        self.helper.log_warning(
-                            f"Skipping {article_url}: content too large for PDF."
-                        )
-                        self._save_cursor(sm_idx, url_idx + 1)
-                        time.sleep(self.request_delay)
-                        continue
 
                     published = self._parse_published_iso(published_raw, lastmod)
                     if not published:
