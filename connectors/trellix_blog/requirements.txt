@@ -1,6 +1,4 @@
 pycti==6.9.13
-pyyaml
-requests
-curl_cffi
-beautifulsoup4
-weasyprint
+curl_cffi==0.17.0
+beautifulsoup4==4.12.3
+PyYAML==6.0.2
