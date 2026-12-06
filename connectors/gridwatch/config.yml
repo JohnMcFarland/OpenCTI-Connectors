@@ -1,0 +1,27 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'Gridwatch'
+  scope: 'gridwatch'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 3600
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
+  confidence: 50
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+gridwatch:
+  sources_file: 'sources.yml' # relative to main.py; the compose file mounts it read-only
+  only: ''                    # comma-separated profile ids; empty = all enabled profiles
+  pdf_max_mb: 50              # publisher PDF size cap
+  http_timeout: 60            # seconds per source request

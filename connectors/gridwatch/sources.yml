@@ -1,0 +1,243 @@
+# Gridwatch source registry: one profile per publisher, keyed by profile id.
+#
+# Mounted read-only into the container; adding, disabling or tuning a profile
+# is an edit and a restart, never a rebuild. An invalid profile is logged and
+# left out; the others still run. GRIDWATCH_ONLY=id1,id2 limits a run.
+#
+# Keys (see README for the full reference):
+#   name            publisher; the Report author Organization (required)
+#   description     author Organization description
+#   kind            feed | listing | sitemap | pdf_on_page | watched_page (required)
+#   urls            discovery URL(s) (required; must be on allowed_hosts)
+#   language        source language (information only)
+#   enabled         true | false (default true)
+#   allowed_hosts   exact host names pages and publisher PDFs may come from (required)
+#   include         keep an item when any term occurs in title, summary or URL
+#                   (accents folded, case-insensitive; empty = keep all)
+#   exclude         drop an item when any term occurs
+#   max_items       newest items kept per poll (default 20)
+#   date_from_page  load the page for items the discovery could not date
+#   content_selectors / strip_selectors / body_json_key   body extraction
+#   pdf_link_selector  CSS selector of the main PDF link on a publication page
+#   listing:        item_selector, link_selector, link_re, date_selector,
+#                   date_attr, summary_selector
+#   sitemap:        link_re, url_date_re (group 1 = date text in the URL)
+#   pdf_on_page:    pdf_link_re (dated by the PDF's Last-Modified header)
+#   watched_page:   update_date_re (group 1 = the stated data date), title
+#
+# Terms are ASCII transliterations; matching folds accents (a-umlaut -> a,
+# o-slash -> o, sharp s -> ss), so they match the source spelling.
+
+profiles:
+
+  bka_zuwanderung:
+    name: Bundeskriminalamt
+    description: Bundeskriminalamt (BKA), German Federal Criminal Police Office. Publishes the
+      Bundeslagebild "Kriminalitaet im Kontext von Zuwanderung" (crime in the context of immigration).
+    kind: pdf_on_page
+    urls:
+      - https://www.bka.de/DE/AktuelleInformationen/StatistikenLagebilder/Lagebilder/KriminalitaetImKontextVonZuwanderung/kriminalitaetImKontextVonZuwanderung_node.html
+    language: de
+    allowed_hosts: [www.bka.de, bka.de]
+    pdf_link_re: '(?i)zuwanderung[^/]*\.pdf'
+    max_items: 10
+    enabled: false   # www.bka.de does not answer automated clients (connect timeout)
+
+  bra:
+    name: Brottsforebyggande radet
+    description: Bra (Swedish National Council for Crime Prevention). Reports and news on crime
+      statistics, including crime among people born abroad.
+    kind: sitemap
+    urls:
+      - https://bra.se/sitemapindex.xml
+    language: sv
+    allowed_hosts: [bra.se]
+    link_re: '^https://bra\.se/(rapporter|nyheter)/arkiv/\d{4}-\d{2}-\d{2}-'
+    url_date_re: '/arkiv/(\d{4}-\d{2}-\d{2})-'
+    include: [invandr, utland, utrikes, migra, asyl, manniskosmuggl, manniskohandel,
+              ursprung, immigra, foreign-born, foreign born]
+    content_selectors: [main]
+    pdf_link_selector: 'main a[href*="/download/"][href$=".pdf"]'
+    enabled: true
+
+  dst:
+    name: Danmarks Statistik
+    description: Statistics Denmark. Releases on crime (convictions, reported offences, victims,
+      recidivism) and the yearly "Indvandrere i Danmark" publication.
+    kind: listing
+    urls:
+      - https://www.dst.dk/da/Statistik/udgivelser?msi=4&si=3414
+      - https://www.dst.dk/da/Statistik/udgivelser?msi=1&si=3401
+    language: da
+    allowed_hosts: [www.dst.dk, dst.dk]
+    item_selector: div.release-row
+    link_selector: .flash-link a
+    date_selector: .rel-type-date
+    summary_selector: .flash-text
+    include: [kriminal, straf, domme, domt, anmeld, indbrud, forbrydelse, ofre for,
+              tilbagefald, vold, indvandrere i danmark]
+    pdf_link_selector: 'a[href^="/nytpdf/"]'
+    enabled: true
+
+  ssmsi:
+    name: Service statistique ministeriel de la securite interieure
+    description: SSMSI, statistics service of the French Interior Ministry (Interstats). Publications
+      on recorded crime and delinquency, including the nationality of persons implicated.
+    kind: listing
+    urls:
+      - https://www.interieur.gouv.fr/Interstats/Actualites
+    language: fr
+    allowed_hosts: [www.interieur.gouv.fr, interieur.gouv.fr]
+    link_re: '/Interstats/Actualites/[A-Za-z0-9]'
+    date_from_page: true
+    max_items: 15
+    pdf_link_selector: 'a[href*="/content/download/"]'
+    enabled: false   # Interstats refuses automated clients (HTTP 403); see ssmsi_bases
+
+  ssmsi_bases:
+    name: Service statistique ministeriel de la securite interieure
+    description: SSMSI, statistics service of the French Interior Ministry. Annual communal,
+      departmental and regional bases of crime recorded by the police and gendarmerie, from 2016,
+      published on data.gouv.fr. One Report per yearly release.
+    kind: datagouv
+    urls:
+      - https://www.data.gouv.fr/datasets/bases-statistiques-communale-departementale-et-regionale-de-la-delinquance-enregistree-par-la-police-et-la-gendarmerie-nationales
+    language: fr
+    allowed_hosts: [www.data.gouv.fr, static.data.gouv.fr]
+    max_items: 1
+    enabled: true
+
+  europol:
+    name: Europol
+    description: Europol, the European Union Agency for Law Enforcement Cooperation. Newsroom items on
+      migrant smuggling, trafficking in human beings and document fraud.
+    kind: feed
+    urls:
+      - https://www.europol.europa.eu/cms/api/rss/news
+    language: en
+    allowed_hosts: [www.europol.europa.eu]
+    include: [smuggl, trafficking in human beings, human trafficking, trafficking of human,
+              document fraud, false document, forged document, fraudulent document, migrant,
+              illegal immigration, irregular migration, sham marriage, exploitation]
+    date_from_page: true
+    body_json_key: body
+    enabled: true
+
+  frontex:
+    name: Frontex
+    description: Frontex, the European Border and Coast Guard Agency. News releases and monthly
+      updates on irregular border crossings, smuggling and document fraud.
+    kind: feed
+    urls:
+      - https://www.frontex.europa.eu/media-centre/news/news-release/feed
+    language: en
+    allowed_hosts: [www.frontex.europa.eu, frontex.europa.eu]
+    include: [irregular, border crossing, migra, migrant smuggl, people smuggl, human smuggl,
+              smuggling of migrants, human traffick, trafficking in human, trafficking of human,
+              document fraud, forged, returns, return operation]
+    exclude: [recruitment, graduate, vacanc]
+    enabled: true
+
+  texas_dps:
+    name: Texas Department of Public Safety
+    description: Texas Department of Public Safety (DPS). Texas criminal illegal noncitizen data,
+      updated periodically from Secure Communities status indicators.
+    kind: watched_page
+    urls:
+      - https://www.dps.texas.gov/section/crime-records/texas-criminal-illegal-noncitizen-data
+    language: en
+    allowed_hosts: [www.dps.texas.gov]
+    title: Texas Criminal Illegal Noncitizen Data
+    update_date_re: 'June 1, 2011,?\s+and\s+(\w+\.?\s+\d{1,2}\s*,?\s*\d{4})'
+    content_selectors: [article, main]
+    enabled: true
+
+  ice:
+    name: U.S. Immigration and Customs Enforcement
+    description: U.S. Immigration and Customs Enforcement (ICE). News releases on enforcement and
+      removal, human smuggling and trafficking, and document and benefit fraud.
+    kind: feed
+    urls:
+      - https://www.ice.gov/rss/news/356
+      - https://www.ice.gov/rss/news/168
+      - https://www.ice.gov/rss/news/165
+    language: en
+    allowed_hosts: [www.ice.gov]
+    max_items: 40
+    content_selectors: [article, main]
+    enabled: true
+
+  cbp:
+    name: U.S. Customs and Border Protection
+    description: U.S. Customs and Border Protection (CBP). National media releases, including the
+      monthly operational update on border encounters.
+    kind: listing
+    urls:
+      - https://www.cbp.gov/newsroom/national-media-release
+    language: en
+    allowed_hosts: [www.cbp.gov]
+    item_selector: li.usa-collection__item
+    link_selector: .usa-collection__heading a
+    date_selector: .usa-collection__calendar-date
+    summary_selector: .views-pages-body-padding
+    include: [monthly, operational update, encounter, apprehen, illegal alien, migrant, smuggl,
+              traffick, border crossing, gotaway, fraudulent document, removal, deport]
+    content_selectors: [article, main]
+    enabled: true
+
+  ussc:
+    name: United States Sentencing Commission
+    description: United States Sentencing Commission (USSC). Quick Facts on immigration offenses
+      (illegal reentry, alien smuggling) and non-U.S. citizen federal offenders.
+    kind: pdf_on_page
+    urls:
+      - https://www.ussc.gov/research/quick-facts/illegal-reentry
+      - https://www.ussc.gov/research/quick-facts/alien-smuggling
+      - https://www.ussc.gov/research/quick-facts/non-us-citizen-federal-offenders
+    language: en
+    allowed_hosts: [www.ussc.gov]
+    pdf_link_re: '/quick-facts/[^/]+\.pdf$'
+    enabled: true
+
+  uk_home_office:
+    name: Home Office
+    description: UK Home Office. Immigration system statistics (quarterly release) and related
+      official statistics on irregular migration, returns and modern slavery.
+    kind: feed
+    urls:
+      - https://www.gov.uk/search/research-and-statistics.atom?organisations%5B%5D=home-office&content_store_document_type=statistics_published
+    language: en
+    allowed_hosts: [www.gov.uk, assets.publishing.service.gov.uk]
+    include: [immigration, migration, migrant, small boat, asylum, returns, foreign national,
+              modern slavery, detention, visa, border]
+    exclude: [earnings, income tax, statistical compliance]
+    content_selectors: [main]
+    enabled: true
+
+  cbs:
+    name: Centraal Bureau voor de Statistiek
+    description: CBS (Statistics Netherlands). Releases on crime, suspects and victims by migration
+      background or origin.
+    kind: feed
+    urls:
+      - https://www.cbs.nl/nl-nl/rss-feeds/veiligheid-en-recht
+    language: nl
+    allowed_hosts: [www.cbs.nl]
+    include: [migratieachtergrond, herkomst, asiel, migrant, nationaliteit, vreemdeling,
+              mensenhandel, mensensmokkel, buitenland, statushouder, migratie, immigra]
+    exclude: [emancipatie]
+    pdf_link_selector: 'a[href$=".pdf"]'
+    enabled: true
+
+  bmi_pmk:
+    name: Bundesministerium des Innern
+    description: Bundesministerium des Innern (BMI), German Federal Ministry of the Interior. Yearly
+      nationwide figures on politically motivated crime (PMK).
+    kind: pdf_on_page
+    urls:
+      - https://www.bmi.bund.de/DE/themen/sicherheit/kriminalitaetsbekaempfung-und-gefahrenabwehr/politisch-motivierte-kriminalitaet/politisch-motivierte-kriminalitaet-node.html
+    language: de
+    allowed_hosts: [www.bmi.bund.de]
+    pdf_link_re: '(?i)pmk[^/]*\.pdf'
+    max_items: 10
+    enabled: false   # www.bmi.bund.de refuses automated clients (HTTP 403)
