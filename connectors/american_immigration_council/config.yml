@@ -1,0 +1,27 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'American Immigration Council'
+  scope: 'american_immigration_council'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 86400        # seconds between polls (24h)
+  request_delay: 10
+  max_reports: 0
+  render_timeout: 120
+  confidence: 50
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  author_name: 'American Immigration Council'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+american_immigration_council:
+  base_url: 'https://www.americanimmigrationcouncil.org'
+  post_types: 'blog,report,posts'
+  promo_exclude: 'impact (snapshot|report)|(end[- ]of[- ]year|mid[- ]year) (impact )?report|\bdonat(e|ion|ions)\b|\bgala\b|\bwebinar\b|\bjob (opening|posting)s?\b|we.re hiring|^(event|join us)\b'
