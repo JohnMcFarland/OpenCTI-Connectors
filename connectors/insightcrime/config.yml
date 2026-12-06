@@ -1,5 +1,5 @@
 # Structure-documenting defaults only. Real platform credentials and instance
-# values are supplied by docker-compose.override.yml (env vars), which is never
+# values come from docker-compose.override.yml (env vars), which is never
 # committed. Environment variables take precedence over anything set here.
 opencti:
   url: ''
@@ -10,15 +10,17 @@ connector:
   name: 'InSight Crime'
   scope: 'insightcrime'
   log_level: 'info'
-insightcrime:
-  base_url: 'https://insightcrime.org'
-  per_page: 100
-  poll_interval: 86400        # seconds between enumeration runs (24h)
-  request_delay: 2            # seconds between renders; no crawl-delay in robots.txt
-  max_reports: 0              # 0 = unlimited; set to 3 for a bounded test
-  render_retries: 3
-  pdf_render_timeout: 120       # seconds; wall-clock cap on a single WeasyPrint render
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 86400        # seconds between polls (24h)
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
   confidence: 50
-  report_type: 'open-source-reporting'
+  type_default: 'open-source-reporting'
   tlp: 'TLP:CLEAR'
   author_name: 'InSight Crime'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+insightcrime:
+  base_url: 'https://insightcrime.org'
+  per_page: 100               # posts per REST request (max 100)

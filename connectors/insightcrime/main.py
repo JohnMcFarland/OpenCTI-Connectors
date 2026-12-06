@@ -1,131 +1,69 @@
 """
 InSight Crime OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests articles from
-https://insightcrime.org as container-only OpenCTI Reports, one per
-post, with two PDFs attached per Report:
+External-import connector that ingests articles from https://insightcrime.org
+(organized crime in Latin America and the Caribbean) as OpenCTI Reports, one
+per post, each with a PDF of the article attached.
 
-  1. REST API PDF -- rendered from the WP REST `content.rendered` payload via
-     WeasyPrint. This is the structured content as WordPress stores it: clean,
-     fast, no network fetch beyond embedded images.
-  2. Live HTML PDF -- fetched from the article URL, article body extracted from
-     the Newspack theme post-content container with BeautifulSoup, cruft stripped,
-     rendered via WeasyPrint. This captures the page as a reader sees it and
-     serves as the auditor/processor reference.
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-Collection model (WordPress REST API + ascending-id cursor)
------------------------------------------------------------
-InSight Crime is a WordPress site with Newspack theme (~5-6k posts on organized
-crime in Latin America). The WordPress REST API (/wp-json/wp/v2/posts) is fully
-open: no WAF gating, no API key, standard pagination. The REST API is the sole
-enumeration surface.
+- Source: the WordPress REST API (/wp-json/wp/v2/posts). Each post carries its
+  title, excerpt, dates, author id, category and tag ids, link and full
+  article HTML (content.rendered), so the live page is never loaded.
+- Window: each poll reads only the posts published inside the freshness
+  window (CONNECTOR_MAX_AGE_DAYS), oldest first, INSIGHTCRIME_PER_PAGE per
+  request. Older posts could never be written (the gate rejects them), so no
+  cursor is kept; the Report id check makes re-reading the window safe.
+- Names: WordPress authors, categories and tags are looked up once per poll
+  so the description can name them.
+- Scope: posts in the "InSight Crime Podcast" or "Audio" categories (audio
+  content, not articles) and job listings (/work-with-us...) are skipped.
+- Body: content.rendered with site widgets (donation boxes, pop-ups, sharing
+  and related-post blocks, navigation, comments, footers) removed.
+- Description: "By <author>. Categories: ... Tags: ..." followed by the
+  excerpt.
 
-Enumeration walks all posts in ascending post-id order (orderby=id&order=asc)
-behind a persisted positional {page, index} cursor held in OpenCTI connector state.
-Ascending id is used, not date: post ids are monotonic and stable. New posts always
-receive the highest ids and land on the last page, so a positional cursor walked
-from page 1 is stable for the historical backfill and, once it reaches the tail,
-naturally picks up freshly-appended posts on each subsequent poll.
-
-The WordPress REST API caps pagination at 100 pages (10,000 posts with per_page=100).
-When the cursor reaches page 100 on a full page, it shifts the query window forward
-by adding `after=<date of last processed post>` and resetting to page 1. This
-sliding-window approach handles any corpus size.
-
-Article content (title, date, excerpt, full HTML body) is read directly from the
-REST payload's `content.rendered` field for the REST API PDF. The live HTML PDF
-requires a second HTTP request to the article URL, but both use WeasyPrint (no
-browser automation required).
-
-Per-post title, excerpt (description), publication date, link, category ids, and
-tag ids are read directly from the REST payload. WP authors are resolved once at
-startup via the users endpoint and cached; each post's byline is included in the
-Report description but the createdBy field uses the single Organization identity.
-WP categories (42, including 20+ country categories) and tags (307, criminal
-organizations, crime types, countries) are cached at startup and included in the
-Report description.
-
-Content filtering
------------------
-Posts in the "InSight Crime Podcast" or "Audio" categories are skipped during
-enumeration (these are podcast/audio content, not articles).
-
-Deduplication and crash-safety
-------------------------------
-Dedup keys on a deterministic Report STIX id derived from the article URL
-(uuid5 over the URL). Before rendering, the connector checks report.read(id) and
-skips if the Report already exists. For a new post it creates the External Reference
-(upsert-safe), then the Report (with the deterministic stix_id), then attaches the
-PDF. Because the existence check keys on the Report id (not on the External
-Reference), every sub-write is idempotent and a crash anywhere leaves the post still
-"not done"; the next poll re-enters and completes it.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain Objects, no
-Observables, no Relationships, no Labels. Named-entity / IOC extraction is a
-separate, out-of-scope downstream phase. Keeping this connector container-only makes
-it purely additive and prevents it from acting as a graph-contamination vector.
-
-Key decisions
--------------
-- Collection requirement: CR94
-- Container type: Report (external intelligence). Never Incident Response.
-- TLP: CLEAR (free, publicly published source).
-- Author: the single "InSight Crime" Organization identity. Never the connector
-  account.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: a single blanket value (Medium band: editorial secondary analysis).
-- Category filtering: skip "InSight Crime Podcast" and "Audio" categories.
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
-import html as html_mod
+import html
 import os
 import re
 import sys
 import time
-import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 import requests
-import yaml
 from bs4 import BeautifulSoup
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
+from microservices.report_connector import (  # noqa: E402
+    MAX_DESCRIPTION_CHARS,
+    Article,
+    ReportConnector,
+)
 
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
+# Browser User-Agent for the REST client.
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+MAX_PER_PAGE = 100              # WordPress REST cap
+MIN_VALID_YEAR = 2000           # older (or placeholder) dates count as undated
+REST_FIELDS = "id,date_gmt,modified_gmt,link,title,excerpt,content,author,categories,tags"
 
-MAX_PER_PAGE = 100
-MAX_WP_PAGES = 100
-
-MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
-
-# Categories to skip (podcast/audio content, not articles).
+# Categories whose posts are audio content, not articles (matched on the
+# lower-cased category name).
 SKIP_CATEGORY_NAMES = {"insight crime podcast", "audio"}
 
-# Newspack theme content selectors (tried in order).
-LIVE_CONTENT_SELECTORS = [
-    ".entry-content",
-    ".post-content",
-    "article",
-]
+# Job listings are published as posts under this path prefix.
+JOB_PATH_PREFIX = "/work-with-us"
 
+# Site widgets removed from the article HTML before it is rendered.
 STRIP_SELECTORS = [
     ".wp-block-newspack-blocks-donate",
     ".newspack-popup",
@@ -138,711 +76,329 @@ STRIP_SELECTORS = [
     "footer",
 ]
 
+
 def _strip_html(value):
+    """
+    Input:  raw string that may contain tags/entities (may be empty/None).
+    Process: remove tags, decode entities, collapse whitespace.
+    Output: plain text.
+    """
     if not value:
         return ""
-    return html_mod.unescape(re.sub(r"<[^>]+>", "", value)).strip()
+    no_tags = re.sub(r"<[^>]+>", " ", value)
+    return " ".join(html.unescape(no_tags).split())
 
 
+def _clean_body(content_html):
+    """
+    Input:  the post's content.rendered HTML.
+    Process: parse it and remove every element matching STRIP_SELECTORS.
+    Output: cleaned HTML string ("" for an empty body).
+    """
+    if not content_html:
+        return ""
+    soup = BeautifulSoup(content_html, "lxml")
+    for selector in STRIP_SELECTORS:
+        for el in soup.select(selector):
+            el.decompose()
+    # lxml wraps a fragment in <html><body>; return only the body's contents.
+    root = soup.body if soup.body is not None else soup
+    return root.decode_contents().strip()
 
-class InsightCrimeConnector:
-    """External-import connector that mirrors InSight Crime posts into Reports."""
 
-    def __init__(self):
-        config_file_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )
-        config = {}
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
+def _published_iso(post):
+    """
+    Input:  a REST post dict.
+    Process: date_gmt, else modified_gmt (both naive UTC); a year below
+             MIN_VALID_YEAR or an unparseable value counts as no date.
+    Output: ISO 8601 string with +00:00, or None.
+    """
+    for key in ("date_gmt", "modified_gmt"):
+        raw = post.get(key)
+        if not raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            continue
+        if dt.year >= MIN_VALID_YEAR:
+            return dt.replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    return None
 
-        self.helper = OpenCTIConnectorHelper(config)
 
+def _post_title(post):
+    """
+    Input:  a REST post dict.
+    Process: strip tags and entities from title.rendered.
+    Output: plain-text title ("" when missing).
+    """
+    return _strip_html((post.get("title") or {}).get("rendered", ""))
+
+
+def _is_job_listing(url):
+    """
+    Input:  a post link.
+    Process: test whether its path starts with the job-listing prefix.
+    Output: True for a job listing.
+    """
+    return urlparse(url or "").path.lower().startswith(JOB_PATH_PREFIX)
+
+
+def _window_days():
+    """
+    Input:  CONNECTOR_MAX_AGE_DAYS (the shared freshness gate's setting).
+    Process: same parsing as the gate: a bad or non-positive value means 7.
+    Output: window length in days.
+    """
+    try:
+        v = int(os.environ.get("CONNECTOR_MAX_AGE_DAYS", 7))
+        return v if v > 0 else 7
+    except ValueError:
+        return 7
+
+
+class InsightCrimeConnector(ReportConnector):
+    """Mirrors InSight Crime posts into Reports (source parts only)."""
+
+    NAME = "InSight Crime"
+    AUTHOR_DESCRIPTION = ("Investigative journalism organization covering organized crime "
+                          "in Latin America and the Caribbean. Source organization for "
+                          "ingested reports.")
+    FILE_PREFIX = "insightcrime"
+    RENDER_MODE = "html"
+    REFERENCE_DESCRIPTION = "Source article on insightcrime.org"
+    MAIN_FILE = __file__
+
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings; prepare the REST session and the
+                 empty name lookups (filled on each poll).
+        Output: None.
+        """
         self.base_url = get_config_variable(
-            "INSIGHTCRIME_BASE_URL",
-            ["insightcrime", "base_url"], config,
-            default="https://insightcrime.org",
-        ).rstrip("/")
+            "INSIGHTCRIME_BASE_URL", ["insightcrime", "base_url"], config,
+            default="https://insightcrime.org").rstrip("/")
         self.api_url = f"{self.base_url}/wp-json/wp/v2/posts"
-
         self.per_page = get_config_variable(
-            "INSIGHTCRIME_PER_PAGE",
-            ["insightcrime", "per_page"], config,
-            isNumber=True, default=MAX_PER_PAGE,
-        )
+            "INSIGHTCRIME_PER_PAGE", ["insightcrime", "per_page"], config,
+            isNumber=True, default=MAX_PER_PAGE)
         if self.per_page > MAX_PER_PAGE or self.per_page < 1:
             self.per_page = MAX_PER_PAGE
-
-        self.poll_interval = get_config_variable(
-            "INSIGHTCRIME_POLL_INTERVAL",
-            ["insightcrime", "poll_interval"], config,
-            isNumber=True, default=86400,
-        )
-
-        self.request_delay = get_config_variable(
-            "INSIGHTCRIME_REQUEST_DELAY",
-            ["insightcrime", "request_delay"], config,
-            isNumber=True, default=2,
-        )
-
-        self.max_reports = get_config_variable(
-            "INSIGHTCRIME_MAX_REPORTS",
-            ["insightcrime", "max_reports"], config,
-            isNumber=True, default=0,
-        )
-
-        self.render_retries = get_config_variable(
-            "INSIGHTCRIME_RENDER_RETRIES",
-            ["insightcrime", "render_retries"], config,
-            isNumber=True, default=3,
-        )
-
-        self.pdf_render_timeout = get_config_variable(
-            "INSIGHTCRIME_PDF_RENDER_TIMEOUT",
-            ["insightcrime", "pdf_render_timeout"],
-            config,
-            isNumber=True,
-            default=120,
-        )
-
-        self.confidence = get_config_variable(
-            "INSIGHTCRIME_CONFIDENCE",
-            ["insightcrime", "confidence"], config,
-            isNumber=True, default=50,
-        )
-        self.report_type = get_config_variable(
-            "INSIGHTCRIME_REPORT_TYPE",
-            ["insightcrime", "report_type"], config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "INSIGHTCRIME_TLP",
-            ["insightcrime", "tlp"], config,
-            default="TLP:CLEAR",
-        )
-        self.author_name = get_config_variable(
-            "INSIGHTCRIME_AUTHOR_NAME",
-            ["insightcrime", "author_name"], config,
-            default="InSight Crime",
-        )
-
         self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": BROWSER_UA,
-            "Accept": "application/json, */*",
-        })
-
-        self.author_id = None
-        self.marking_id = None
-        self._work_id = None
-        self._wp_authors = {}
-        self._wp_categories = {}
-        self._wp_tags = {}
-        self._skip_category_ids = set()
+        self.session.headers.update({"User-Agent": BROWSER_UA, "Accept": "application/json, */*"})
+        # WordPress id -> name lookups; each keeps its last successful read.
+        self.wp_authors = {}
+        self.wp_categories = {}
+        self.wp_tags = {}
+        self.skip_category_ids = set()
 
     # ------------------------------------------------------------------ #
-    # Cursor helpers
+    # REST
     # ------------------------------------------------------------------ #
 
-    def _scope_sig(self):
-        return "all"
-
-    def _save_cursor(self, page, index, window_after=None):
-        self.helper.set_state({
-            "page": page,
-            "index": index,
-            "window_after": window_after,
-            "scope_sig": self._scope_sig(),
-        })
-
-    # ------------------------------------------------------------------ #
-    # Initialisation
-    # ------------------------------------------------------------------ #
-
-    def _resolve_graph_references(self):
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name=self.author_name,
-            description="Investigative journalism organization covering organized crime "
-                        "in Latin America and the Caribbean. Source organization for "
-                        "ingested reports.",
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(
-            f"Resolved author identity '{self.author_name}': {self.author_id}"
-        )
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
+    def _get(self, url, params, label, level="error"):
+        """
+        Input:  endpoint URL, query params, a label for logs and the log
+                level for a failure.
+        Process: GET the endpoint. HTTP 400 (past the last page) is an empty
+                 list; any other failure is None.
+        Output: (list or None, total from X-WP-Total or None).
+        """
         try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(
-                f"Ensured report_type vocabulary value: {self.report_type}"
-            )
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
-
-        self._cache_wp_authors()
-        self._cache_wp_categories()
-        self._cache_wp_tags()
-
-        total = self._probe_total()
-        if total is None:
-            self.helper.log_error(
-                f"REST endpoint {self.api_url} unreachable at startup; entering poll "
-                f"loop anyway and retrying next cycle."
-            )
-        else:
-            self.helper.log_info(
-                f"REST endpoint reachable: {total} posts reported by API "
-                f"(WP caps at 9999; actual count may be higher)."
-            )
-
-    def _cache_wp_authors(self):
-        page = 1
-        while True:
-            try:
-                resp = self.session.get(
-                    f"{self.base_url}/wp-json/wp/v2/users",
-                    params={
-                        "per_page": MAX_PER_PAGE,
-                        "page": page,
-                        "_fields": "id,name",
-                    },
-                    timeout=30,
-                )
-                if resp.status_code == 400:
-                    break
-                resp.raise_for_status()
-                users = resp.json()
-                if not users:
-                    break
-                for u in users:
-                    self._wp_authors[u["id"]] = u.get("name", "")
-                if len(users) < MAX_PER_PAGE:
-                    break
-                page += 1
-            except Exception as exc:
-                self.helper.log_warning(f"Could not cache WP authors page {page}: {exc}")
-                break
-        self.helper.log_info(f"Cached {len(self._wp_authors)} WP authors.")
-
-    def _cache_wp_categories(self):
-        page = 1
-        while True:
-            try:
-                resp = self.session.get(
-                    f"{self.base_url}/wp-json/wp/v2/categories",
-                    params={
-                        "per_page": MAX_PER_PAGE,
-                        "page": page,
-                        "_fields": "id,name",
-                    },
-                    timeout=30,
-                )
-                if resp.status_code == 400:
-                    break
-                resp.raise_for_status()
-                cats = resp.json()
-                if not cats:
-                    break
-                for cat in cats:
-                    cat_name = cat.get("name", "")
-                    self._wp_categories[cat["id"]] = cat_name
-                    if cat_name.lower() in SKIP_CATEGORY_NAMES:
-                        self._skip_category_ids.add(cat["id"])
-                if len(cats) < MAX_PER_PAGE:
-                    break
-                page += 1
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"Could not cache WP categories page {page}: {exc}"
-                )
-                break
-        self.helper.log_info(
-            f"Cached {len(self._wp_categories)} WP categories "
-            f"(skipping {len(self._skip_category_ids)} podcast/audio categories)."
-        )
-
-    def _cache_wp_tags(self):
-        page = 1
-        while True:
-            try:
-                resp = self.session.get(
-                    f"{self.base_url}/wp-json/wp/v2/tags",
-                    params={
-                        "per_page": MAX_PER_PAGE,
-                        "page": page,
-                        "_fields": "id,name",
-                    },
-                    timeout=30,
-                )
-                if resp.status_code == 400:
-                    break
-                resp.raise_for_status()
-                tags = resp.json()
-                if not tags:
-                    break
-                for tag in tags:
-                    self._wp_tags[tag["id"]] = tag.get("name", "")
-                if len(tags) < MAX_PER_PAGE:
-                    break
-                page += 1
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"Could not cache WP tags page {page}: {exc}"
-                )
-                break
-        self.helper.log_info(f"Cached {len(self._wp_tags)} WP tags.")
-
-    def _probe_total(self):
-        try:
-            resp = self.session.get(
-                self.api_url,
-                params={"per_page": 1, "orderby": "id", "order": "asc", "_fields": "id"},
-                timeout=60,
-            )
-            resp.raise_for_status()
-            return int(resp.headers.get("X-WP-Total", "0"))
-        except Exception:
-            return None
-
-    # ------------------------------------------------------------------ #
-    # REST enumeration
-    # ------------------------------------------------------------------ #
-
-    def _fetch_page(self, page, window_after=None):
-        params = {
-            "per_page": self.per_page,
-            "page": page,
-            "orderby": "id",
-            "order": "asc",
-            "_fields": "id,date_gmt,modified_gmt,link,title,excerpt,content,author,categories,tags",
-        }
-        if window_after:
-            params["after"] = window_after
-        try:
-            resp = self.session.get(self.api_url, params=params, timeout=90)
-        except Exception as exc:
-            self.helper.log_error(f"Failed to fetch page {page}: {exc}")
-            return None
+            resp = self.session.get(url, params=params, timeout=90)
+        except Exception as exc:  # noqa: BLE001
+            self.log(level, f"Failed to fetch {label}: {exc}")
+            return None, None
         if resp.status_code == 400:
-            return []
+            return [], 0
         if resp.status_code != 200:
-            self.helper.log_error(
-                f"Page {page} returned HTTP {resp.status_code}; skipping this cycle."
-            )
-            return None
+            self.log(level, f"{label} returned HTTP {resp.status_code}.")
+            return None, None
         try:
             data = resp.json()
         except ValueError as exc:
-            self.helper.log_error(f"Page {page} returned non-JSON body: {exc}")
+            self.log(level, f"{label} returned a non-JSON body: {exc}")
+            return None, None
+        total = resp.headers.get("X-WP-Total")
+        return (data if isinstance(data, list) else None), (int(total) if total and total.isdigit() else None)
+
+    def _read_names(self, kind):
+        """
+        Input:  "users", "categories" or "tags".
+        Process: page through /wp-json/wp/v2/<kind> reading id and name.
+        Output: dict id -> name, or None when the first page failed.
+        """
+        names, page = {}, 1
+        while True:
+            batch, _total = self._get(f"{self.base_url}/wp-json/wp/v2/{kind}",
+                                      {"per_page": MAX_PER_PAGE, "page": page, "_fields": "id,name"},
+                                      f"{kind} page {page}", level="warning")
+            if batch is None:
+                return names if page > 1 else None
+            for row in batch:
+                if isinstance(row, dict) and "id" in row:
+                    names[row["id"]] = html.unescape(row.get("name") or "")
+            if len(batch) < MAX_PER_PAGE:
+                return names
+            page += 1
+            time.sleep(self.request_delay)
+
+    def _load_names(self):
+        """
+        Input:  none.
+        Process: refresh the author, category and tag lookups; a failed read
+                 keeps the previous lookup. The audio category ids are taken
+                 from the category names.
+        Output: True when the category lookup is available (the audio filter
+                depends on it).
+        """
+        for kind, attr in (("users", "wp_authors"), ("categories", "wp_categories"), ("tags", "wp_tags")):
+            names = self._read_names(kind)
+            if names is not None:
+                setattr(self, attr, names)
+            # Space the REST requests out (the site rate-limits bursts).
+            time.sleep(self.request_delay)
+        self.skip_category_ids = {cid for cid, name in self.wp_categories.items()
+                                  if name.strip().lower() in SKIP_CATEGORY_NAMES}
+        return bool(self.wp_categories)
+
+    def fetch_items(self, now=None):
+        """
+        Input:  now (for tests).
+        Process: refresh the name lookups, then read every post published
+                 inside the freshness window, oldest first. Without the
+                 category lookup the audio filter cannot work, so the fetch
+                 fails. A failure on the first post page fails the fetch; a
+                 later failure keeps the pages already read.
+        Output: list of post dicts, or None when the fetch failed.
+        """
+        if not self._load_names():
+            self.log("error", "Category names unavailable; skipping this cycle.")
             return None
-        return data if isinstance(data, list) else None
+        after = ((now or datetime.now(timezone.utc)) - timedelta(days=_window_days())).strftime("%Y-%m-%dT%H:%M:%S")
+        posts, page = [], 1
+        while True:
+            params = {"per_page": self.per_page, "page": page, "after": after,
+                      "orderby": "date", "order": "asc", "_fields": REST_FIELDS}
+            batch, _total = self._get(self.api_url, params, f"posts page {page}")
+            if batch is None:
+                if page == 1:
+                    return None
+                self.log("warning", f"Page {page} failed; using the {len(posts)} posts already read.")
+                return posts
+            posts.extend(batch)
+            if len(batch) < self.per_page:
+                return posts
+            page += 1
+            time.sleep(self.request_delay)
 
-    def _is_podcast_or_audio(self, post):
-        """Return True if the post belongs to a skipped category."""
-        cat_ids = post.get("categories", [])
-        return bool(self._skip_category_ids.intersection(cat_ids))
+    # ------------------------------------------------------------------ #
+    # Description
+    # ------------------------------------------------------------------ #
 
-    @staticmethod
-    def _report_id(link):
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, link))
-
-    @staticmethod
-    def _published_iso(post):
-        for key in ("date_gmt", "modified_gmt"):
-            raw = post.get(key)
-            if not raw:
-                continue
-            try:
-                dt = datetime.fromisoformat(raw)
-            except (TypeError, ValueError):
-                continue
-            if dt.year >= 2000:
-                return dt.replace(tzinfo=timezone.utc).strftime(
-                    "%Y-%m-%dT%H:%M:%S+00:00"
-                )
-        return None
-
-    def _author_byline(self, post):
-        author_id = post.get("author")
-        if author_id and author_id in self._wp_authors:
-            return self._wp_authors[author_id]
-        return ""
+    def _author_name(self, post):
+        """
+        Input:  a REST post.
+        Process: look its author id up in the author names.
+        Output: display name ("" when unknown).
+        """
+        return self.wp_authors.get(post.get("author"), "")
 
     @staticmethod
-    def _post_title(post):
-        return _strip_html((post.get("title") or {}).get("rendered", ""))
+    def _names(ids, lookup):
+        """
+        Input:  a list of WordPress ids and an id -> name lookup.
+        Process: map each id to its name (the id itself when unknown).
+        Output: list of names.
+        """
+        return [lookup.get(i, str(i)) for i in ids or [] if i]
 
-    def _category_names(self, post):
-        cat_ids = post.get("categories", [])
-        return [self._wp_categories.get(c, str(c)) for c in cat_ids if c]
-
-    def _tag_names(self, post):
-        tag_ids = post.get("tags", [])
-        return [self._wp_tags.get(t, str(t)) for t in tag_ids if t]
-
-    def _format_byline(self, post):
-        byline = self._author_byline(post)
-        cats = self._category_names(post)
-        if cats:
-            byline = f"{byline}  |  {', '.join(cats)}" if byline else ", ".join(cats)
-        return byline
-
-    def _build_description(self, post):
-        """Build Report description with byline, categories, and excerpt."""
+    def build_description(self, post):
+        """
+        Input:  a REST post.
+        Process: "By <author>.", "Categories: ...", "Tags: ..." (each when
+                 known), then the excerpt; capped at MAX_DESCRIPTION_CHARS.
+        Output: description string.
+        """
         parts = []
-        byline = self._author_byline(post)
-        if byline:
-            parts.append(f"By {byline}.")
-
-        cats = self._category_names(post)
+        author = self._author_name(post)
+        if author:
+            parts.append(f"By {author}.")
+        cats = self._names(post.get("categories"), self.wp_categories)
         if cats:
             parts.append(f"Categories: {', '.join(cats)}.")
-
-        tags = self._tag_names(post)
+        tags = self._names(post.get("tags"), self.wp_tags)
         if tags:
             parts.append(f"Tags: {', '.join(tags)}.")
-
         excerpt = _strip_html((post.get("excerpt") or {}).get("rendered", ""))
         if excerpt:
             parts.append(excerpt)
-
-        return " ".join(parts)
-
-    # ------------------------------------------------------------------ #
-    # PDF rendering (WeasyPrint)
-    # ------------------------------------------------------------------ #
-
-    def _retry(self, fn, label):
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return fn()
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"{label} attempt {attempt}/{self.render_retries} failed: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
-
-    def _render_api_pdf(self, post):
-        """Render REST API content to PDF via render_html_to_pdf."""
-        title = self._post_title(post)
-        content_html = (post.get("content") or {}).get("rendered", "")
-        url = post.get("link", "")
-
-        return render_html_to_pdf(title, str(content_html), url, session=self.session, timeout=self.pdf_render_timeout)
-
-    def _render_with_retry(self, post):
-        """Retry REST API PDF rendering with exponential backoff."""
-        url = post.get("link", "")
-        return self._retry(
-            lambda: self._render_api_pdf(post),
-            f"REST PDF render for {url}",
-        )
+        return " ".join(parts)[:MAX_DESCRIPTION_CHARS]
 
     # ------------------------------------------------------------------ #
-    # Live HTML PDF rendering
+    # Kit hooks
     # ------------------------------------------------------------------ #
 
-    @staticmethod
-    def _extract_live_content(page_html):
-        soup = BeautifulSoup(page_html, "lxml")
-        content = None
-        for selector in LIVE_CONTENT_SELECTORS:
-            content = soup.select_one(selector)
-            if content:
-                break
-        if not content:
-            return None
-        for sel in STRIP_SELECTORS:
-            for el in content.select(sel):
-                el.decompose()
-        return content
+    def item_url(self, item):
+        """Input: a REST post. Output: its link ("" when missing)."""
+        return item.get("link") or ""
 
-    def _render_live_pdf(self, url, title, byline):
-        """Fetch live article HTML and render to PDF via render_html_to_pdf."""
-        resp = self.session.get(url, timeout=60, headers={"Accept": "text/html"})
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code} fetching {url}")
+    def item_published(self, item):
+        """Input: a REST post. Output: ISO 8601 date, or None."""
+        return _published_iso(item)
 
-        content = self._extract_live_content(resp.text)
-        if content is None:
-            raise RuntimeError("No article content container found in live HTML")
+    def skip_reason(self, item):
+        """
+        Input:  a REST post.
+        Process: audio categories and job listings first, then the kit's
+                 checks (no URL, freshness).
+        Output: a reason string, or None when the post may be written.
+        """
+        if self.skip_category_ids.intersection(item.get("categories") or []):
+            return "podcast/audio"
+        if _is_job_listing(item.get("link")):
+            return "job listing"
+        return super().skip_reason(item)
 
-        return render_html_to_pdf(title, str(content), url, session=self.session, timeout=self.pdf_render_timeout)
-
-    def _render_live_with_retry(self, url, title, byline):
-        """Retry live HTML PDF rendering with exponential backoff."""
-        return self._retry(
-            lambda: self._render_live_pdf(url, title, byline),
-            f"Live PDF render for {url}",
-        )
-
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    def _create_report(self, post, published, api_pdf, live_pdf):
-        url = post.get("link")
-        name = self._post_title(post) or url
-        description = self._build_description(post)
-        report_id = self._report_id(url)
-
-        external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
+    def build_article(self, item):
+        """
+        Input:  a REST post.
+        Process: title, cleaned article HTML and its text, the description,
+                 and the author for the PDF byline.
+        Output: Article.
+        """
+        url = item.get("link") or ""
+        body = _clean_body((item.get("content") or {}).get("rendered", "") or "")
+        author = self._author_name(item)
+        return Article(
             url=url,
-            description="Source article on insightcrime.org",
+            title=_post_title(item) or url,
+            published=_published_iso(item),
+            summary=self.build_description(item),
+            html=body,
+            text=_strip_html(body),
+            byline={"author": author} if author else None,
         )
 
-        _report_types = classify_report(
-            title=name, description=description, content=description or "",
-            source="InSight Crime", source_url=url,
-            default_types=[self.report_type],
-        )
+    def describe_cycle(self, items):
+        """Input: the fetched posts. Output: the window and lookup sizes, for the log."""
+        return (f"window {_window_days()} days; {len(self.wp_authors)} authors, "
+                f"{len(self.wp_categories)} categories, {len(self.wp_tags)} tags known")
 
-        report = self.helper.api.report.create(
-            stix_id=report_id,
-            name=name,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
-
-        slug = urlparse(url).path.strip("/").rsplit("/", 1)[-1] or "article"
-
-        if len(api_pdf) > MAX_PDF_BYTES:
-            self.helper.log_warning(
-                f"Skipping oversized PDF for {url} ({len(api_pdf):,} bytes)."
-            )
+    def startup_check(self):
+        """Input: none. Process: probe the posts endpoint once (non-fatal). Output: None."""
+        _posts, total = self._get(self.api_url, {"per_page": 1, "_fields": "id"}, "probe")
+        if total is None:
+            self.log("error", f"REST endpoint {self.api_url} unreachable at startup; retrying next cycle.")
         else:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"],
-                file_name=f"insightcrime-{slug}.pdf",
-                data=api_pdf,
-                mime_type="application/pdf",
-            )
-
-        if live_pdf:
-            if len(live_pdf) > MAX_PDF_BYTES:
-                self.helper.log_warning(
-                    f"Skipping oversized PDF for {url} ({len(live_pdf):,} bytes)."
-                )
-            else:
-                self.helper.api.stix_domain_object.add_file(
-                    id=report["id"],
-                    file_name=f"insightcrime-{slug}-live.pdf",
-                    data=live_pdf,
-                    mime_type="application/pdf",
-                )
-
-        live_tag = "+live" if live_pdf else " (live failed)"
-        self.helper.log_info(f"Created Report{live_tag} for {url} ({name[:80]})")
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        state = self.helper.get_state() or {}
-
-        current_sig = self._scope_sig()
-        stored_sig = state.get("scope_sig")
-        if stored_sig is not None and stored_sig != current_sig:
-            self.helper.log_warning(
-                f"Collection scope changed; resetting cursor to page 1. "
-                f"old={stored_sig!r} new={current_sig!r}."
-            )
-            state = {}
-
-        cursor_page = max(1, int(state.get("page", 1)))
-        cursor_index = max(0, int(state.get("index", 0)))
-        window_after = state.get("window_after")
-
-        self._work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "InSight Crime enumeration run"
-        )
-        self.helper.log_info(
-            f"Resuming at page={cursor_page}, index={cursor_index}, "
-            f"window_after={window_after or 'none'} "
-            f"(per_page={self.per_page})."
-        )
-
-        processed = 0
-        skipped = 0
-        filtered = 0
-        failed = 0
-        stop = False
-        last_post_date = None
-
-        page_num = cursor_page
-        while not stop:
-            posts = self._fetch_page(page_num, window_after)
-            if posts is None:
-                self.helper.log_warning(
-                    f"Page {page_num} fetch failed; ending cycle, cursor preserved."
-                )
-                break
-            if not posts:
-                self._save_cursor(page_num, 0, window_after)
-                self.helper.log_info(f"Caught up at page {page_num}; nothing new.")
-                break
-
-            start = cursor_index if page_num == cursor_page else 0
-            self.helper.log_info(
-                f"Page {page_num}: {len(posts)} posts; starting at index {start}."
-            )
-
-            for idx in range(start, len(posts)):
-                post = posts[idx]
-                url = post.get("link")
-                if not url:
-                    self._save_cursor(page_num, idx + 1, window_after)
-                    continue
-
-                last_post_date = post.get("date_gmt") or post.get("modified_gmt")
-
-                if self.max_reports and processed >= self.max_reports:
-                    self.helper.log_info(
-                        f"Reached max_reports={self.max_reports}; stopping run."
-                    )
-                    stop = True
-                    break
-
-                # Skip podcast/audio posts.
-                if self._is_podcast_or_audio(post):
-                    filtered += 1
-                    self._save_cursor(page_num, idx + 1, window_after)
-                    continue
-
-                if self.helper.api.report.read(id=self._report_id(url)) is not None:
-                    skipped += 1
-                    self._save_cursor(page_num, idx + 1, window_after)
-                    continue
-
-                api_pdf = self._render_with_retry(post)
-                if api_pdf is None:
-                    failed += 1
-                    self.helper.log_warning(
-                        f"Skipping {url}: REST API PDF render failed after retries."
-                    )
-                    self._save_cursor(page_num, idx + 1, window_after)
-                    continue
-
-                title = self._post_title(post)
-                byline = self._format_byline(post)
-                live_pdf = self._render_live_with_retry(url, title, byline)
-                if live_pdf is None:
-                    self.helper.log_warning(
-                        f"Live HTML PDF failed for {url}; attaching REST API PDF only."
-                    )
-
-                published = self._published_iso(post)
-                if not published:
-                    published = datetime.now(timezone.utc).strftime(
-                        "%Y-%m-%dT%H:%M:%S+00:00"
-                    )
-                    self.helper.log_warning(
-                        f"No usable date for {url}; using ingestion time."
-                    )
-
-                self._create_report(post, published, api_pdf, live_pdf)
-                processed += 1
-                self._save_cursor(page_num, idx + 1, window_after)
-                time.sleep(self.request_delay)
-
-            if stop:
-                break
-
-            if len(posts) < self.per_page:
-                self._save_cursor(page_num, len(posts), window_after)
-                break
-
-            if page_num >= MAX_WP_PAGES and last_post_date:
-                self.helper.log_info(
-                    f"Reached WP page limit ({MAX_WP_PAGES}); shifting window "
-                    f"forward past {last_post_date}."
-                )
-                window_after = last_post_date
-                page_num = 1
-                cursor_index = 0
-                self._save_cursor(page_num, 0, window_after)
-                time.sleep(self.request_delay)
-                continue
-
-            if page_num >= MAX_WP_PAGES and last_post_date is None:
-                self.helper.log_warning(
-                    f"Reached WP page limit ({MAX_WP_PAGES}) but no post date "
-                    f"available for sliding-window shift; stopping to avoid "
-                    f"stuck cursor."
-                )
-                break
-
-            page_num += 1
-            cursor_index = 0
-            self._save_cursor(page_num, 0, window_after)
-            time.sleep(self.request_delay)
-
-        message = (
-            f"Run complete: {processed} created, {skipped} already present, "
-            f"{filtered} filtered (podcast/audio), {failed} failed (render)."
-        )
-        self.helper.api.work.to_processed(self._work_id, message)
-        self.helper.log_info(message)
-
-    def run(self):
-        self._resolve_graph_references()
-        self.helper.log_info("InSight Crime connector started.")
-        while True:
-            self._work_id = None
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-                if self._work_id is not None:
-                    try:
-                        self.helper.api.work.to_processed(
-                            self._work_id, str(exc), in_error=True
-                        )
-                    except Exception:
-                        pass
-            time.sleep(self.poll_interval)
+            self.log("info", f"REST endpoint reachable: {total} posts; window {_window_days()} days.")
 
 
 if __name__ == "__main__":
     try:
-        InsightCrimeConnector().run()
-    except Exception as exc:
+        sys.exit(InsightCrimeConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)
