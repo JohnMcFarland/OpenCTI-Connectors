@@ -1,64 +1,39 @@
 """
 Southern Poverty Law Center (SPLC) OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests articles from
-https://www.splcenter.org as container-only OpenCTI Reports, one per
-article, with a single PDF attached per Report rendered from the live
-article HTML via WeasyPrint.
+External-import connector that ingests articles from https://www.splcenter.org
+(hate and extremism tracking, civil rights litigation and research) as OpenCTI
+Reports, one per article, each with a PDF of the article attached.
 
-Collection model (sitemap crawl + positional cursor)
-----------------------------------------------------
-SPLC is a WordPress site (~106k URLs across custom post types) with Yoast SEO
-sitemaps. The WP REST API returns empty results and RSS returns 403, so the
-sitemap index at /sitemap_index.xml is the sole enumeration surface.
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-The sitemap index lists ~106 sub-sitemaps organised by post type:
-  splc_hatewatch-sitemap.xml ... splc_hatewatch-sitemap33.xml  (~33k URLs)
-  splc_story-sitemap.xml     ... splc_story-sitemap19.xml      (~19k URLs)
-  splc_report-sitemap.xml    ... splc_report-sitemap12.xml     (~12k URLs)
-  splc_press-sitemap.xml     ... splc_press-sitemap7.xml       (~7k URLs)
-  splc_extremist-sitemap.xml ... splc_extremist-sitemap2.xml   (~2k URLs)
-  splc_case-sitemap.xml      ... splc_case-sitemap2.xml        (~2k URLs)
-  splc_hopewatch-sitemap.xml                                   (small)
-  splc_guide-sitemap.xml                                       (small)
-  splc_policy-sitemap.xml                                      (small)
+- Source: the Yoast SEO sitemaps (the WordPress REST API returns nothing and
+  the RSS feed answers 403). The sitemap index ({base_url}/sitemap_index.xml)
+  lists sub-sitemaps per post type; only the post types in ALLOWED_POST_TYPES
+  are read (Hatewatch, stories, reports, press releases, extremist files,
+  case docket, Hopewatch, guides, policies).
+- Window: a sub-sitemap is read only when its index <lastmod> is inside the
+  freshness window (CONNECTOR_MAX_AGE_DAYS), and inside it only URLs whose
+  own <lastmod> is inside the window are kept. An article is never published
+  after its last modification, so nothing that could pass the gate is missed.
+  No cursor is kept; the Report id check makes re-reading the window safe.
+- URL scope: English article pages only, /resources/<type>/<slug>/ and
+  /presscenter/<slug>/. Language variants (/es/, /zh/, ...) and archive
+  listing pages (no slug) are dropped.
+- Per article in the window: one plain HTTP GET of the page for its metadata
+  (Yoast JSON-LD WebPage first, then Open Graph, then <title>) and its body
+  (the .entry-content container, cleaned of navigation, related-content,
+  newsletter and alert blocks). Requests are request_delay seconds apart
+  (the site's robots.txt asks for 10).
+- Published: JSON-LD datePublished, else article:published_time, else
+  article:modified_time, else the sitemap <lastmod>.
+- Description: "[<post type label>] <page description>".
+- PDF: the cleaned article HTML goes to the shared pdf-renderer
+  (RENDER_MODE "html"); the byline carries the page author when shown.
 
-Enumeration walks sub-sitemaps in order behind a persisted positional cursor
-{sitemap_idx, url_idx} held in OpenCTI connector state. Each sub-sitemap
-contains up to ~1000 URLs with <loc> and <lastmod> elements. The sub-sitemap
-list is rebuilt from the sitemap index on every poll cycle so that newly-added
-sitemaps are picked up automatically.
-
-Sitemaps include language-variant URLs (e.g. /zh/, /vi/, /ar/ path prefixes)
-and archive listing pages (e.g. /resources/hatewatch/ with no slug). Both are
-filtered out during enumeration.
-
-robots.txt specifies Crawl-delay: 10 which is strictly honoured via the
-request_delay configuration parameter.
-
-Content extraction
-------------------
-Article pages are fetched with plain requests (no Cloudflare challenge). The
-article body is extracted from the `.entry-content` container with
-BeautifulSoup. Metadata (title, published date, description) is extracted
-from Yoast SEO JSON-LD and Open Graph meta tags embedded in every page.
-WeasyPrint renders the final PDF.
-
-Deduplication and crash-safety
-------------------------------
-Dedup keys on a deterministic Report STIX id derived from the article URL
-(uuid5 over the URL). Before rendering, the connector checks report.read(id)
-and skips if the Report already exists. The {sitemap_idx, url_idx} cursor is
-the efficiency layer; the graph lookup is the correctness backstop.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain Objects,
-no Observables, no Relationships, no Labels.
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
 import json
@@ -66,31 +41,25 @@ import os
 import re
 import sys
 import time
-import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 
 import requests
-import yaml
 from bs4 import BeautifulSoup
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
+from microservices.freshness import is_fresh  # noqa: E402
+from microservices.report_connector import Article, ReportConnector  # noqa: E402
 
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
+# Browser-like User-Agent for the sitemap and article requests.
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-# Post type prefixes to include from the sitemap index.
+# Post type prefixes read from the sitemap index.
 ALLOWED_POST_TYPES = frozenset({
     "splc_hatewatch",
     "splc_story",
@@ -103,7 +72,7 @@ ALLOWED_POST_TYPES = frozenset({
     "splc_policy",
 })
 
-# Human-readable labels for each post type (used in Report description).
+# Human-readable label per post type (prefixed to the Report description).
 POST_TYPE_LABELS = {
     "splc_hatewatch": "Hatewatch",
     "splc_story": "Story",
@@ -116,7 +85,7 @@ POST_TYPE_LABELS = {
     "splc_policy": "Policy",
 }
 
-# CSS selectors tried in order for the article body content.
+# Article body container, first match wins.
 CONTENT_SELECTORS = [
     ".entry-content",
     ".wp-block-post-content",
@@ -124,7 +93,7 @@ CONTENT_SELECTORS = [
     "article",
 ]
 
-# Elements to strip from extracted content.
+# Blocks removed from the body before it is rendered.
 STRIP_SELECTORS = [
     "nav",
     ".splc-related-content",
@@ -135,636 +104,459 @@ STRIP_SELECTORS = [
     "iframe",
 ]
 
+# English article paths: first path segment -> minimum number of segments, so
+# that a slug is present (/resources/<type>/<slug>/, /presscenter/<slug>/).
+ARTICLE_PREFIXES = {"resources": 3, "presscenter": 2}
+
 # XML namespace used in sitemaps.
-_SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
 
-MAX_CONTENT_BYTES = 2 * 1024 * 1024  # 2 MB
-MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
+# Ceiling on article pages loaded per poll, newest <lastmod> first, so a
+# site-wide bulk edit (which moves thousands of <lastmod> values at once)
+# cannot turn one poll into a multi-day crawl.
+MAX_PAGE_LOADS = 300
 
-def _extract_post_type(sitemap_url):
-    """Extract the post type prefix from a sub-sitemap URL.
+# Dates before this year count as missing.
+MIN_VALID_YEAR = 2000
 
-    Example: '.../splc_hatewatch-sitemap2.xml' -> 'splc_hatewatch'
+# A long-form date in the page header; the author name follows it.
+DATE_IN_HEADER_RE = re.compile(
+    r"\b(?:January|February|March|April|May|June|July|August|"
+    r"September|October|November|December)\s+\d{1,2},\s+\d{4}\b")
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers
+# --------------------------------------------------------------------------- #
+
+def extract_post_type(sitemap_url):
+    """
+    Input:  a sub-sitemap URL, e.g. ".../splc_hatewatch-sitemap2.xml".
+    Process: take the "splc_<name>" prefix of the file name.
+    Output: the post type ("splc_hatewatch"), or None for other sitemaps.
     """
     filename = urlparse(sitemap_url).path.rsplit("/", 1)[-1]
     match = re.match(r"(splc_\w+)-sitemap", filename)
     return match.group(1) if match else None
 
 
-def _is_article_url(url):
-    """Return True if *url* is a real article page, not a language variant or listing.
-
-    Keeps English articles at /resources/<type>/<slug>/ and filters out:
-      - Language-variant URLs like /zh/resources/... or /es/resources/...
-      - Archive listing pages like /resources/hatewatch/ (no article slug)
+def is_article_url(url):
     """
-    path = urlparse(url).path.rstrip("/")
-    if not path.startswith("/resources/"):
+    Input:  a sitemap <loc> URL.
+    Process: keep English article pages (/resources/<type>/<slug>/ and
+             /presscenter/<slug>/); a language prefix or a listing page with
+             no slug fails the test.
+    Output: True for an article page.
+    """
+    segments = [s for s in urlparse(url).path.split("/") if s]
+    if not segments:
         return False
-    # After /resources/<type>/ there must be at least one more path segment (the slug).
-    segments = [s for s in path.split("/") if s]
-    # segments: ['resources', '<type>', '<slug>']
-    return len(segments) >= 3
+    needed = ARTICLE_PREFIXES.get(segments[0])
+    return needed is not None and len(segments) >= needed
 
 
-class SplcConnector:
-    """External-import connector that mirrors SPLC articles into Reports."""
-
-    def __init__(self):
-        config_file_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )
-        config = {}
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
-
-        self.helper = OpenCTIConnectorHelper(config)
-
-        self.base_url = get_config_variable(
-            "SPLC_BASE_URL",
-            ["southern_poverty_law_center", "base_url"],
-            config,
-            default="https://www.splcenter.org",
-        ).rstrip("/")
-
-        self.poll_interval = get_config_variable(
-            "SPLC_POLL_INTERVAL",
-            ["southern_poverty_law_center", "poll_interval"],
-            config,
-            isNumber=True,
-            default=86400,
-        )
-
-        self.request_delay = get_config_variable(
-            "SPLC_REQUEST_DELAY",
-            ["southern_poverty_law_center", "request_delay"],
-            config,
-            isNumber=True,
-            default=10,
-        )
-
-        self.max_reports = get_config_variable(
-            "SPLC_MAX_REPORTS",
-            ["southern_poverty_law_center", "max_reports"],
-            config,
-            isNumber=True,
-            default=0,
-        )
-
-        self.render_retries = get_config_variable(
-            "SPLC_RENDER_RETRIES",
-            ["southern_poverty_law_center", "render_retries"],
-            config,
-            isNumber=True,
-            default=3,
-        )
-
-        self.pdf_render_timeout = get_config_variable(
-            "SPLC_PDF_RENDER_TIMEOUT",
-            ["southern_poverty_law_center", "pdf_render_timeout"],
-            config,
-            isNumber=True,
-            default=120,
-        )
-
-        self.confidence = get_config_variable(
-            "SPLC_CONFIDENCE",
-            ["southern_poverty_law_center", "confidence"],
-            config,
-            isNumber=True,
-            default=50,
-        )
-        self.report_type = get_config_variable(
-            "SPLC_REPORT_TYPE",
-            ["southern_poverty_law_center", "report_type"],
-            config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "SPLC_TLP",
-            ["southern_poverty_law_center", "tlp"],
-            config,
-            default="TLP:CLEAR",
-        )
-        self.author_name = get_config_variable(
-            "SPLC_AUTHOR_NAME",
-            ["southern_poverty_law_center", "author_name"],
-            config,
-            default="Southern Poverty Law Center",
-        )
-
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": BROWSER_UA,
-                "Accept": "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8",
-            }
-        )
-
-        self.author_id = None
-        self.marking_id = None
-
-    # ------------------------------------------------------------------ #
-    # Cursor helpers
-    # ------------------------------------------------------------------ #
-
-    def _save_cursor(self, sitemap_idx, url_idx):
-        self.helper.set_state(
-            {
-                "sitemap_idx": sitemap_idx,
-                "url_idx": url_idx,
-            }
-        )
-
-    # ------------------------------------------------------------------ #
-    # Initialisation
-    # ------------------------------------------------------------------ #
-
-    def _resolve_graph_references(self):
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name=self.author_name,
-            description=(
-                "Southern Poverty Law Center (SPLC). Hate/extremism tracking "
-                "and civil rights organization. Source for ingested reports."
-            ),
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(
-            f"Resolved author identity '{self.author_name}': {self.author_id}"
-        )
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
+def parse_published_iso(*candidates):
+    """
+    Input:  date strings in order of preference (None allowed).
+    Process: first one that parses as ISO 8601 with a year from
+             MIN_VALID_YEAR on; naive values are taken as UTC.
+    Output: ISO 8601 string in UTC ("...+00:00"), or None.
+    """
+    for raw in candidates:
+        if not raw:
+            continue
         try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(
-                f"Ensured report_type vocabulary value: {self.report_type}"
-            )
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc)
+        if dt.year >= MIN_VALID_YEAR:
+            return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    return None
+
+
+def _lastmod(el):
+    """
+    Input:  a <sitemap> or <url> element.
+    Process: read its <lastmod> child.
+    Output: the stripped text, or None.
+    """
+    lastmod_el = el.find("sm:lastmod", SITEMAP_NS)
+    if lastmod_el is None or not lastmod_el.text:
+        return None
+    return lastmod_el.text.strip()
+
+
+def parse_sitemap_index(xml_bytes):
+    """
+    Input:  the sitemap index XML.
+    Process: list every <sitemap> whose post type is allowed.
+    Output: list of (sub-sitemap URL, post type, lastmod or None).
+    Raises: ElementTree.ParseError on bad XML.
+    """
+    root = ElementTree.fromstring(xml_bytes)
+    out = []
+    for el in root.findall("sm:sitemap", SITEMAP_NS):
+        loc_el = el.find("sm:loc", SITEMAP_NS)
+        if loc_el is None or not loc_el.text:
+            continue
+        loc = loc_el.text.strip()
+        post_type = extract_post_type(loc)
+        if post_type in ALLOWED_POST_TYPES:
+            out.append((loc, post_type, _lastmod(el)))
+    return out
+
+
+def parse_sub_sitemap(xml_bytes):
+    """
+    Input:  one sub-sitemap XML.
+    Process: list the <url> entries that are English article pages.
+    Output: list of (URL, lastmod or None).
+    Raises: ElementTree.ParseError on bad XML.
+    """
+    root = ElementTree.fromstring(xml_bytes)
+    entries = []
+    for el in root.findall("sm:url", SITEMAP_NS):
+        loc_el = el.find("sm:loc", SITEMAP_NS)
+        if loc_el is None or not loc_el.text:
+            continue
+        loc = loc_el.text.strip()
+        if is_article_url(loc):
+            entries.append((loc, _lastmod(el)))
+    return entries
+
+
+def in_window(lastmod):
+    """
+    Input:  a <lastmod> string or None.
+    Process: a missing or unparseable value counts as in the window (the
+             page date decides later); otherwise the shared freshness gate.
+    Output: True when the entry may hold a fresh article.
+    """
+    if not parse_published_iso(lastmod):
+        return True
+    return is_fresh(lastmod)[0]
+
+
+def extract_metadata(soup):
+    """
+    Input:  a parsed article page.
+    Process: Yoast JSON-LD WebPage first (name, description,
+             datePublished); Open Graph and meta description as fallbacks;
+             the <title> last for the title. The author is the text after
+             the date in the page header (".topper-watch__details").
+    Output: dict {title, description, published, modified, author}; any
+            value may be None.
+    """
+    meta = {"title": None, "description": None, "published": None, "modified": None, "author": None}
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(script.string or "")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        graph = data.get("@graph", []) if isinstance(data, dict) else []
+        for node in graph:
+            node_type = node.get("@type") if isinstance(node, dict) else None
+            if node_type == "WebPage" or (isinstance(node_type, list) and "WebPage" in node_type):
+                meta["title"] = meta["title"] or node.get("name")
+                meta["description"] = meta["description"] or node.get("description")
+                meta["published"] = meta["published"] or node.get("datePublished")
+
+    def _meta(selector):
+        """
+        Input:  CSS selector of a meta tag.
+        Process: read its content attribute.
+        Output: the content, or None.
+        """
+        el = soup.select_one(selector)
+        return el.get("content") if el is not None and el.get("content") else None
+
+    meta["title"] = meta["title"] or _meta('meta[property="og:title"]')
+    meta["description"] = (meta["description"] or _meta('meta[property="og:description"]')
+                           or _meta('meta[name="description"]'))
+    meta["published"] = meta["published"] or _meta('meta[property="article:published_time"]')
+    meta["modified"] = _meta('meta[property="article:modified_time"]')
+    if not meta["title"] and soup.title and soup.title.string:
+        meta["title"] = soup.title.string.strip()
+
+    header = soup.select_one(".topper-watch__details")
+    if header is not None:
+        # "November 20, 2026 Hatewatch Staff Share ..." -> "Hatewatch Staff"
+        before_share = re.split(r"\bShare\b", header.get_text(" ", strip=True), maxsplit=1)[0]
+        parts = DATE_IN_HEADER_RE.split(before_share, maxsplit=1)
+        if len(parts) > 1 and parts[1].strip():
+            meta["author"] = parts[1].strip()
+    return meta
+
+
+def extract_content(soup):
+    """
+    Input:  a parsed article page.
+    Process: first container from CONTENT_SELECTORS; remove STRIP_SELECTORS
+             blocks inside it.
+    Output: (body HTML, body plain text), or (None, None) when the page has
+            no body container.
+    """
+    content = None
+    for selector in CONTENT_SELECTORS:
+        content = soup.select_one(selector)
+        if content is not None:
+            break
+    if content is None:
+        return None, None
+    for selector in STRIP_SELECTORS:
+        for el in content.select(selector):
+            el.decompose()
+    text = " ".join(content.get_text(" ", strip=True).split())
+    return str(content), text
+
+
+def parse_article_page(page_html):
+    """
+    Input:  HTML of an article page.
+    Process: metadata and cleaned body.
+    Output: dict of extract_metadata() plus "html" and "text".
+    """
+    soup = BeautifulSoup(page_html, "lxml")
+    page = extract_metadata(soup)
+    page["html"], page["text"] = extract_content(soup)
+    return page
+
+
+def build_description(label, description):
+    """
+    Input:  the post type label and the page description (either may be empty).
+    Process: "[label] description", "[label]" alone, or the description alone.
+    Output: description string.
+    """
+    description = (description or "").strip()
+    if not label:
+        return description
+    return f"[{label}] {description}" if description else f"[{label}]"
+
+
+# --------------------------------------------------------------------------- #
+# Connector
+# --------------------------------------------------------------------------- #
+
+class SplcConnector(ReportConnector):
+    """Mirrors SPLC articles into Reports (source parts only)."""
+
+    NAME = "Southern Poverty Law Center"
+    AUTHOR_DESCRIPTION = ("Southern Poverty Law Center (SPLC). Hate/extremism tracking "
+                          "and civil rights organization. Source for ingested reports.")
+    FILE_PREFIX = "splc"
+    RENDER_MODE = "html"
+    REFERENCE_DESCRIPTION = "Source article on splcenter.org"
+    MAIN_FILE = __file__
+
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings; prepare the HTTP session.
+        Output: None.
+        """
+        self.base_url = get_config_variable(
+            "SPLC_BASE_URL", ["southern_poverty_law_center", "base_url"], config,
+            default="https://www.splcenter.org").rstrip("/")
+        self.index_url = f"{self.base_url}/sitemap_index.xml"
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": BROWSER_UA,
+            "Accept": "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8",
+        })
+        self.last_stats = {}
 
     # ------------------------------------------------------------------ #
-    # Sitemap enumeration
+    # HTTP
     # ------------------------------------------------------------------ #
 
-    def _fetch_sitemap_index(self):
-        """Fetch and parse the sitemap index, returning an ordered list of
-        sub-sitemap URLs for the allowed post types."""
-        url = f"{self.base_url}/sitemap_index.xml"
+    def _get(self, url):
+        """
+        Input:  a URL.
+        Process: GET with the session; any error or a non-200 status is a failure.
+        Output: (response, None), or (None, error text).
+        """
         try:
             resp = self.session.get(url, timeout=60)
-            resp.raise_for_status()
-        except Exception as exc:
-            self.helper.log_error(f"Failed to fetch sitemap index: {exc}")
-            return None
-
-        try:
-            root = ElementTree.fromstring(resp.content)
-        except ElementTree.ParseError as exc:
-            self.helper.log_error(f"Failed to parse sitemap index XML: {exc}")
-            return None
-
-        sitemaps = []
-        for sitemap_el in root.findall("sm:sitemap", _SITEMAP_NS):
-            loc_el = sitemap_el.find("sm:loc", _SITEMAP_NS)
-            if loc_el is None or not loc_el.text:
-                continue
-            loc = loc_el.text.strip()
-            post_type = _extract_post_type(loc)
-            if post_type and post_type in ALLOWED_POST_TYPES:
-                sitemaps.append(loc)
-
-        self.helper.log_info(
-            f"Sitemap index: {len(sitemaps)} sub-sitemaps for allowed post types."
-        )
-        return sitemaps
-
-    def _fetch_sub_sitemap(self, sitemap_url):
-        """Fetch and parse a single sub-sitemap, returning a list of
-        (url, lastmod) tuples for valid article URLs."""
-        try:
-            resp = self.session.get(sitemap_url, timeout=60)
-            resp.raise_for_status()
-        except Exception as exc:
-            self.helper.log_error(f"Failed to fetch sub-sitemap {sitemap_url}: {exc}")
-            return None
-
-        try:
-            root = ElementTree.fromstring(resp.content)
-        except ElementTree.ParseError as exc:
-            self.helper.log_error(
-                f"Failed to parse sub-sitemap XML {sitemap_url}: {exc}"
-            )
-            return None
-
-        entries = []
-        for url_el in root.findall("sm:url", _SITEMAP_NS):
-            loc_el = url_el.find("sm:loc", _SITEMAP_NS)
-            if loc_el is None or not loc_el.text:
-                continue
-            loc = loc_el.text.strip()
-            if not _is_article_url(loc):
-                continue
-
-            lastmod = None
-            lastmod_el = url_el.find("sm:lastmod", _SITEMAP_NS)
-            if lastmod_el is not None and lastmod_el.text:
-                lastmod = lastmod_el.text.strip()
-
-            entries.append((loc, lastmod))
-
-        return entries
-
-    # ------------------------------------------------------------------ #
-    # Metadata extraction
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _extract_metadata(soup):
-        """Extract title, description, published date, and author from the page.
-
-        Priority: Yoast JSON-LD > OG meta tags > HTML title tag.
-        """
-        title = None
-        description = None
-        published = None
-        author = None
-
-        # Try JSON-LD first (Yoast SEO).
-        for script in soup.select('script[type="application/ld+json"]'):
-            try:
-                data = json.loads(script.string or "")
-            except (json.JSONDecodeError, TypeError):
-                continue
-            graph = data.get("@graph", [])
-            for item in graph:
-                item_type = item.get("@type")
-                if item_type == "WebPage" or (
-                    isinstance(item_type, list) and "WebPage" in item_type
-                ):
-                    title = title or item.get("name")
-                    description = description or item.get("description")
-                    published = published or item.get("datePublished")
-
-        # OG meta fallbacks.
-        if not title:
-            og_title = soup.select_one('meta[property="og:title"]')
-            if og_title:
-                title = og_title.get("content", "")
-        if not description:
-            og_desc = soup.select_one('meta[property="og:description"]')
-            if og_desc:
-                description = og_desc.get("content", "")
-            else:
-                meta_desc = soup.select_one('meta[name="description"]')
-                if meta_desc:
-                    description = meta_desc.get("content", "")
-        if not published:
-            og_time = soup.select_one('meta[property="article:published_time"]')
-            if og_time:
-                published = og_time.get("content", "")
-            else:
-                og_mod = soup.select_one('meta[property="article:modified_time"]')
-                if og_mod:
-                    published = og_mod.get("content", "")
-
-        # Title fallback.
-        if not title and soup.title and soup.title.string:
-            title = soup.title.string.strip()
-
-        # Author from topper area.
-        topper_details = soup.select_one(".topper-watch__details")
-        if topper_details:
-            # The author name is typically in a span or link inside the details.
-            text = topper_details.get_text(" ", strip=True)
-            # Try to extract just the author portion (after date, before Share).
-            parts = re.split(r"\bShare\b", text, maxsplit=1)
-            if parts:
-                detail_text = parts[0].strip()
-                # Split by date pattern to get the author after the date.
-                date_split = re.split(
-                    r"\b(?:January|February|March|April|May|June|July|August|"
-                    r"September|October|November|December)\s+\d{1,2},\s+\d{4}\b",
-                    detail_text,
-                    maxsplit=1,
-                )
-                if len(date_split) > 1 and date_split[1].strip():
-                    author = date_split[1].strip()
-
-        return title, description, published, author
-
-    # ------------------------------------------------------------------ #
-    # Content extraction and PDF rendering
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _extract_content(soup):
-        """Extract article body content from the page."""
-        content = None
-        for selector in CONTENT_SELECTORS:
-            content = soup.select_one(selector)
-            if content:
-                break
-        if not content:
-            return None
-
-        for sel in STRIP_SELECTORS:
-            for el in content.select(sel):
-                el.decompose()
-        return content
-
-    @staticmethod
-    def _report_id(url):
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, url))
-
-    def _retry(self, fn, label):
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return fn()
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"{label} attempt {attempt}/{self.render_retries} failed: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
-
-    def _fetch_and_render(self, url):
-        """Fetch an article page, extract content and metadata, render PDF.
-
-        Returns (title, description, published_iso, pdf_bytes) or None on failure.
-        """
-        resp = self.session.get(url, timeout=60)
+        except Exception as exc:  # noqa: BLE001 - reported to the caller
+            return None, f"{type(exc).__name__}: {exc}"
         if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code} fetching {url}")
+            return None, f"HTTP {resp.status_code}"
+        return resp, None
 
-        soup = BeautifulSoup(resp.text, "lxml")
+    def fetch_index(self):
+        """
+        Input:  none.
+        Process: GET and parse the sitemap index.
+        Output: list of (sub-sitemap URL, post type, lastmod), or None on failure.
+        """
+        resp, err = self._get(self.index_url)
+        if err:
+            self.log("error", f"Failed to fetch sitemap index {self.index_url}: {err}")
+            return None
+        try:
+            return parse_sitemap_index(resp.content)
+        except ElementTree.ParseError as exc:
+            self.log("error", f"Failed to parse sitemap index XML: {exc}")
+            return None
 
-        title, description, published, author = self._extract_metadata(soup)
-        if not title:
-            title = url
+    def fetch_sub_sitemap(self, url):
+        """
+        Input:  a sub-sitemap URL.
+        Process: GET and parse it.
+        Output: list of (article URL, lastmod), or None on failure.
+        """
+        resp, err = self._get(url)
+        if err:
+            self.log("warning", f"Failed to fetch sub-sitemap {url}: {err}")
+            return None
+        try:
+            return parse_sub_sitemap(resp.content)
+        except ElementTree.ParseError as exc:
+            self.log("warning", f"Failed to parse sub-sitemap XML {url}: {exc}")
+            return None
 
-        content = self._extract_content(soup)
-        if content is None:
-            raise RuntimeError("No article content container found")
-
-        content_html = str(content)
-
-        pdf_bytes = render_html_to_pdf(title, content_html, url, session=self.session, timeout=self.pdf_render_timeout)
-        return title, description or "", published, pdf_bytes
-
-    def _fetch_and_render_with_retry(self, url):
-        return self._retry(
-            lambda: self._fetch_and_render(url),
-            f"PDF render for {url}",
-        )
-
-    # ------------------------------------------------------------------ #
-    # Date parsing
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _parse_published_iso(date_str, lastmod_str=None):
-        """Parse a date string into ISO 8601 format, falling back to lastmod."""
-        for raw in (date_str, lastmod_str):
-            if not raw:
-                continue
-            try:
-                dt = datetime.fromisoformat(raw)
-            except (TypeError, ValueError):
-                continue
-            dt = dt.astimezone(timezone.utc)
-            if dt.year >= 2000:
-                return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
-        return None
-
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    def _create_report(self, url, title, description, published, pdf_bytes,
-                       post_type_label):
-        if post_type_label:
-            description = (
-                f"[{post_type_label}] {description}" if description
-                else f"[{post_type_label}]"
-            )
-
-        report_id = self._report_id(url)
-
-        external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
-            url=url,
-            description="Source article on splcenter.org",
-        )
-
-        _report_types = classify_report(
-            title=title, description=description, content=description or "",
-            source="SPLC", source_url=url,
-            default_types=[self.report_type],
-        )
-
-        report = self.helper.api.report.create(
-            stix_id=report_id,
-            name=title,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
-
-        slug = urlparse(url).path.strip("/").rsplit("/", 1)[-1] or "article"
-
-        if len(pdf_bytes) > MAX_PDF_BYTES:
-            self.helper.log_warning(
-                f"Skipping oversized PDF for {url} ({len(pdf_bytes):,} bytes)."
-            )
-        else:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"],
-                file_name=f"splc-{slug}.pdf",
-                data=pdf_bytes,
-                mime_type="application/pdf",
-            )
-
-        self.helper.log_info(f"Created Report for {url} ({title[:80]})")
+    def fetch_page(self, url):
+        """
+        Input:  an article URL.
+        Process: GET the page and parse its metadata and body.
+        Output: (page dict, None), or (None, error text) on a fetch error.
+        """
+        resp, err = self._get(url)
+        if err:
+            return None, err
+        return parse_article_page(resp.text), None
 
     # ------------------------------------------------------------------ #
-    # Run loop
+    # Kit hooks
     # ------------------------------------------------------------------ #
 
-    def _process(self):
-        sitemaps = self._fetch_sitemap_index()
-        if sitemaps is None:
-            self.helper.log_warning(
-                "Sitemap index unreachable; skipping this cycle."
-            )
-            return
-        if not sitemaps:
-            self.helper.log_warning(
-                "Sitemap index returned no matching sub-sitemaps; skipping."
-            )
-            return
-
-        state = self.helper.get_state() or {}
-        cursor_sitemap_idx = max(0, int(state.get("sitemap_idx", 0)))
-        cursor_url_idx = max(0, int(state.get("url_idx", 0)))
-
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "SPLC enumeration run"
-        )
-        self.helper.log_info(
-            f"Resuming at sitemap_idx={cursor_sitemap_idx}, "
-            f"url_idx={cursor_url_idx}, "
-            f"total sub-sitemaps={len(sitemaps)}."
-        )
-
-        processed = 0
-        skipped = 0
-        failed = 0
-        stop = False
-
-        for sm_idx in range(cursor_sitemap_idx, len(sitemaps)):
-            if stop:
-                break
-
-            sitemap_url = sitemaps[sm_idx]
-            post_type = _extract_post_type(sitemap_url)
-            post_type_label = POST_TYPE_LABELS.get(post_type, post_type or "")
-
-            self.helper.log_info(
-                f"Processing sub-sitemap {sm_idx + 1}/{len(sitemaps)}: "
-                f"{sitemap_url} ({post_type_label})"
-            )
-
-            entries = self._fetch_sub_sitemap(sitemap_url)
-            if entries is None:
-                self.helper.log_warning(
-                    f"Sub-sitemap {sitemap_url} fetch failed; "
-                    f"preserving cursor for retry next cycle."
-                )
-                break
-
+    def fetch_items(self):
+        """
+        Input:  none.
+        Process: read the sitemap index; read each allowed sub-sitemap whose
+                 index lastmod is in the window; keep its article URLs whose
+                 lastmod is in the window (a URL in two sitemaps is kept
+                 once); load each kept page, newest lastmod first, at most
+                 MAX_PAGE_LOADS. request_delay seconds between requests. A
+                 failed sub-sitemap is logged and skipped.
+        Output: list of item dicts {url, lastmod, post_type, page, error},
+                or None when the index could not be read.
+        """
+        index = self.fetch_index()
+        if index is None:
+            return None
+        wanted = [(url, post_type) for url, post_type, lastmod in index if in_window(lastmod)]
+        candidates, seen, read, failed = [], set(), 0, 0
+        for sitemap_url, post_type in wanted:
             time.sleep(self.request_delay)
-
-            start_idx = cursor_url_idx if sm_idx == cursor_sitemap_idx else 0
-
-            self.helper.log_info(
-                f"Sub-sitemap has {len(entries)} article URLs; "
-                f"starting at index {start_idx}."
-            )
-
-            for url_idx in range(start_idx, len(entries)):
-                article_url, lastmod = entries[url_idx]
-
-                if self.max_reports and processed >= self.max_reports:
-                    self.helper.log_info(
-                        f"Reached max_reports={self.max_reports}; stopping run."
-                    )
-                    stop = True
-                    break
-
-                # Graph dedup check.
-                if (
-                    self.helper.api.report.read(id=self._report_id(article_url))
-                    is not None
-                ):
-                    skipped += 1
-                    self._save_cursor(sm_idx, url_idx + 1)
+            entries = self.fetch_sub_sitemap(sitemap_url)
+            if entries is None:
+                failed += 1
+                continue
+            read += 1
+            for url, lastmod in entries:
+                if url in seen or not in_window(lastmod):
                     continue
+                seen.add(url)
+                candidates.append({"url": url, "lastmod": lastmod, "post_type": post_type,
+                                   "page": None, "error": None})
+        # Newest lastmod first; entries without one go last.
+        candidates.sort(key=lambda it: parse_published_iso(it["lastmod"]) or "", reverse=True)
+        if len(candidates) > MAX_PAGE_LOADS:
+            self.log("warning", f"{len(candidates)} URLs in the window; loading the newest "
+                                f"{MAX_PAGE_LOADS} (MAX_PAGE_LOADS) this poll.")
+            candidates = candidates[:MAX_PAGE_LOADS]
+        for item in candidates:
+            time.sleep(self.request_delay)
+            item["page"], item["error"] = self.fetch_page(item["url"])
+        self.last_stats = {"sitemaps_in_window": len(wanted), "sitemaps_read": read,
+                           "sitemaps_failed": failed, "pages_loaded": len(candidates)}
+        return candidates
 
-                result = self._fetch_and_render_with_retry(article_url)
-                if result is None:
-                    failed += 1
-                    self.helper.log_warning(
-                        f"Skipping {article_url}: render failed after retries."
-                    )
-                    self._save_cursor(sm_idx, url_idx + 1)
-                    time.sleep(self.request_delay)
-                    continue
+    def item_url(self, item):
+        """
+        Input:  an item.
+        Process: read its URL.
+        Output: the article URL ("" when missing).
+        """
+        return item.get("url") or ""
 
-                title, description, published_raw, pdf_bytes = result
-                if pdf_bytes is None:
-                    failed += 1
-                    self.helper.log_warning(
-                        f"Skipping {article_url}: content too large for PDF."
-                    )
-                    self._save_cursor(sm_idx, url_idx + 1)
-                    time.sleep(self.request_delay)
-                    continue
+    def item_published(self, item):
+        """
+        Input:  an item.
+        Process: the page dates (datePublished, article:published_time,
+                 article:modified_time), then the sitemap lastmod.
+        Output: ISO 8601 string, or None.
+        """
+        page = item.get("page") or {}
+        return parse_published_iso(page.get("published"), page.get("modified"), item.get("lastmod"))
 
-                published = self._parse_published_iso(published_raw, lastmod)
-                if not published:
-                    published = datetime.now(timezone.utc).strftime(
-                        "%Y-%m-%dT%H:%M:%S+00:00"
-                    )
-                    self.helper.log_warning(
-                        f"No usable date for {article_url}; using ingestion time."
-                    )
+    def skip_reason(self, item):
+        """
+        Input:  an item.
+        Process: a failed page load or a page without a body container
+                 first, then the kit's checks (no URL, freshness).
+        Output: a reason string, or None when the item may be written.
+        """
+        if item.get("error"):
+            return f"article page unavailable ({item['error']})"
+        if item.get("page") is not None and item["page"].get("html") is None:
+            return "no article content container"
+        return super().skip_reason(item)
 
-                self._create_report(
-                    article_url, title, description, published, pdf_bytes,
-                    post_type_label,
-                )
-                processed += 1
-                self._save_cursor(sm_idx, url_idx + 1)
-                time.sleep(self.request_delay)
-
-            if not stop:
-                # Finished this sub-sitemap; advance cursor to the next one.
-                self._save_cursor(sm_idx + 1, 0)
-                time.sleep(self.request_delay)
-
-        message = (
-            f"Run complete: {processed} created, {skipped} already present, "
-            f"{failed} failed (render)."
+    def build_article(self, item):
+        """
+        Input:  an item with its loaded page.
+        Process: title (the URL when the page has none), "[label] description",
+                 cleaned body HTML and its text, page author in the byline.
+        Output: Article.
+        """
+        page = item.get("page") or {}
+        url = item["url"]
+        label = POST_TYPE_LABELS.get(item.get("post_type"), item.get("post_type") or "")
+        article = Article(
+            url=url,
+            title=(page.get("title") or "").strip() or url,
+            published=self.item_published(item),
+            summary=build_description(label, page.get("description")),
+            html=page.get("html") or "",
+            text=page.get("text") or "",
         )
-        self.helper.api.work.to_processed(work_id, message)
-        self.helper.log_info(message)
+        if page.get("author"):
+            article["byline"] = {"author": page["author"]}
+        return article
 
-    def run(self):
-        self._resolve_graph_references()
-        self.helper.log_info("SPLC connector started.")
-        while True:
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-            time.sleep(self.poll_interval)
+    def describe_cycle(self, items):
+        """
+        Input:  the items.
+        Process: format the sitemap and page-load counts of this fetch.
+        Output: text for the "Fetched" log line.
+        """
+        s = self.last_stats
+        return (f"{s.get('sitemaps_read', 0)}/{s.get('sitemaps_in_window', 0)} sub-sitemaps "
+                f"in window read, {s.get('pages_loaded', 0)} article pages loaded")
+
+    def startup_check(self):
+        """
+        Input:  none.
+        Process: probe the sitemap index once (non-fatal).
+        Output: None.
+        """
+        index = self.fetch_index()
+        if index is None:
+            self.log("error", f"Sitemap index {self.index_url} unreachable at startup; retrying next cycle.")
+        else:
+            self.log("info", f"Sitemap index reachable: {len(index)} sub-sitemaps for allowed post types.")
 
 
 if __name__ == "__main__":
     try:
-        SplcConnector().run()
-    except Exception as exc:
+        sys.exit(SplcConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)
