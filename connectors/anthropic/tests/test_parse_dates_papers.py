@@ -48,18 +48,18 @@ def test_page_date_chain():
 
 def test_paper_rule_call_to_action_only():
     links = [
-        ("https://assets.anthropic.com/syscard.pdf", "system card"),
+        ("https://assets.claude.com/syscard.pdf", "system card"),
         ("https://arxiv.org/abs/2401.05566", "Sleeper Agents paper"),
-        ("https://assets.anthropic.com/abc.pdf#page=21", "A1"),
-        ("https://assets.anthropic.com/abc.pdf", "Full post and appendices"),
+        ("https://assets.claude.com/abc.pdf#page=21", "A1"),
+        ("https://assets.claude.com/abc.pdf", "Full post and appendices"),
     ]
-    assert papers.find_paper(links) == "https://assets.anthropic.com/abc.pdf"
+    assert papers.find_paper(links) == "https://assets.claude.com/abc.pdf"
     assert papers.find_paper([("https://x/y.pdf", "Download report")]) == "https://x/y.pdf"
     assert papers.find_paper([("https://arxiv.org/abs/1", "a citation")]) is None
 
 
 def test_paper_targets():
-    assert papers.classify_paper("https://assets.anthropic.com/a.pdf") == ("pdf", "https://assets.anthropic.com/a.pdf")
+    assert papers.classify_paper("https://assets.claude.com/a.pdf") == ("pdf", "https://assets.claude.com/a.pdf")
     assert papers.classify_paper("https://arxiv.org/abs/2601.19062") == ("arxiv", "https://arxiv.org/pdf/2601.19062")
     assert papers.classify_paper("https://arxiv.org/abs/2601.19062v2")[1] == "https://arxiv.org/pdf/2601.19062v2"
     assert papers.classify_paper("https://transformer-circuits.pub/2026/x/index.html")[0] == "html"

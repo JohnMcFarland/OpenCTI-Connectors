@@ -50,18 +50,18 @@ def test_news_skips_category_pages(log):
 
 def test_threat_hub_links(log):
     hub = listing("/news/disrupting-AI-espionage", "/threat-intelligence-report-september-2026",
-                  "/news/security", "/careers", "https://assets.anthropic.com/r.pdf")
+                  "/news/security", "/careers", "https://assets.claude.com/r.pdf")
     pages = {S + "/threat-intelligence": (S + "/threat-intelligence", HTML, hub)}
     urls = [i.url for i in surfaces.discover_threat_intelligence(Discovery(FakeFetcher(pages), log))]
     assert urls == [S + "/news/disrupting-AI-espionage", S + "/threat-intelligence-report-september-2026"]
 
 
 def test_system_cards_and_slug(log):
-    page = listing("https://anthropic.com/model-opus-5-system-card",
-                   "https://assets.anthropic.com/07b2.pdf", "/careers")
+    page = listing("https://anthropic.com/claude-opus-5-system-card",
+                   "https://assets.claude.com/07b2.pdf", "/careers")
     pages = {S + "/system-cards": (S + "/system-cards", HTML, page)}
     items = surfaces.discover_system_cards(Discovery(FakeFetcher(pages), log))
-    assert [(i.kind, i.announce_slug) for i in items] == [("pdf", "model-opus-5"), ("pdf", None)]
+    assert [(i.kind, i.announce_slug) for i in items] == [("pdf", "claude-opus-5"), ("pdf", None)]
 
 
 def test_alignment_index_html_normalised(log):
@@ -74,8 +74,8 @@ def test_alignment_index_html_normalised(log):
 
 def test_governance_skips_redlines_and_labels_versions(log):
     rsp = ('<html><head><title>Responsible Scaling Policy</title></head><body><h1>Responsible Scaling Policy</h1>'
-           '<a href="https://assets.anthropic.com/v34.pdf">Version 3.4</a>'
-           '<a href="https://assets.anthropic.com/v34-diff.pdf">redline</a></body></html>')
+           '<a href="https://assets.claude.com/v34.pdf">Version 3.4</a>'
+           '<a href="https://assets.claude.com/v34-diff.pdf">redline</a></body></html>')
     pages = {S + "/responsible-scaling-policy": (S + "/responsible-scaling-policy", HTML, rsp),
              S + "/transparency": (S + "/transparency", HTML, listing("/transparency/model-report"))}
     items = surfaces.discover_governance(Discovery(FakeFetcher(pages), log))
@@ -107,9 +107,9 @@ def test_page_with_paper_writes_two_refs_two_files(log):
     page = article("How AI agents shape judgment calls", "2026-10-27T00:00:00.000Z",
                    team_href="/research/team/alignment", team="Alignment",
                    links=[("https://arxiv.org/abs/2501.16946", "disempowerment"),
-                          ("https://assets.anthropic.com/519c.pdf", "Read the paper")])
+                          ("https://assets.claude.com/519c.pdf", "Read the paper")])
     pages = {url: (url, HTML, page),
-             "https://assets.anthropic.com/519c.pdf": ("https://assets.anthropic.com/519c.pdf", "application/pdf", PDF)}
+             "https://assets.claude.com/519c.pdf": ("https://assets.claude.com/519c.pdf", "application/pdf", PDF)}
     conn, api = make(pages, log)
     out = conn.process(Item(url=url, surface="research"), ctx_for(conn, log), False, {url})
     assert out == "written"
@@ -118,7 +118,7 @@ def test_page_with_paper_writes_two_refs_two_files(log):
     assert rep["createdBy"] == "author-1" and rep["objectMarking"] == ["tlp-clear"]
     assert rep["published"] == "2026-10-27T00:00:00.000Z" and rep["update"] is False
     assert rep["description"].startswith("Team: Alignment.")
-    assert [r["url"] for r in api.refs] == [url, "https://assets.anthropic.com/519c.pdf"]
+    assert [r["url"] for r in api.refs] == [url, "https://assets.claude.com/519c.pdf"]
     assert [f.name for f in rep["files"]] == ["anthropic-agents-judgment-calls.pdf",
                                               "anthropic-agents-judgment-calls-paper.pdf"]
     assert rep["filesMarkings"] == [["tlp-clear"], ["tlp-clear"]]
@@ -195,15 +195,15 @@ def test_renderer_down_leaves_item_for_next_poll(log):
 
 
 def test_system_card_dated_by_announcing_page(log):
-    card = "https://anthropic.com/model-opus-5-system-card"
-    pdf_url = "https://assets.anthropic.com/ceaf.pdf"
-    news = S + "/news/model-opus-5"
+    card = "https://anthropic.com/claude-opus-5-system-card"
+    pdf_url = "https://assets.claude.com/ceaf.pdf"
+    news = S + "/news/claude-opus-5"
     pages = {card: (pdf_url, "application/pdf", PDF),
-             S + "/sitemap.xml": (S + "/sitemap.xml", "application/xml", sitemap("/news/model-opus-5")),
-             news: (news, HTML, article("Introducing Model Opus 5", "2026-06-10T00:00:00.000Z"))}
+             S + "/sitemap.xml": (S + "/sitemap.xml", "application/xml", sitemap("/news/claude-opus-5")),
+             news: (news, HTML, article("Introducing Claude Opus 5", "2026-06-10T00:00:00.000Z"))}
     conn, api = make(pages, log)
     item = Item(url=card, surface="system_cards", kind="pdf", title="System card",
-                source_page=S + "/system-cards", announce_slug="model-opus-5")
+                source_page=S + "/system-cards", announce_slug="claude-opus-5")
     assert conn.process(item, ctx_for(conn, log), True, {card}) == "written"
     rep = api.reports[0]
     assert rep["stix_id"] == report_id(pdf_url)
@@ -212,7 +212,7 @@ def test_system_card_dated_by_announcing_page(log):
 
 
 def test_document_without_any_date_is_skipped(log):
-    pdf_url = "https://assets.anthropic.com/nodate.pdf"
+    pdf_url = "https://assets.claude.com/nodate.pdf"
     pages = {pdf_url: (pdf_url, "application/pdf", PDF)}
     conn, api = make(pages, log)
     item = Item(url=pdf_url, surface="governance", kind="pdf", title="Policy: X")
@@ -271,9 +271,9 @@ def test_alignment_index_month_is_fallback_date(log):
 
 
 def test_pdf_dated_by_page_that_linked_it(log):
-    news = S + "/news/model-3-5-haiku"
-    pdf_url = "https://assets.anthropic.com/c782.pdf"
-    pages = {news: (news, HTML, article("Model 3.5 Haiku", "2024-10-22T00:00:00.000Z",
+    news = S + "/news/claude-3-5-haiku"
+    pdf_url = "https://assets.claude.com/c782.pdf"
+    pages = {news: (news, HTML, article("Claude 3.5 Haiku", "2024-10-22T00:00:00.000Z",
                                         links=[(pdf_url, "model card addendum")])),
              pdf_url: (pdf_url, "application/pdf", PDF)}
     conn, api = make(pages, log)

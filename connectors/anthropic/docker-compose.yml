@@ -8,7 +8,7 @@ services:
     build: .
     container_name: opencti-connector-anthropic
     volumes:
-      # Shared microservices/ package (pdf-renderer client, report-type
+      # Shared microservices/ package (pdf-renderer client,
       # classifier, freshness gate), read-only, at /microservices. Required.
       - ../microservices:/microservices:ro
       # Async classify queue (one JSON file per pending Report); survives restarts.
@@ -27,9 +27,9 @@ services:
       - PDF_RENDERER_URL=http://pdf-renderer:8000
       # --- Report type (classifier service /classify); blank = default type ---
       # Asynchronous: each Report is written with ANTHROPIC_REPORT_TYPE and a
-      # background worker applies the classifier's type when it answers.
+      # background worker applies the Collector's type when it answers.
       - CRUCIBLE_COLLECTOR_URL=
-      - ANTHROPIC_CLASSIFY_RETRIES=3    # tries when the classifier itself falls back
+      - ANTHROPIC_CLASSIFY_RETRIES=3    # tries when the Collector itself falls back
       - ANTHROPIC_CLASSIFY_QUEUE_DIR=/state/classify-queue
       # --- Freshness gate for normal polls (microservices/freshness.py) ---
       - CONNECTOR_MAX_AGE_DAYS=30

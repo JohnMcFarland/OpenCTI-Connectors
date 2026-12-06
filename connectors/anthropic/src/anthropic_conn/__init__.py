@@ -1,4 +1,4 @@
-"""Anthropic publications connector package.
+"""Anthropic publications connector package (CONNECTOR-ANTHROPIC-V1).
 
 Modules:
   config    - settings from environment variables, then config.yml, then defaults
@@ -9,7 +9,6 @@ Modules:
   surfaces  - discovery for the seven Anthropic surfaces
   report    - Report id, description and the OpenCTI write
   connector - the poll loop that ties the above together
-  classify_queue - asynchronous report-type classification
 
 ASCII only.
 """

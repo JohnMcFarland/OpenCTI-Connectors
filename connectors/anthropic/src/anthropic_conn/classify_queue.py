@@ -1,11 +1,11 @@
-"""Asynchronous report-type classification.
+"""Asynchronous report-type classification (CONNECTOR-ANTHROPIC-ASYNC-CLASSIFY-V1).
 
 A Report is written at once with the default type. Its classification job is
-queued here, and one background worker asks the classifier service (/classify)
+queued here, and one background worker asks the classifier service /classify
 for the real type and patches report_types when the answer arrives. The poll
-never waits on the classifier. A file queue on a volume survives restarts;
-calls have no short read deadline, only a 2-hour guard; when the classifier
-itself falls back, a job is tried again 30 minutes later, up to three times.
+never waits on the Collector.
+Design: a file queue on a volume, no read deadline but a 2-hour guard, and
+three retries 30 minutes apart when the Collector itself falls back.
 
 Queue layout: one JSON file per job in the queue folder, named after the
 Report's UUID. A job file is written atomically (temp file + os.replace) and
@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 CONNECT_TIMEOUT = 10            # seconds to reach the Collector
 READ_GUARD = 7200               # a stuck call gives up after 2 hours
 UNREACHABLE_BACKOFF = 300       # Collector down or HTTP error: retry in 5 minutes
-FALLBACK_BACKOFF = 1800         # classifier fell back: retry in 30 minutes
+FALLBACK_BACKOFF = 1800         # Collector fell back: retry in 30 minutes
 IDLE_SLEEP = 30                 # nothing due: look again after 30 seconds
 CONTENT_CHARS = 4000            # the Collector reads 1000 (prompt) and 2000 (CR match)
 
@@ -36,7 +36,7 @@ def _now():
 
 class ClassifyQueue:
     """
-    Input:  queue folder; default report type; max tries.
+    Input:  queue folder; default report type; max retries.
     Process: stores, lists, updates and removes job files.
     Output: a queue object used by the poll (enqueue) and the worker.
     """
@@ -119,7 +119,7 @@ class ClassifyQueue:
 
     def postpone(self, job, seconds, count_fallback=False):
         """
-        Input:  job; delay in seconds; whether this counts as a fallback try.
+        Input:  job; delay in seconds; whether this counts as a retry attempt.
         Process: set not_before (and the attempt count) and save.
         Output: the updated job.
         """

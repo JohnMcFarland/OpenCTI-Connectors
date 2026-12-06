@@ -89,16 +89,16 @@ class Settings:
     request_delay: float = 3.0          # seconds between requests to one host
     backfill: bool = False              # one-time full back catalogue
     max_reports: int = 0                # per poll; 0 = unlimited
-    page_pdf_max_mb: int = 25           # rendered page cap
-    paper_pdf_max_mb: int = 100         # paper / document PDF cap
+    page_pdf_max_mb: int = 25           # rendered page cap (repo norm)
+    paper_pdf_max_mb: int = 100         # paper / document PDF cap (D3b)
     confidence: int = 50
     tlp: str = "TLP:CLEAR"
     report_type: str = "open-source-reporting"
-    classify_retries: int = 3           # tries when the classifier itself falls back
+    classify_retries: int = 3           # tries when the Collector itself falls back
     classify_queue_dir: str = "/state/classify-queue"   # on the /state volume
     author_name: str = "Anthropic"
     author_description: str = (
-        "Anthropic PBC - US AI developer. Publishes research on "
+        "Anthropic PBC - US AI developer (Claude models). Publishes research on "
         "alignment, interpretability, frontier-risk red teaming, economics and "
         "societal impacts of AI, threat-intelligence reports on misuse of its "
         "models, system cards and policy documents."

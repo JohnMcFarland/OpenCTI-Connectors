@@ -68,7 +68,7 @@ class AnthropicConnector:
         self.author_id = author_id
         self.marking_id = marking_id
         self.renderer_down = False
-        # Asset PDF URL -> (date, page URL) of the earliest dated page
+        # asset PDF URL -> (date, page URL) of the earliest dated page
         # that linked it during this poll. Pages are processed before the PDF
         # surfaces (config.ALL_SURFACES order), so a system card or policy PDF
         # finds the news or research post that announced it.
@@ -313,8 +313,8 @@ class AnthropicConnector:
         else:
             self.log("info", f"[{item.surface}] no paper link: {item.url}")
 
-        # Write with the default type now; the classify queue's worker
-        # applies the classifier's type later.
+        # Async classify: write with the default type now; the queue's worker
+        # applies the Collector's type later.
         doc = {
             "url": item.url, "name": title,
             "description": build_description(summary, team, precision, published),
@@ -327,7 +327,7 @@ class AnthropicConnector:
 
     def _announce_date(self, ctx, slug):
         """
-        Input:  ctx; model slug from a system-card URL (e.g. "model-5").
+        Input:  ctx; model slug from a system-card URL (e.g. "claude-opus-5").
         Process: the launch page that announced the card. Try
                  /news/<slug>, then the model page /<slug>, when the sitemap
                  lists them; read article:published_time / JSON-LD only.

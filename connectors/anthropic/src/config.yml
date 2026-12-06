@@ -17,7 +17,7 @@ anthropic:
   backfill: false            # true for the first start only
   max_reports: 0             # per poll; 0 = unlimited
   page_pdf_max_mb: 25
-  paper_pdf_max_mb: 100
+  paper_pdf_max_mb: 100      # D3b
   confidence: 50
   tlp: 'TLP:CLEAR'
   report_type: 'open-source-reporting'

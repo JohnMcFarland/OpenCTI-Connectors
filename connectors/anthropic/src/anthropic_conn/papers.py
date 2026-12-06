@@ -1,7 +1,7 @@
 """The paper rule: which link on a page is its paper, and what to store.
 
 Only the document's own call-to-action counts; citations, system cards and
-appendix anchors do not. ASCII only.
+appendix anchors do not. Checked on 7 articles (2023-2026). ASCII only.
 """
 
 import re

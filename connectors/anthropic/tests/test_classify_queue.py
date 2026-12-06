@@ -173,7 +173,7 @@ def test_can_update(tmp_path):
 def test_seed_queues_only_default_typed_reports(tmp_path):
     reports = [
         {"standard_id": SID, "name": "A", "description": "da", "report_types": [DEFAULT],
-         "externalReferences": [{"url": "https://assets.anthropic.com/p.pdf"},
+         "externalReferences": [{"url": "https://assets.claude.com/p.pdf"},
                                  {"url": "https://www.anthropic.com/research/a"}]},
         {"standard_id": SID2, "name": "B", "description": "db", "report_types": ["threat-report"],
          "externalReferences": []},

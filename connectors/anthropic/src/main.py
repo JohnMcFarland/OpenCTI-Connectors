@@ -1,4 +1,4 @@
-"""Anthropic publications connector for OpenCTI.
+"""Anthropic publications connector for OpenCTI (CONNECTOR-ANTHROPIC-V1).
 
 Ingests Anthropic's research, threat-intelligence reports, news, system
 cards, transformer-circuits.pub, the Alignment Science Blog and governance
@@ -63,7 +63,7 @@ def make_services(helper, settings):
 def start_classify(helper, api, settings, author_id, log):
     """
     Input:  helper (state); pycti client; settings; author id; log.
-    Process: asynchronous report-type classification:
+    Process: async classification:
              - no CRUCIBLE_COLLECTOR_URL: nothing starts, the default type stays;
              - open the file queue on the /state volume;
              - check this account may update Reports; without that right the
