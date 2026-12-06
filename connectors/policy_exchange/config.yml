@@ -1,0 +1,29 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'Policy Exchange'
+  scope: 'policy_exchange'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 43200        # seconds between polls (12h)
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
+  confidence: 50
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  author_name: 'Policy Exchange'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+policy_exchange:
+  sitemap_urls: 'https://policyexchange.org.uk/publications-sitemap.xml'
+  scope_regex: 'immigra|migrant|migration|asylum|refugee|deport|small[- ]boats?|\bborders?\b|\bcrimes?\b|criminal|polic(e|ing)|prison|sentenc|justice system|terror|extremis|islamis|grooming|\bgangs?\b|knife|security'
+  scope_min_body_hits: 3      # body matches that put a publication in scope without a title match
+  promo_exclude: '/events?/|/espresso|\bpodcast\b|\bwebinar\b|\bvacanc(y|ies)\b|\binternships?\b|\bjob opening|\bdonate\b|\bmailing list\b|\bannual (dinner|lecture)\b'
+  user_agent: 'OpenCTI-Connector/1.0 (article import; +https://github.com/OpenCTI-Platform/connectors)'
