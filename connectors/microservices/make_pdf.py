@@ -346,6 +346,37 @@ def render_live_pdf(url, title, connector, byline=None, selectors="generic",
     return _post_render("/render/url", payload, int(timeout))
 
 
+def render_html_pdf(html, title, source_url, connector, byline=None,
+                    min_chars=0, timeout=120):
+    """Render article HTML that the caller already has to PDF bytes via pdf-renderer.
+
+    Input:
+        html: the article body as HTML (for example a WordPress content.rendered).
+        title: verbatim source title.
+        source_url: the article URL; base for relative links and images.
+        connector: connector name, written to PDF metadata only.
+        byline: optional {"author", "publisher", "published"} strings.
+        min_chars: refuse (ContentUnavailable) below this much text; 0 = off.
+        timeout: render timeout in seconds, enforced by the service.
+
+    Process: POST /render/html; no page is loaded, so site print blocks and
+        page furniture never reach the PDF.
+
+    Output: PDF bytes.
+    Raises: RendererUnavailable, ContentUnavailable.
+    """
+    payload = {
+        "html": html,
+        "title": title,
+        "source_url": source_url,
+        "connector": connector,
+        "byline": byline or {},
+        "min_chars": int(min_chars),
+        "timeout": int(timeout),
+    }
+    return _post_render("/render/html", payload, int(timeout))
+
+
 def resolve_marking_id(helper, definition="TLP:CLEAR"):
     """Return the internal OpenCTI id of a marking definition (e.g. TLP:CLEAR)."""
     marking = helper.api.marking_definition.read(
