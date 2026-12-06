@@ -1,30 +1,43 @@
-# World Health Organization OpenCTI connector - GitHub template compose file.
-# Contains NO credentials, tokens, UUIDs, or instance-specific values.
-# The local docker-compose.override.yml supplies real values and is never
-# committed.
-version: '3'
+# World Health Organization OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+# Built on the shared connector kit: the settings under "Connector kit" have the
+# same names in every kit connector.
 services:
   world_health_organization:
     build: .
     container_name: opencti-connector-world-health-organization
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
+      # Classify job queue; survives restarts.
+      - ./state:/state
     environment:
       # --- OpenCTI platform connection ---
       - OPENCTI_URL=
-      - OPENCTI_TOKEN=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
       # --- Connector identity ---
-      - CONNECTOR_ID=            # generate once: uuidgen
+      - CONNECTOR_ID=                           # generate once: uuidgen
       - CONNECTOR_TYPE=EXTERNAL_IMPORT
       - CONNECTOR_NAME=World Health Organization
       - CONNECTOR_SCOPE=world_health_organization
       - CONNECTOR_LOG_LEVEL=info
-      # --- Source / behaviour (non-sensitive; defaults shown) ---
+      # --- Connector kit (microservices/report_connector.py; defaults shown) ---
+      - CONNECTOR_POLL_INTERVAL=86400           # seconds between polls (24 h)
+      - CONNECTOR_REQUEST_DELAY=2               # seconds between items and API pages
+      - CONNECTOR_MAX_REPORTS=0                 # 0 = unlimited; 3 for a bounded test
+      - CONNECTOR_DRY_RUN=false                 # true: print what would be written, write nothing
+      - CONNECTOR_MAX_AGE_DAYS=7                # freshness gate and listing window
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
+      - PDF_RENDER_TIMEOUT=120                  # seconds, enforced by pdf-renderer
+      - REPORT_CONFIDENCE=50
+      - REPORT_TYPE_DEFAULT=open-source-reporting
+      - REPORT_TLP=TLP:CLEAR
+      - REPORT_AUTHOR_NAME=World Health Organization
+      - CRUCIBLE_COLLECTOR_URL=                 # classifier service; blank = default type only
+      - CLASSIFY_RETRIES=3                      # tries when the classifier itself falls back
+      - CLASSIFY_QUEUE_DIR=/state/classify-queue
+      # --- Source ---
       - WORLD_HEALTH_ORGANIZATION_BASE_URL=https://www.who.int
-      - WORLD_HEALTH_ORGANIZATION_POLL_INTERVAL=86400   # seconds between enumeration runs (24h)
-      - WORLD_HEALTH_ORGANIZATION_REQUEST_DELAY=2       # seconds between requests
-      - WORLD_HEALTH_ORGANIZATION_MAX_REPORTS=0          # 0 = unlimited; set to 3 for a bounded test run
-      - WORLD_HEALTH_ORGANIZATION_RENDER_RETRIES=3
-      - WORLD_HEALTH_ORGANIZATION_CONFIDENCE=50          # OpenCTI confidence 0-100 (Medium band)
-      - WORLD_HEALTH_ORGANIZATION_REPORT_TYPE=open-source-reporting
-      - WORLD_HEALTH_ORGANIZATION_TLP=TLP:CLEAR
-      - WORLD_HEALTH_ORGANIZATION_AUTHOR_NAME=World Health Organization
     restart: always
+    mem_limit: 512m
