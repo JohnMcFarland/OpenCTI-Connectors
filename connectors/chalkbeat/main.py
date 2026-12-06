@@ -1,102 +1,57 @@
 """
 Chalkbeat OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests articles from
-https://www.chalkbeat.org as container-only OpenCTI Reports, one per
-article, with a WeasyPrint-rendered PDF attached per Report.
+External-import connector that ingests new articles from
+https://www.chalkbeat.org as OpenCTI Reports, one per article, each with a
+PDF of the article attached.
 
-Collection model (Queryly Search API + offset cursor)
-------------------------------------------------------
-Chalkbeat runs on Arc Publishing (the Washington Post platform). There is
-no WordPress REST API, no usable full-corpus RSS, and the sitemap is a
-rolling recent-week window. The Queryly Search API is the sole viable
-enumeration surface for the full ~33,000+ article corpus (2003-present).
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-Enumeration queries all articles in ascending chronological order via
-``sort=oldestfirst``, paginated by offset (``endindex`` parameter,
-``batchsize=100``). The offset is persisted in OpenCTI connector state.
-On restart the connector resumes from the saved offset. When the offset
-reaches or exceeds the reported total, the connector waits for the next
-poll interval.
+- Index: the site's Queryly search API (api.queryly.com/json.aspx, the same
+  public key the site search uses). It returns the whole article corpus
+  newest first, in batches of up to 100. Each poll reads batches until it
+  passes the freshness window (CONNECTOR_MAX_AGE_DAYS), so no cursor is kept;
+  the Report id check makes re-reading the window safe.
+- Article page: for every index entry inside the window, the article page is
+  loaded with a plain HTTP client (no browser). Metadata comes from the
+  og: meta tags and JSON-LD; the body from the Arc Publishing selectors
+  (.article-body-wrapper, .body-paragraph, article) with ads, newsletter,
+  related-story, share and comment blocks removed.
+- Scope: the site's own event promotions (virtual events, panels, RSVP
+  invitations) are skipped by a title rule.
 
-For each article the connector fetches the full HTML page via
-``requests.get()``, extracts article content with BeautifulSoup (Arc
-Publishing selectors: ``.article-body-wrapper``, ``.body-paragraph``),
-and renders a PDF via WeasyPrint. Metadata (title, published date,
-description) is read from the article page's meta tags (``og:title``,
-``article:published_time``) and JSON-LD.
-
-Deduplication and crash-safety
-------------------------------
-Dedup keys on a deterministic Report STIX id derived from the article URL
-(uuid5 over the URL). Before rendering, the connector checks
-report.read(id) and skips if the Report already exists. For a new article
-it creates the External Reference (upsert-safe), then the Report (with the
-deterministic stix_id), then attaches the PDF. Because the existence check
-keys on the Report id (not on the External Reference), every sub-write is
-idempotent and a crash anywhere leaves the article still "not done"; the
-next poll re-enters and completes it.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain
-Objects, no Observables, no Relationships, no Labels. Named-entity / IOC
-extraction is a separate, out-of-scope downstream phase. Keeping this
-connector container-only makes it purely additive and prevents it from
-acting as a graph-contamination vector.
-
-Key decisions
--------------
-- Container type: Report (external intelligence). Never Incident Response.
-- TLP: CLEAR (free, publicly published source).
-- Author: the single "Chalkbeat" Organization identity. Never the
-  connector account.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: a single blanket value (Medium band: editorial journalism).
-- Enumeration: Queryly Search API, sorted oldest-first, offset cursor.
-- Content fetch: plain HTTP requests (no Playwright/browser needed).
-- PDF: WeasyPrint from extracted article body HTML.
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
-import html as html_mod
+import html
 import json
 import os
 import re
 import sys
 import time
-import uuid
 from datetime import datetime, timezone
-from urllib.parse import urlparse
 
 import requests
-import yaml
 from bs4 import BeautifulSoup
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
-from microservices.freshness import is_fresh  # CRUCIBLE-FRESHNESS-V1
+from microservices.report_connector import Article, ReportConnector  # noqa: E402
 
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
+# Browser-like User-Agent for the index and page requests.
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
 QUERYLY_ENDPOINT = "https://api.queryly.com/json.aspx"
-QUERYLY_BATCH_SIZE = 100
-
-MAX_CONTENT_BYTES = 2 * 1024 * 1024  # 2 MB
-MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
+SITE_SEARCH_ID = "12a8b884283a4e73"     # public id the chalkbeat.org search box sends (not a secret)
+QUERYLY_BATCH_SIZE = 100        # largest batch the index returns
+MAX_INDEX_BATCHES = 10          # hard stop for one poll (1,000 index entries)
+INDEX_MARGIN_DAYS = 1           # index dates can trail the page date; load a day more
+MIN_VALID_YEAR = 2000           # older dates count as undated
 
 # Arc Publishing content selectors (tried in order).
 ARTICLE_CONTENT_SELECTORS = [
@@ -105,6 +60,7 @@ ARTICLE_CONTENT_SELECTORS = [
     "article",
 ]
 
+# Blocks removed from the article body before it goes into the PDF.
 STRIP_SELECTORS = [
     ".ad-container",
     ".newsletter-signup",
@@ -116,609 +72,391 @@ STRIP_SELECTORS = [
     "aside",
 ]
 
+# The site's own event promotions (not reporting): "Join our virtual event",
+# "Join Chalkbeat's ...", "RSVP for ...", "Virtual event: ...", "You're invited".
+PROMO_TITLE_RE = re.compile(
+    r"\bjoin (?:our|chalkbeat)\b|\brsvp\b|^virtual (?:event|panel)\b|^you.re invited\b",
+    re.IGNORECASE)
+
+
 def _strip_html(value):
-    """Remove HTML tags and unescape entities from a string."""
+    """
+    Input:  a string that may contain tags and entities (or None).
+    Process: remove tags, decode entities, collapse whitespace.
+    Output: plain text.
+    """
     if not value:
         return ""
-    return html_mod.unescape(re.sub(r"<[^>]+>", "", value)).strip()
+    no_tags = re.sub(r"<[^>]+>", " ", value)
+    return re.sub(r"\s+", " ", html.unescape(no_tags)).strip()
 
 
-class ChalkbeatConnector:
-    """External-import connector that mirrors Chalkbeat articles into Reports."""
+def _parse_published(raw):
+    """
+    Input:  an ISO 8601 date string (a trailing Z is allowed), or None.
+    Process: parse; a naive value is UTC; years before MIN_VALID_YEAR or an
+             unparseable value count as no date.
+    Output: ISO 8601 string in UTC ("...+00:00"), or None.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if dt.year < MIN_VALID_YEAR:
+        return None
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
-    def __init__(self):
-        """Initialize connector configuration and HTTP session."""
-        config_file_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )
-        config = {}
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
 
-        self.helper = OpenCTIConnectorHelper(config)
+def _index_published(entry):
+    """
+    Input:  a Queryly index entry.
+    Process: its pubdateunix (epoch seconds) as a UTC date.
+    Output: ISO 8601 string, or None when missing or not a number.
+    """
+    try:
+        ts = int(entry.get("pubdateunix"))
+    except (TypeError, ValueError):
+        return None
+    return _parse_published(datetime.fromtimestamp(ts, tz=timezone.utc).isoformat())
 
+
+def _index_age_days(entry, now):
+    """
+    Input:  a Queryly index entry and the current time (epoch seconds).
+    Process: age from pubdateunix.
+    Output: age in days (float), or None when the entry has no usable date.
+    """
+    try:
+        return (now - int(entry.get("pubdateunix"))) / 86400.0
+    except (TypeError, ValueError):
+        return None
+
+
+def _window_days():
+    """
+    Input:  CONNECTOR_MAX_AGE_DAYS (the shared freshness gate's setting).
+    Process: same parsing as the gate: a bad or non-positive value means 7.
+    Output: window length in days.
+    """
+    try:
+        v = int(os.environ.get("CONNECTOR_MAX_AGE_DAYS", 7))
+        return v if v > 0 else 7
+    except ValueError:
+        return 7
+
+
+def extract_metadata(soup):
+    """
+    Input:  the parsed article page (BeautifulSoup).
+    Process: og:title, og:description, article:published_time; JSON-LD
+             headline / datePublished / description fill gaps, and its
+             author names give the byline; .b-headline is the last title
+             fallback.
+    Output: dict with any of title, description, published, byline.
+    """
+    meta = {}
+    og_title = soup.find("meta", property="og:title")
+    if og_title and og_title.get("content"):
+        meta["title"] = og_title["content"].strip()
+    og_desc = soup.find("meta", property="og:description")
+    if og_desc and og_desc.get("content"):
+        meta["description"] = og_desc["content"].strip()
+    pub_time = soup.find("meta", property="article:published_time")
+    if pub_time and pub_time.get("content"):
+        meta["published"] = pub_time["content"].strip()
+
+    # JSON-LD fills what the meta tags left out.
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            ld = json.loads(script.string or "")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(ld, list):
+            ld = ld[0] if ld else {}
+        if not isinstance(ld, dict):
+            continue
+        if not meta.get("title") and ld.get("headline"):
+            meta["title"] = str(ld["headline"]).strip()
+        if not meta.get("published") and ld.get("datePublished"):
+            meta["published"] = str(ld["datePublished"]).strip()
+        if not meta.get("description") and ld.get("description"):
+            meta["description"] = str(ld["description"]).strip()
+        author = ld.get("author")
+        if isinstance(author, dict):
+            meta["byline"] = author.get("name", "")
+        elif isinstance(author, list) and author:
+            names = [a.get("name", "") for a in author if isinstance(a, dict)]
+            meta["byline"] = ", ".join(n for n in names if n)
+
+    # Last title fallback: the visible headline.
+    if not meta.get("title"):
+        headline = soup.select_one(".b-headline")
+        if headline:
+            meta["title"] = headline.get_text(strip=True)
+    return meta
+
+
+def extract_content(soup):
+    """
+    Input:  the parsed article page (BeautifulSoup).
+    Process: first match of ARTICLE_CONTENT_SELECTORS; remove the
+             STRIP_SELECTORS blocks inside it.
+    Output: the body element, or None when no selector matched.
+    """
+    content = None
+    for selector in ARTICLE_CONTENT_SELECTORS:
+        content = soup.select_one(selector)
+        if content:
+            break
+    if not content:
+        return None
+    for sel in STRIP_SELECTORS:
+        for el in content.select(sel):
+            el.decompose()
+    return content
+
+
+def parse_article_page(page_html):
+    """
+    Input:  the article page HTML.
+    Process: parse it; read the metadata and the cleaned body.
+    Output: dict {title, description, published, byline, html, text}; html
+            and text are "" when no body was found.
+    """
+    soup = BeautifulSoup(page_html, "lxml")
+    meta = extract_metadata(soup)
+    content = extract_content(soup)
+    body_html = str(content) if content is not None else ""
+    meta["html"] = body_html
+    meta["text"] = _strip_html(body_html)
+    return meta
+
+
+class ChalkbeatConnector(ReportConnector):
+    """Mirrors Chalkbeat articles into Reports (source parts only)."""
+
+    NAME = "Chalkbeat"
+    AUTHOR_DESCRIPTION = ("Nonprofit education news organization covering schools "
+                          "and education policy across the United States. Source "
+                          "organization for ingested reports.")
+    FILE_PREFIX = "chalkbeat"
+    RENDER_MODE = "html"
+    REFERENCE_DESCRIPTION = "Source article on chalkbeat.org"
+    MAIN_FILE = __file__
+
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings; prepare the HTTP session.
+        Output: None.
+        """
         self.base_url = get_config_variable(
-            "CHALKBEAT_BASE_URL",
-            ["chalkbeat", "base_url"], config,
-            default="https://www.chalkbeat.org",
-        ).rstrip("/")
-
-        self.queryly_key = get_config_variable(
-            "CHALKBEAT_QUERYLY_KEY",
-            ["chalkbeat", "queryly_key"], config,
-            default="12a8b884283a4e73",
-        )
-
-        self.poll_interval = get_config_variable(
-            "CHALKBEAT_POLL_INTERVAL",
-            ["chalkbeat", "poll_interval"], config,
-            isNumber=True, default=86400,
-        )
-
-        self.request_delay = get_config_variable(
-            "CHALKBEAT_REQUEST_DELAY",
-            ["chalkbeat", "request_delay"], config,
-            isNumber=True, default=2,
-        )
-
-        self.max_reports = get_config_variable(
-            "CHALKBEAT_MAX_REPORTS",
-            ["chalkbeat", "max_reports"], config,
-            isNumber=True, default=0,
-        )
-
-        self.render_retries = get_config_variable(
-            "CHALKBEAT_RENDER_RETRIES",
-            ["chalkbeat", "render_retries"], config,
-            isNumber=True, default=3,
-        )
-
-        self.pdf_render_timeout = get_config_variable(
-            "CHALKBEAT_PDF_RENDER_TIMEOUT",
-            ["chalkbeat", "pdf_render_timeout"],
-            config,
-            isNumber=True,
-            default=120,
-        )
-
-        self.confidence = get_config_variable(
-            "CHALKBEAT_CONFIDENCE",
-            ["chalkbeat", "confidence"], config,
-            isNumber=True, default=50,
-        )
-        self.report_type = get_config_variable(
-            "CHALKBEAT_REPORT_TYPE",
-            ["chalkbeat", "report_type"], config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "CHALKBEAT_TLP",
-            ["chalkbeat", "tlp"], config,
-            default="TLP:CLEAR",
-        )
-        self.author_name = get_config_variable(
-            "CHALKBEAT_AUTHOR_NAME",
-            ["chalkbeat", "author_name"], config,
-            default="Chalkbeat",
-        )
-
+            "CHALKBEAT_BASE_URL", ["chalkbeat", "base_url"], config,
+            default="https://www.chalkbeat.org").rstrip("/")
+        # Empty = the site's own public search key (the one its search box uses).
+        self.queryly_key = (get_config_variable(
+            "CHALKBEAT_QUERYLY_KEY", ["chalkbeat", "queryly_key"], config,
+            default="") or "").strip() or SITE_SEARCH_ID
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": BROWSER_UA,
             "Accept": "text/html, application/json, */*",
         })
-
-        self.author_id = None
-        self.marking_id = None
+        self.last_stats = {}
 
     # ------------------------------------------------------------------ #
-    # Cursor helpers
+    # Index and pages
     # ------------------------------------------------------------------ #
 
-    def _save_cursor(self, endindex):
-        """Persist the enumeration offset to connector state."""
-        self.helper.set_state({
-            "endindex": endindex,
-            "forward_only": True,  # CRUCIBLE-FRESHNESS-V1
-        })
-
-    # ------------------------------------------------------------------ #
-    # Initialisation
-    # ------------------------------------------------------------------ #
-
-    def _resolve_graph_references(self):
-        """Resolve or create author identity, marking, and vocabulary."""
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name=self.author_name,
-            description="Nonprofit education news organization covering schools "
-                        "and education policy across the United States. Source "
-                        "organization for ingested reports.",
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(
-            f"Resolved author identity '{self.author_name}': {self.author_id}"
-        )
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
-        try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(
-                f"Ensured report_type vocabulary value: {self.report_type}"
-            )
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
-
-        total = self._probe_total()
-        if total is None:
-            self.helper.log_error(
-                "Queryly API unreachable at startup; entering poll "
-                "loop anyway and retrying next cycle."
-            )
-        else:
-            self.helper.log_info(
-                f"Queryly API reachable: {total} articles reported."
-            )
-
-    def _probe_total(self):
-        """Query the Queryly API for the total article count."""
-        try:
-            resp = self.session.get(
-                QUERYLY_ENDPOINT,
-                params={
-                    "queryly_key": self.queryly_key,
-                    "query": "*",
-                    "endindex": 0,
-                    "batchsize": 1,
-                    "sort": "oldestfirst",
-                },
-                timeout=60,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return data.get("metadata", {}).get("total", 0)
-        except Exception:
-            return None
-
-    # ------------------------------------------------------------------ #
-    # Queryly enumeration
-    # ------------------------------------------------------------------ #
-
-    def _fetch_batch(self, endindex):
-        """Fetch a batch of article stubs from the Queryly API."""
-        params = {
-            "queryly_key": self.queryly_key,
-            "query": "*",
-            "endindex": endindex,
-            "batchsize": QUERYLY_BATCH_SIZE,
-            "sort": "oldestfirst",
-        }
+    def fetch_batch(self, endindex, batchsize=QUERYLY_BATCH_SIZE):
+        """
+        Input:  index offset and batch size.
+        Process: GET one batch from the Queryly index (newest first).
+        Output: (list of index entries, total), or (None, None) on any
+                fetch, HTTP or JSON error.
+        """
+        params = {"queryly_key": self.queryly_key, "query": "*",
+                  "endindex": endindex, "batchsize": batchsize}
         try:
             resp = self.session.get(QUERYLY_ENDPOINT, params=params, timeout=90)
-        except Exception as exc:
-            self.helper.log_error(f"Failed to fetch batch at offset {endindex}: {exc}")
-            return None, 0
+        except Exception as exc:  # noqa: BLE001 - the caller decides
+            self.log("error", f"Index request at offset {endindex} failed: {exc}")
+            return None, None
         if resp.status_code != 200:
-            self.helper.log_error(
-                f"Queryly returned HTTP {resp.status_code} at offset {endindex}; "
-                f"skipping this cycle."
-            )
-            return None, 0
+            self.log("error", f"Index returned HTTP {resp.status_code} at offset {endindex}.")
+            return None, None
         try:
             data = resp.json()
         except ValueError as exc:
-            self.helper.log_error(
-                f"Queryly returned non-JSON body at offset {endindex}: {exc}"
-            )
-            return None, 0
-        items = data.get("items", [])
-        total = data.get("metadata", {}).get("total", 0)
-        return items, total
+            self.log("error", f"Index returned a non-JSON body at offset {endindex}: {exc}")
+            return None, None
+        items = data.get("items")
+        total = (data.get("metadata") or {}).get("total")
+        return (items if isinstance(items, list) else None), total
+
+    def absolute_url(self, link):
+        """
+        Input:  an index link (site-relative or absolute).
+        Process: prefix site-relative links with base_url.
+        Output: absolute URL ("" when the link is empty).
+        """
+        link = (link or "").strip()
+        if link.startswith("/"):
+            return self.base_url + link
+        return link
+
+    def fetch_page(self, url):
+        """
+        Input:  an article URL.
+        Process: GET the page and parse metadata and body.
+        Output: (page dict, None), or (None, error text) on a fetch error or
+                when the page has no article body.
+        """
+        try:
+            resp = self.session.get(url, timeout=60, headers={"Accept": "text/html"})
+            resp.raise_for_status()
+        except Exception as exc:  # noqa: BLE001 - the item is skipped this poll
+            return None, f"{type(exc).__name__}: {exc}"
+        page = parse_article_page(resp.text)
+        if not page["html"]:
+            return None, "no article content found in HTML"
+        return page, None
+
+    def is_promo(self, item):
+        """
+        Input:  an item.
+        Process: match the index title (and the page title when loaded)
+                 against PROMO_TITLE_RE.
+        Output: True for the site's own event promotions.
+        """
+        titles = [_strip_html((item.get("entry") or {}).get("title"))]
+        if item.get("page"):
+            titles.append(item["page"].get("title") or "")
+        return any(t and PROMO_TITLE_RE.search(t) for t in titles)
 
     # ------------------------------------------------------------------ #
-    # Article content extraction
+    # Kit hooks
     # ------------------------------------------------------------------ #
 
-    def _fetch_article(self, url):
-        """Fetch a single article page and return the raw HTML."""
-        resp = self.session.get(url, timeout=60, headers={"Accept": "text/html"})
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code} fetching {url}")
-        return resp.text
-
-    @staticmethod
-    def _extract_metadata(soup):
-        """Extract title, description, published date, and byline from page metadata."""
-        meta = {}
-
-        og_title = soup.find("meta", property="og:title")
-        if og_title and og_title.get("content"):
-            meta["title"] = og_title["content"].strip()
-
-        og_desc = soup.find("meta", property="og:description")
-        if og_desc and og_desc.get("content"):
-            meta["description"] = og_desc["content"].strip()
-
-        pub_time = soup.find("meta", property="article:published_time")
-        if pub_time and pub_time.get("content"):
-            meta["published"] = pub_time["content"].strip()
-
-        # Try JSON-LD for additional metadata.
-        for script in soup.find_all("script", type="application/ld+json"):
-            try:
-                ld = json.loads(script.string or "")
-                if isinstance(ld, list):
-                    ld = ld[0] if ld else {}
-                if isinstance(ld, dict):
-                    if not meta.get("title") and ld.get("headline"):
-                        meta["title"] = ld["headline"]
-                    if not meta.get("published") and ld.get("datePublished"):
-                        meta["published"] = ld["datePublished"]
-                    if not meta.get("description") and ld.get("description"):
-                        meta["description"] = ld["description"]
-                    # Extract author from JSON-LD.
-                    author = ld.get("author")
-                    if isinstance(author, dict):
-                        meta["byline"] = author.get("name", "")
-                    elif isinstance(author, list) and author:
-                        names = [a.get("name", "") for a in author if isinstance(a, dict)]
-                        meta["byline"] = ", ".join(n for n in names if n)
-            except (json.JSONDecodeError, TypeError, AttributeError):
-                continue
-
-        # Fallback: headline selector.
-        if not meta.get("title"):
-            headline = soup.select_one(".b-headline")
-            if headline:
-                meta["title"] = headline.get_text(strip=True)
-
-        return meta
-
-    @staticmethod
-    def _extract_content(soup):
-        """Extract the article body element from the parsed HTML."""
-        content = None
-        for selector in ARTICLE_CONTENT_SELECTORS:
-            content = soup.select_one(selector)
-            if content:
+    def fetch_items(self):
+        """
+        Input:  none.
+        Process: read index batches newest first until an entry is older
+                 than the window (plus INDEX_MARGIN_DAYS) or
+                 MAX_INDEX_BATCHES is reached; load the article page of each
+                 entry in that range, request_delay seconds apart (event
+                 promotions are kept as items, their pages are not loaded).
+                 A failure on the first batch fails the fetch; a later one
+                 keeps the entries already read.
+        Output: list of item dicts {url, entry, page, error}, or None when
+                the index could not be read.
+        """
+        limit = _window_days() + INDEX_MARGIN_DAYS
+        now = time.time()
+        entries, offset, done = [], 0, False
+        for n in range(MAX_INDEX_BATCHES):
+            batch, _total = self.fetch_batch(offset)
+            if batch is None:
+                if n == 0:
+                    return None
+                self.log("warning", f"Index batch at offset {offset} failed; "
+                                    f"using the {len(entries)} entries already read.")
                 break
-        if not content:
-            return None
-        for sel in STRIP_SELECTORS:
-            for el in content.select(sel):
-                el.decompose()
-        return content
-
-    # ------------------------------------------------------------------ #
-    # STIX helpers
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _report_id(link):
-        """Derive a deterministic STIX Report id from the article URL."""
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, link))
-
-    @staticmethod
-    def _parse_published(raw):
-        """Parse a date string into an ISO 8601 timestamp."""
-        if not raw:
-            return None
-        try:
-            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        if dt.year >= 2000:
-            dt = dt.astimezone(timezone.utc)
-            return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
-        return None
-
-    # ------------------------------------------------------------------ #
-    # PDF rendering (WeasyPrint)
-    # ------------------------------------------------------------------ #
-
-    def _retry(self, fn, label):
-        """Retry a callable with exponential backoff."""
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return fn()
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"{label} attempt {attempt}/{self.render_retries} failed: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
-
-    def _render_with_retry(self, url, title, byline, content_html):
-        """Render a PDF with retries, using render_html_to_pdf."""
-        return self._retry(
-            lambda: render_html_to_pdf(title, str(content_html), url, session=self.session, timeout=self.pdf_render_timeout),
-            f"PDF render for {url}",
-        )
-
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    def _create_report(self, url, title, description, published, pdf_bytes):
-        """Create an OpenCTI Report with attached PDF for a single article."""
-        report_id = self._report_id(url)
-
-        external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
-            url=url,
-            description="Source article on chalkbeat.org",
-        )
-
-        _report_types = classify_report(
-            title=title, description=description, content=description,
-            source="Chalkbeat", source_url=url,
-            default_types=[self.report_type],
-        )
-
-        report = self.helper.api.report.create(
-            stix_id=report_id,
-            name=title,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
-
-        parsed = urlparse(url)
-        slug = parsed.path.strip("/").rsplit("/", 1)[-1] or "article"
-
-        if len(pdf_bytes) > MAX_PDF_BYTES:
-            self.helper.log_warning(
-                f"Skipping oversized PDF for {url} ({len(pdf_bytes):,} bytes)."
-            )
-        else:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"],
-                file_name=f"chalkbeat-{slug}.pdf",
-                data=pdf_bytes,
-                mime_type="application/pdf",
-            )
-
-        self.helper.log_info(f"Created Report for {url} ({title[:80]})")
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        """Run a single enumeration cycle over the Queryly article index."""
-        state = self.helper.get_state() or {}
-        cursor_offset = max(0, int(state.get("endindex", 0)))
-        # CRUCIBLE-FRESHNESS-V1: one-time jump to the index tail (forward-only, no archive walk)
-        if not state.get("forward_only"):
-            _items, _total = self._fetch_batch(0)
-            if _items is None:
-                self.helper.log_warning("Forward-only jump: index total unavailable; retry next poll.")
-                return
-            cursor_offset = int(_total)
-            self._save_cursor(cursor_offset)
-            self.helper.log_info(f"Forward-only: cursor jumped to index tail endindex={cursor_offset}.")
-
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "Chalkbeat enumeration run"
-        )
-        self.helper.log_info(
-            f"Resuming at endindex={cursor_offset}."
-        )
-
-        processed = 0
-        skipped = 0
-        failed = 0
-        offset = cursor_offset
-        stop = False
-        try:
-
-            while not stop:
-                items, total = self._fetch_batch(offset)
-                if items is None:
-                    self.helper.log_warning(
-                        f"Batch fetch failed at offset {offset}; ending cycle, "
-                        f"cursor preserved."
-                    )
+            for entry in batch:
+                age = _index_age_days(entry, now)
+                if age is not None and age > limit:
+                    done = True
                     break
-                if not items:
-                    self.helper.log_info(
-                        f"No items returned at offset {offset} (total={total}); "
-                        f"caught up."
-                    )
-                    break
+                entries.append(entry)
+            if done or len(batch) < QUERYLY_BATCH_SIZE:
+                break
+            offset += len(batch)
+            time.sleep(self.request_delay)
 
-                self.helper.log_info(
-                    f"Batch at offset {offset}: {len(items)} items "
-                    f"(total={total})."
-                )
-
-                for item in items:
-                    url = item.get("link")
-                    if not url:
-                        offset += 1
-                        self._save_cursor(offset)
-                        continue
-
-                    # Ensure absolute URL.
-                    if url.startswith("/"):
-                        url = self.base_url + url
-
-                    if self.max_reports and processed >= self.max_reports:
-                        self.helper.log_info(
-                            f"Reached max_reports={self.max_reports}; stopping run."
-                        )
-                        self._save_cursor(offset)
-                        stop = True
-                        break
-
-                    # CRUCIBLE-FRESHNESS-V1: pre-fetch gate on the index pubdate (only when it parses)
-                    _pd = item.get("pubdate")
-                    _pre = self._parse_published(_pd) if isinstance(_pd, str) else None
-                    _fresh, _why = is_fresh(_pre) if _pre else (True, "")
-                    if not _fresh:
-                        skipped += 1
-                        self.helper.log_info(f"Skipping {url}: {_why}")
-                        offset += 1
-                        self._save_cursor(offset)
-                        continue
-
-                    report_id = self._report_id(url)
-
-                    # Graph dedup: skip if Report already exists.
-                    try:
-                        if self.helper.api.report.read(id=report_id) is not None:
-                            skipped += 1
-                            offset += 1
-                            self._save_cursor(offset)
-                            continue
-                    except Exception as exc:
-                        self.helper.log_warning(
-                            f"Dedup check failed for {url}: {exc}"
-                        )
-
-                    # Fetch the article page.
-                    try:
-                        page_html = self._fetch_article(url)
-                    except Exception as exc:
-                        failed += 1
-                        self.helper.log_warning(
-                            f"Skipping {url}: article fetch failed: {exc}"
-                        )
-                        offset += 1
-                        self._save_cursor(offset)
-                        time.sleep(self.request_delay)
-                        continue
-
-                    # Extract metadata and content.
-                    soup = BeautifulSoup(page_html, "lxml")
-                    meta = self._extract_metadata(soup)
-                    content = self._extract_content(soup)
-
-                    title = (
-                        meta.get("title")
-                        or _strip_html(item.get("title", ""))
-                        or url
-                    )
-                    byline = meta.get("byline", "")
-                    description = meta.get("description") or _strip_html(
-                        item.get("description", "")
-                    )
-
-                    published_raw = (
-                        meta.get("published")
-                        or item.get("pubdate")
-                    )
-                    published = self._parse_published(published_raw)
-                    # CRUCIBLE-FRESHNESS-V1: undated or stale articles are skipped, never stamped with ingestion time
-                    _fresh, _why = is_fresh(published)
-                    if not _fresh:
-                        skipped += 1
-                        self.helper.log_info(f"Skipping {url}: {_why}")
-                        offset += 1
-                        self._save_cursor(offset)
-                        continue
-
-                    if content is None:
-                        failed += 1
-                        self.helper.log_warning(
-                            f"Skipping {url}: no article content found in HTML."
-                        )
-                        offset += 1
-                        self._save_cursor(offset)
-                        time.sleep(self.request_delay)
-                        continue
-
-                    content_html = str(content)
-
-                    # Render PDF with retry.
-                    pdf_bytes = self._render_with_retry(url, title, byline, content_html)
-                    if pdf_bytes is None:
-                        failed += 1
-                        self.helper.log_warning(
-                            f"Skipping {url}: PDF render failed after retries."
-                        )
-                        offset += 1
-                        self._save_cursor(offset)
-                        time.sleep(self.request_delay)
-                        continue
-
-                    # Create the Report.
-                    try:
-                        self._create_report(url, title, description, published, pdf_bytes)
-                        processed += 1
-                    except Exception as exc:
-                        failed += 1
-                        self.helper.log_warning(
-                            f"Report creation failed for {url}: {exc}"
-                        )
-                    offset += 1
-                    self._save_cursor(offset)
+        items, loaded = [], 0
+        for entry in entries:
+            item = {"url": self.absolute_url(entry.get("link")), "entry": entry,
+                    "page": None, "error": None}
+            if item["url"] and not self.is_promo(item):
+                if loaded:
                     time.sleep(self.request_delay)
+                item["page"], item["error"] = self.fetch_page(item["url"])
+                loaded += 1
+            items.append(item)
+        self.last_stats = {"index": len(entries), "loaded": loaded}
+        return items
 
-                # If fewer items than batch size, we've reached the end.
-                if len(items) < QUERYLY_BATCH_SIZE:
-                    self.helper.log_info(
-                        f"Reached end of results at offset {offset} "
-                        f"(batch had {len(items)} items)."
-                    )
-                    break
+    def item_url(self, item):
+        """Input: an item. Output: its absolute article URL ("" when missing)."""
+        return item.get("url") or ""
 
-        finally:
-            message = (
-                f"Run complete: {processed} created, {skipped} already present, "
-                f"{failed} failed."
-            )
-            self.helper.api.work.to_processed(work_id, message)
-            self.helper.log_info(message)
+    def item_published(self, item):
+        """
+        Input:  an item.
+        Process: the page date (article:published_time or JSON-LD
+                 datePublished) when the page was loaded and dated;
+                 otherwise the index pubdateunix.
+        Output: ISO 8601 string, or None.
+        """
+        page = item.get("page") or {}
+        return _parse_published(page.get("published")) or _index_published(item.get("entry") or {})
 
-    def run(self):
-        """Start the connector and enter the main poll loop."""
-        self._resolve_graph_references()
-        self.helper.log_info("Chalkbeat connector started.")
-        while True:
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-            time.sleep(self.poll_interval)
+    def skip_reason(self, item):
+        """
+        Input:  an item.
+        Process: event promotion first, then a failed page load, then the
+                 kit's checks (no URL, freshness).
+        Output: a reason string, or None when the item may be written.
+        """
+        if self.is_promo(item):
+            return "event promotion"
+        if item.get("error"):
+            return f"article page unavailable ({item['error']})"
+        return super().skip_reason(item)
+
+    def build_article(self, item):
+        """
+        Input:  an item with its loaded page.
+        Process: title (page, then index, then URL), description (page, then
+                 index), cleaned body HTML and its text, byline author.
+        Output: Article.
+        """
+        page = item.get("page") or {}
+        entry = item.get("entry") or {}
+        url = item["url"]
+        byline = {"author": page["byline"]} if page.get("byline") else None
+        return Article(
+            url=url,
+            title=page.get("title") or _strip_html(entry.get("title")) or url,
+            published=self.item_published(item),
+            summary=page.get("description") or _strip_html(entry.get("description")),
+            html=page.get("html") or "",
+            text=page.get("text") or "",
+            byline=byline,
+        )
+
+    def describe_cycle(self, items):
+        """Input: the fetched items. Output: index and page-load counts, for the log."""
+        s = self.last_stats or {}
+        return f"{s.get('index', len(items))} index entries in window, {s.get('loaded', 0)} pages loaded"
+
+    def startup_check(self):
+        """Input: none. Process: probe the index once (non-fatal). Output: None."""
+        _batch, total = self.fetch_batch(0, batchsize=1)
+        if total is None:
+            self.log("error", "Queryly index unreachable at startup; retrying next cycle.")
+        else:
+            self.log("info", f"Queryly index reachable: {total} articles reported.")
 
 
 if __name__ == "__main__":
     try:
-        ChalkbeatConnector().run()
-    except Exception as exc:
+        sys.exit(ChalkbeatConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)

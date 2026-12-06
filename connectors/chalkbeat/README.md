@@ -1,88 +1,111 @@
 # Chalkbeat OpenCTI Connector
 
-External-import connector that ingests articles from [Chalkbeat](https://www.chalkbeat.org) as container-only OpenCTI Reports with WeasyPrint-rendered PDFs.
+External-import connector that ingests new articles from
+[Chalkbeat](https://www.chalkbeat.org), a nonprofit education news organization,
+into OpenCTI as Report containers, one per article, each with a PDF of the
+article attached.
 
-## Overview
+## How it works
 
-Chalkbeat is a nonprofit education news organization covering schools and education policy across the United States. This connector enumerates the full Chalkbeat article corpus (~33,000+ articles from 2003 to present) and creates one OpenCTI Report per article with an attached PDF.
+Built on the shared connector kit (`microservices/report_connector.py`): the
+kit writes the Reports, makes and attaches the PDF, sets the report type in the
+background, applies the freshness gate and the cap, and runs the poll loop.
+`main.py` holds only the source-specific parts.
 
-### Collection model
+- **Index.** Chalkbeat runs on Arc Publishing; there is no WordPress REST API and
+  the RSS feed and sitemaps cover only a short recent window. The site's own
+  Queryly search API (`api.queryly.com/json.aspx`, public site-search key) lists
+  the whole corpus newest first. Each poll reads it in batches of 100 until an
+  entry is older than the freshness window (plus one day), at most 1,000 entries.
+  No cursor is kept; the Report id check makes re-reading the window safe.
+- **Article page.** Each entry in the window is loaded with a plain HTTP client
+  (no browser). Title, description and date come from the `og:` meta tags and
+  JSON-LD (`datePublished`); the body from `.article-body-wrapper`,
+  `.body-paragraph` or `article`, with ad, newsletter, related-story, share,
+  comment, `nav`, `footer` and `aside` blocks removed.
+- **Scope.** The site's own event promotions ("Join our virtual event", "Join
+  Chalkbeat's ...", "RSVP for ...", "Virtual event: ...", "You're invited") are
+  skipped by a title rule.
+- **PDF.** Made by the shared `pdf-renderer` service (`POST /render/html`) from the
+  cleaned article HTML, with the title, date, author and source URL. If an article
+  has under 200 characters of text, the PDF is made from the title and summary
+  with the note "Article body not available from source".
+- **Freshness gate.** Articles older than `CONNECTOR_MAX_AGE_DAYS` (default 7) and
+  articles without a parseable date are skipped. The page date is used; the index
+  date only when the page has none.
 
-Chalkbeat runs on Arc Publishing (the Washington Post's platform). There is no WordPress REST API, and the RSS feed and sitemaps cover only the most recent items. The **Queryly Search API** is the sole viable enumeration surface for the full corpus.
+## Report shape
 
-- **Queryly Search API**: Queries all articles sorted oldest-first, paginated by offset (`endindex` parameter, `batchsize=100`)
-- **Cursor**: The `endindex` offset is persisted in OpenCTI connector state. On restart the connector resumes from the saved offset
-- **Content fetch**: Plain HTTP requests to each article URL (no browser/Playwright needed)
-- **PDF rendering**: WeasyPrint from extracted article body HTML (Arc Publishing selectors)
-- **Deduplication**: Deterministic STIX IDs via `uuid5(NAMESPACE_URL, article_url)` with graph-dedup check before rendering
+- **ID:** `uuid5(NAMESPACE_URL, article URL)`. An existing Report is skipped before
+  anything is rendered, so every write is idempotent (`update=False`).
+- **Name:** the page `og:title` (index title as fallback). **Published:** the page
+  date.
+- **Description:** the page `og:description` (at most 2,000 characters).
+- **Author:** the Organization "Chalkbeat". **Marking:** TLP:CLEAR on the Report and
+  on the file. **Confidence:** 50.
+- **External Reference:** the article URL.
+- **File:** `chalkbeat-<slug>.pdf`.
+- **Report type:** written as `open-source-reporting`, then set by a background
+  worker (shared `microservices/classify_queue.py`) that asks the classifier
+  service (`/classify`) with the article text when `CRUCIBLE_COLLECTOR_URL` is
+  set. The poll never waits on the classifier. Jobs are files under
+  `/state/classify-queue` and survive restarts; a classifier fallback is retried
+  30 minutes later, up to `CLASSIFY_RETRIES` times. On the first run after a
+  start, items already present with the default type are queued once. The
+  connector's account needs the right to update Reports.
+- **No labels, entities, observables or relationships.**
 
-### Key decisions
+## Failure handling
 
-| Decision | Value |
-|---|---|
-| Container type | Report (external intelligence) |
-| TLP | CLEAR (publicly published) |
-| Author identity | Chalkbeat (Organization) |
-| report_type | open-source-reporting |
-| Confidence | 50 (Medium band) |
-| Enumeration | Queryly Search API, oldest-first |
-| PDF renderer | WeasyPrint |
-
-## Dependencies
-
-This connector depends on the **Queryly Search API** (`api.queryly.com`) for article enumeration. The Queryly key (`12a8b884283a4e73`) is Chalkbeat's public site-search key embedded in their frontend. If Chalkbeat changes their search provider or key, the `CHALKBEAT_QUERYLY_KEY` config must be updated.
+- **Index error on the first batch:** the cycle is skipped; the next poll retries.
+  A later batch failing keeps the entries already read.
+- **Article page error or no body found:** that article is skipped this poll and
+  retried on the next one while it is in the window.
+- **pdf-renderer unavailable or busy:** the run stops at that item and writes
+  nothing for it; the next poll retries it.
+- **Renderer refuses the content (HTTP 403/422):** the item is logged and skipped.
+- **Classifier unreachable or busy:** the Report keeps the default type; the job
+  stays queued and is retried (5 minutes after an error, 30 after a fallback).
 
 ## Configuration
 
-| Environment variable | config.yml path | Default | Description |
-|---|---|---|---|
-| `OPENCTI_URL` | `opencti.url` | | OpenCTI platform URL |
-| `OPENCTI_TOKEN` | `opencti.token` | | OpenCTI API token |
-| `CONNECTOR_ID` | `connector.id` | | Unique connector UUID (generate once with `uuidgen`) |
-| `CONNECTOR_TYPE` | `connector.type` | `EXTERNAL_IMPORT` | Must be EXTERNAL_IMPORT |
-| `CONNECTOR_NAME` | `connector.name` | `Chalkbeat` | Display name in OpenCTI |
-| `CONNECTOR_SCOPE` | `connector.scope` | `chalkbeat` | Connector scope identifier |
-| `CONNECTOR_LOG_LEVEL` | `connector.log_level` | `info` | Log level |
-| `CHALKBEAT_BASE_URL` | `chalkbeat.base_url` | `https://www.chalkbeat.org` | Chalkbeat site base URL |
-| `CHALKBEAT_QUERYLY_KEY` | `chalkbeat.queryly_key` | `12a8b884283a4e73` | Queryly search API key |
-| `CHALKBEAT_POLL_INTERVAL` | `chalkbeat.poll_interval` | `86400` | Seconds between enumeration runs |
-| `CHALKBEAT_REQUEST_DELAY` | `chalkbeat.request_delay` | `2` | Seconds between article fetches |
-| `CHALKBEAT_MAX_REPORTS` | `chalkbeat.max_reports` | `0` | Max reports per run (0 = unlimited) |
-| `CHALKBEAT_RENDER_RETRIES` | `chalkbeat.render_retries` | `3` | PDF render retry attempts |
-| `CHALKBEAT_CONFIDENCE` | `chalkbeat.confidence` | `50` | OpenCTI confidence score (0-100) |
-| `CHALKBEAT_REPORT_TYPE` | `chalkbeat.report_type` | `open-source-reporting` | Report type vocabulary value |
-| `CHALKBEAT_TLP` | `chalkbeat.tlp` | `TLP:CLEAR` | TLP marking definition |
-| `CHALKBEAT_AUTHOR_NAME` | `chalkbeat.author_name` | `Chalkbeat` | Author Organization name |
+Environment variables (in `docker-compose.override.yml`) take precedence over
+`config.yml`. The connector-kit settings have the same names in every kit connector.
 
-## Quick start
+| Variable | Default | Description |
+|---|---|---|
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | (none) | Platform URL and the connector's service-account token. |
+| `CONNECTOR_ID` | (none) | Unique connector ID (`uuidgen`). |
+| `CONNECTOR_NAME`, `CONNECTOR_SCOPE` | `Chalkbeat`, `chalkbeat` | Connector name and scope. |
+| `CONNECTOR_POLL_INTERVAL` | `86400` | Seconds between polls. |
+| `CONNECTOR_REQUEST_DELAY` | `2` | Seconds between index and page requests. |
+| `CONNECTOR_MAX_REPORTS` | `0` | New Reports per run; 0 = unlimited, 3 for a bounded test. |
+| `CONNECTOR_DRY_RUN` | `false` | `true`: print what would be written; write nothing. |
+| `CONNECTOR_MAX_AGE_DAYS` | `7` | Freshness gate and index window. |
+| `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service. |
+| `PDF_RENDER_TIMEOUT` | `120` | Render timeout in seconds. |
+| `REPORT_CONFIDENCE` | `50` | OpenCTI confidence. |
+| `REPORT_TYPE_DEFAULT` | `open-source-reporting` | Type written first, and kept when the classifier has no answer. |
+| `REPORT_TLP` | `TLP:CLEAR` | Marking on the Report and file. |
+| `REPORT_AUTHOR_NAME` | `Chalkbeat` | Author Organization name. |
+| `CRUCIBLE_COLLECTOR_URL` | (empty) | Classifier service base URL; empty = default type only. |
+| `CLASSIFY_RETRIES` | `3` | Tries when the classifier falls back. |
+| `CLASSIFY_QUEUE_DIR` | `/state/classify-queue` | Classify job folder (on the `./state` volume). |
+| `CHALKBEAT_BASE_URL` | `https://www.chalkbeat.org` | Source site root (prefix for index links). |
+| `CHALKBEAT_QUERYLY_KEY` | (empty) | Queryly search key; empty = the public key the site's own search box uses (built in). Set it only if the site changes its key. |
 
-1. Generate a connector UUID:
-   ```bash
-   uuidgen
-   ```
+## Running and tests
 
-2. Create `docker-compose.override.yml` with your credentials:
-   ```yaml
-   version: '3'
-   services:
-     chalkbeat:
-       environment:
-         - OPENCTI_URL=http://opencti:8080
-         - OPENCTI_TOKEN=your-token-here
-         - CONNECTOR_ID=your-generated-uuid
-   ```
+```
+python -m pytest -q test_main.py      # offline
+python main.py --dry-run              # reads the index and pages, writes nothing
+```
 
-3. Start the connector:
-   ```bash
-   docker compose up -d
-   ```
+## Deployment
 
-4. For a bounded test run, set `CHALKBEAT_MAX_REPORTS=3` in your override file.
-
-## Architecture notes
-
-- **No Playwright/browser needed**: Chalkbeat serves full article content to plain HTTP clients
-- **Queryly API**: Public search API used by Chalkbeat's own site search; no authentication required
-- **Arc Publishing selectors**: Article content extracted via `.article-body-wrapper` or `.body-paragraph` CSS selectors
-- **Metadata**: Extracted from `og:title`, `og:description`, `article:published_time` meta tags and JSON-LD structured data
-- **Crash recovery**: Offset cursor saved after each article; deterministic STIX IDs make all writes idempotent
+- The connector folder sits next to the shared `microservices/` folder in the
+  compose project of the OpenCTI host, and the `pdf-renderer` service must be
+  reachable on the same Docker network.
+- A local `docker-compose.override.yml` (never committed) supplies `OPENCTI_URL`,
+  `OPENCTI_TOKEN`, `CONNECTOR_ID` and `CRUCIBLE_COLLECTOR_URL`.
+- Start with `CONNECTOR_MAX_REPORTS=3`, check the Reports and PDFs, then set it to `0`.
