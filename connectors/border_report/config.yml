@@ -1,0 +1,26 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'Border Report'
+  scope: 'border_report'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 10800
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
+  confidence: 50
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  author_name: 'Border Report'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+border_report:
+  base_url: 'https://www.borderreport.com'
+  promo_exclude: ''   # regex; empty = built-in default, off = rule off
