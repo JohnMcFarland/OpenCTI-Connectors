@@ -1,13 +1,19 @@
-FROM python:3.11-slim-bookworm
+# ProPublica connector.
+#
+# No browser and no PDF library in this image: the article HTML comes from the
+# RSS feed and the PDF is made by the shared pdf-renderer service. The shared
+# microservices/ package (pdf-renderer client, report-type classifier,
+# freshness gate) is volume-mounted read-only at /microservices, the parent of
+# /app, where main.py looks for it. Required.
+FROM python:3.11-slim
 
+# libmagic1: required by python-magic, a pycti dependency. Installed before pip.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libmagic1 libpango-1.0-0 libpangocairo-1.0-0 \
-    libgdk-pixbuf-2.0-0 libcairo2 libffi-dev \
-    shared-mime-info fonts-liberation \
+    libmagic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY . .
+COPY main.py config.yml ./
 CMD ["python", "main.py"]
