@@ -87,10 +87,14 @@ from pycti import OpenCTIConnectorHelper, get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
-
-# Playwright is imported lazily inside _process() so a syntax/import check of
-# this module does not require the browser stack to be present.
+# DIPLOMAT-LIVEPDF-V1: pdf-renderer service client (live PDF, TLP:CLEAR file marking)
+from microservices.make_pdf import (
+    ContentUnavailable,
+    RendererUnavailable,
+    attach_pdf,
+    render_live_pdf,
+    resolve_marking_id,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -103,8 +107,6 @@ BROWSER_UA = (
 )
 
 MAX_RSS_PAGES = 500  # safety cap on pagination depth
-
-BROWSER_RECYCLE_EVERY = 50
 
 CHALLENGE_MARKERS = ("just a moment", "attention required", "cf-browser-verification")
 
@@ -308,6 +310,8 @@ class TheDiplomatConnector:
             )
         self.marking_id = marking["id"]
         self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
+        # DIPLOMAT-LIVEPDF-V1: PDF file marking pinned to TLP:CLEAR
+        self.file_marking_id = resolve_marking_id(self.helper, "TLP:CLEAR")
 
         try:
             self.helper.api.vocabulary.create(
@@ -361,102 +365,33 @@ class TheDiplomatConnector:
             return None
 
     # ------------------------------------------------------------------ #
-    # PDF rendering (WeasyPrint)
+    # PDF rendering (pdf-renderer service)
     # ------------------------------------------------------------------ #
 
-    def _retry(self, fn, label):
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return fn()
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"{label} attempt {attempt}/{self.render_retries} failed: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
+    def _render_live(self, url, title, published):
+        """Render the live article via the pdf-renderer service (DIPLOMAT-LIVEPDF-V1).
 
-    def _render_rss_pdf(self, entry):
-        """Render a PDF from the RSS entry's description/summary content."""
-        title = _strip_html(entry.get("title", ""))
-        url = entry.get("link", "")
+        Replaces both the RSS-excerpt PDF and the in-connector Playwright path.
+        Title is the RSS title; the byline carries publisher and date.
 
-        # RSS description is the excerpt/summary
-        content_html = entry.get("summary", "") or entry.get("description", "")
-        if not content_html:
-            content_html = "<p><em>No content available in RSS feed.</em></p>"
-
-        return render_html_to_pdf(title, content_html, url, session=self.session, timeout=self.pdf_render_timeout)
-
-    def _render_rss_with_retry(self, entry):
-        url = entry.get("link", "")
-        return self._retry(
-            lambda: self._render_rss_pdf(entry),
-            f"RSS PDF render for {url}",
-        )
-
-    # ------------------------------------------------------------------ #
-    # Live HTML PDF rendering (Playwright + WeasyPrint)
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _extract_live_content(page_html):
-        """Extract article body from live HTML using BeautifulSoup."""
-        soup = BeautifulSoup(page_html, "lxml")
-        content = None
-        for selector in LIVE_CONTENT_SELECTORS:
-            content = soup.select_one(selector)
-            if content:
-                break
-        if not content:
-            return None
-        for sel in STRIP_SELECTORS:
-            for el in content.select(sel):
-                el.decompose()
-        return content
-
-    def _render_live_pdf(self, browser, url, title, byline):
-        """Navigate to article with Playwright, extract content, render via WeasyPrint."""
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 1696},
-            user_agent=BROWSER_UA,
-        )
-        page = context.new_page()
+        Returns:
+            bytes: PDF, or None on ContentUnavailable (Report created without PDF).
+        Raises:
+            RendererUnavailable: raised before any graph write; the caller ends
+            the cycle and the article is retried next poll.
+        """
+        byline = {"publisher": self.author_name, "published": (published or "")[:10]}
         try:
-            page.goto(url, wait_until="networkidle", timeout=self.nav_timeout_ms)
-
-            page_title = (page.title() or "").lower()
-            if any(marker in page_title for marker in CHALLENGE_MARKERS):
-                # Wait for Cloudflare challenge to resolve
-                page.wait_for_timeout(5000)
-                page_title = (page.title() or "").lower()
-                if any(marker in page_title for marker in CHALLENGE_MARKERS):
-                    raise RuntimeError("Cloudflare challenge interstitial not resolved")
-
-            page_html = page.content()
-        finally:
-            page.close()
-            context.close()
-
-        content = self._extract_live_content(page_html)
-        if content is None:
-            raise RuntimeError("No article content container found in live HTML")
-
-        return render_html_to_pdf(title, str(content), url, session=self.session, timeout=self.pdf_render_timeout)
-
-    def _render_live_with_retry(self, browser, url, title, byline):
-        return self._retry(
-            lambda: self._render_live_pdf(browser, url, title, byline),
-            f"Live PDF render for {url}",
-        )
+            return render_live_pdf(url, title or url, connector="The Diplomat", byline=byline)
+        except ContentUnavailable as exc:
+            self.helper.log_warning(f"No usable live content for {url}: {exc}; Report kept without PDF")
+            return None
 
     # ------------------------------------------------------------------ #
     # Report creation
     # ------------------------------------------------------------------ #
 
-    def _create_report(self, entry, url, published, rss_pdf, live_pdf):
+    def _create_report(self, entry, url, published, live_pdf):
         name = _strip_html(entry.get("title", "")) or url
 
         description = _strip_html(entry.get("summary", "") or entry.get("description", ""))
@@ -499,32 +434,15 @@ class TheDiplomatConnector:
 
         slug = urlparse(url).path.strip("/").rsplit("/", 1)[-1] or "article"
 
-        if len(rss_pdf) > MAX_PDF_BYTES:
+        # DIPLOMAT-LIVEPDF-V1: one live PDF, file marked TLP:CLEAR; None -> no PDF
+        if live_pdf and len(live_pdf) > MAX_PDF_BYTES:
             self.helper.log_warning(
-                f"Skipping oversized PDF for {url} ({len(rss_pdf):,} bytes)."
+                f"Skipping oversized PDF for {url} ({len(live_pdf):,} bytes)."
             )
-        else:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"],
-                file_name=f"the-diplomat-{slug}.pdf",
-                data=rss_pdf,
-                mime_type="application/pdf",
-            )
+        elif live_pdf:
+            attach_pdf(self.helper, report["id"], f"the-diplomat-{slug}-live.pdf", live_pdf, self.file_marking_id)
 
-        if live_pdf:
-            if len(live_pdf) > MAX_PDF_BYTES:
-                self.helper.log_warning(
-                    f"Skipping oversized PDF for {url} ({len(live_pdf):,} bytes)."
-                )
-            else:
-                self.helper.api.stix_domain_object.add_file(
-                    id=report["id"],
-                    file_name=f"the-diplomat-{slug}-live.pdf",
-                    data=live_pdf,
-                    mime_type="application/pdf",
-                )
-
-        live_tag = "+live" if live_pdf else " (live failed)"
+        live_tag = " with live PDF" if live_pdf else " without PDF"
         self.helper.log_info(f"Created Report{live_tag} for {url} ({name[:80]})")
 
     # ------------------------------------------------------------------ #
@@ -532,141 +450,100 @@ class TheDiplomatConnector:
     # ------------------------------------------------------------------ #
 
     def _process(self):
-        from playwright.sync_api import sync_playwright
-
+        """One RSS walk (DIPLOMAT-LIVEPDF-V1: no browser in this connector)."""
         work_id = self.helper.api.work.initiate_work(
             self.helper.connect_id, "The Diplomat enumeration run"
         )
 
         processed = 0
+        no_pdf = 0
         skipped = 0
         skipped_content_type = 0
-        failed = 0
+        stop = False
 
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
-            renders_since_recycle = 0
-            try:
-                for page_num in range(1, MAX_RSS_PAGES + 1):
-                    if self.max_reports and processed >= self.max_reports:
-                        self.helper.log_info(
-                            f"Reached THE_DIPLOMAT_MAX_REPORTS={self.max_reports}; "
-                            f"stopping run."
-                        )
-                        break
+        for page_num in range(1, MAX_RSS_PAGES + 1):
+            if stop:
+                break
+            if self.max_reports and processed >= self.max_reports:
+                self.helper.log_info(
+                    f"Reached THE_DIPLOMAT_MAX_REPORTS={self.max_reports}; stopping run."
+                )
+                break
 
-                    feed = self._fetch_rss_page(page_num)
-                    if feed is None:
-                        self.helper.log_warning(
-                            f"RSS page {page_num} fetch failed; ending cycle."
-                        )
-                        break
-                    if not feed.entries:
-                        self.helper.log_info(
-                            f"RSS page {page_num} empty; enumeration complete."
-                        )
-                        break
+            feed = self._fetch_rss_page(page_num)
+            if feed is None:
+                self.helper.log_warning(f"RSS page {page_num} fetch failed; ending cycle.")
+                break
+            if not feed.entries:
+                self.helper.log_info(f"RSS page {page_num} empty; enumeration complete.")
+                break
 
-                    self.helper.log_info(
-                        f"RSS page {page_num}: {len(feed.entries)} entries"
+            self.helper.log_info(f"RSS page {page_num}: {len(feed.entries)} entries")
+
+            all_known = True
+            for entry in feed.entries:
+                if self.max_reports and processed >= self.max_reports:
+                    break
+
+                url = entry.get("link")
+                if not url:
+                    continue
+
+                # Normalise trailing slash (local var only; don't mutate entry)
+                if not url.endswith("/"):
+                    url += "/"
+
+                # Skip non-article content -- NOT "known", so don't
+                # let a page full of skipped entries trigger early-stop.
+                if _should_skip(url):
+                    skipped_content_type += 1
+                    all_known = False
+                    continue
+
+                if self._already_ingested(url):
+                    skipped += 1
+                    continue
+
+                all_known = False
+
+                published = _parse_rss_date(entry)
+                if not published:
+                    published = datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%S+00:00"
+                    )
+                    self.helper.log_warning(
+                        f"No usable date for {url}; using ingestion time."
                     )
 
-                    all_known = True
-                    for entry in feed.entries:
-                        if self.max_reports and processed >= self.max_reports:
-                            break
+                title = _strip_html(entry.get("title", ""))
+                try:
+                    live_pdf = self._render_live(url, title, published)
+                except RendererUnavailable as exc:
+                    self.helper.log_error(
+                        f"pdf-renderer unavailable ({exc}); ending cycle, {url} retried next poll."
+                    )
+                    stop = True
+                    break
+                if live_pdf is None:
+                    no_pdf += 1
 
-                        url = entry.get("link")
-                        if not url:
-                            continue
+                self._create_report(entry, url, published, live_pdf)
+                processed += 1
+                time.sleep(self.request_delay)
 
-                        # Normalise trailing slash (local var only; don't mutate entry)
-                        if not url.endswith("/"):
-                            url += "/"
+            if not stop and all_known and feed.entries:
+                self.helper.log_info(
+                    f"All articles on RSS page {page_num} already ingested; "
+                    f"stopping walk (early-stop)."
+                )
+                break
 
-                        # Skip non-article content -- NOT "known", so don't
-                        # let a page full of skipped entries trigger early-stop.
-                        if _should_skip(url):
-                            skipped_content_type += 1
-                            all_known = False
-                            continue
-
-                        if self._already_ingested(url):
-                            skipped += 1
-                            continue
-
-                        all_known = False
-
-                        # --- Render RSS content PDF --- #
-                        rss_pdf = self._render_rss_with_retry(entry)
-                        if rss_pdf is None:
-                            failed += 1
-                            self.helper.log_warning(
-                                f"Skipping {url}: RSS content PDF render failed."
-                            )
-                            continue
-
-                        # --- Render live HTML PDF via Playwright --- #
-                        if renders_since_recycle >= BROWSER_RECYCLE_EVERY:
-                            browser.close()
-                            browser = None
-                            browser = pw.chromium.launch(
-                                args=["--no-sandbox", "--disable-dev-shm-usage"]
-                            )
-                            renders_since_recycle = 0
-
-                        title = _strip_html(entry.get("title", ""))
-                        author = entry.get("author", "")
-                        category = _infer_category(url)
-                        byline_parts = []
-                        if author:
-                            byline_parts.append(f"By {author}")
-                        if category:
-                            byline_parts.append(category)
-                        byline = "  |  ".join(byline_parts)
-
-                        live_pdf = self._render_live_with_retry(
-                            browser, url, title, byline
-                        )
-                        renders_since_recycle += 1
-                        if live_pdf is None:
-                            self.helper.log_warning(
-                                f"Live HTML PDF failed for {url}; "
-                                f"attaching RSS content PDF only."
-                            )
-
-                        published = _parse_rss_date(entry)
-                        if not published:
-                            published = datetime.now(timezone.utc).strftime(
-                                "%Y-%m-%dT%H:%M:%S+00:00"
-                            )
-                            self.helper.log_warning(
-                                f"No usable date for {url}; using ingestion time."
-                            )
-
-                        self._create_report(entry, url, published, rss_pdf, live_pdf)
-                        processed += 1
-                        time.sleep(self.request_delay)
-
-                    if all_known and feed.entries:
-                        self.helper.log_info(
-                            f"All articles on RSS page {page_num} already ingested; "
-                            f"stopping walk (early-stop)."
-                        )
-                        break
-
-                    time.sleep(self.request_delay)
-            finally:
-                if browser is not None:
-                    try:
-                        browser.close()
-                    except Exception:
-                        pass
+            time.sleep(self.request_delay)
 
         message = (
-            f"Run complete: {processed} created, {skipped} already present, "
-            f"{skipped_content_type} skipped (podcast/video/photo), "
-            f"{failed} failed (render)."
+            f"Run complete: {processed} created ({no_pdf} without PDF), "
+            f"{skipped} already present, "
+            f"{skipped_content_type} skipped (podcast/video/photo)."
         )
         self.helper.api.work.to_processed(work_id, message)
         self.helper.log_info(message)
