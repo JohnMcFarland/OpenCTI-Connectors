@@ -1,31 +1,43 @@
-# SANS Institute OpenCTI connector - GitHub template compose file.
-# Contains NO credentials, tokens, UUIDs, or instance-specific values.
-# The local docker-compose.override.yml supplies real values and is never
-# committed.
-version: '3'
+# SANS Institute OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+# Built on the shared connector kit: the settings under "Connector kit" have the
+# same names in every kit connector.
 services:
   sans_institute:
     build: .
     container_name: opencti-connector-sans-institute
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
+      # Classify job queue; survives restarts.
+      - ./state:/state
     environment:
       # --- OpenCTI platform connection ---
       - OPENCTI_URL=
-      - OPENCTI_TOKEN=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
       # --- Connector identity ---
-      - CONNECTOR_ID=            # generate once: uuidgen
+      - CONNECTOR_ID=                           # generate once: uuidgen
       - CONNECTOR_TYPE=EXTERNAL_IMPORT
       - CONNECTOR_NAME=SANS Institute
       - CONNECTOR_SCOPE=sans_institute
       - CONNECTOR_LOG_LEVEL=info
-      # --- Source / behaviour (non-sensitive; defaults shown) ---
+      # --- Connector kit (microservices/report_connector.py; defaults shown) ---
+      - CONNECTOR_POLL_INTERVAL=86400           # seconds between polls (24h)
+      - CONNECTOR_REQUEST_DELAY=2               # seconds between requests
+      - CONNECTOR_MAX_REPORTS=0                 # 0 = unlimited; 3 for a bounded test
+      - CONNECTOR_DRY_RUN=false                 # true: print what would be written, write nothing
+      - CONNECTOR_MAX_AGE_DAYS=7                # freshness gate
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
+      - PDF_RENDER_TIMEOUT=120                  # seconds, enforced by pdf-renderer
+      - REPORT_CONFIDENCE=50
+      - REPORT_TYPE_DEFAULT=open-source-reporting
+      - REPORT_TLP=TLP:CLEAR
+      - REPORT_AUTHOR_NAME=SANS Institute
+      - CRUCIBLE_COLLECTOR_URL=                 # classifier service; blank = default type only
+      - CLASSIFY_RETRIES=3                      # tries when the classifier itself falls back
+      - CLASSIFY_QUEUE_DIR=/state/classify-queue
+      # --- Source ---
       - SANS_INSTITUTE_BASE_URL=https://www.sans.org
-      - SANS_INSTITUTE_SITEMAP_URL=https://www.sans.org/sitemaps/blogs.xml
-      - SANS_INSTITUTE_POLL_INTERVAL=86400         # seconds between enumeration runs (24h)
-      - SANS_INSTITUTE_REQUEST_DELAY=2             # seconds between requests
-      - SANS_INSTITUTE_MAX_REPORTS=0               # 0 = unlimited; set to 3 for a bounded test run
-      - SANS_INSTITUTE_RENDER_RETRIES=3
-      - SANS_INSTITUTE_CONFIDENCE=50               # OpenCTI confidence 0-100 (Medium band)
-      - SANS_INSTITUTE_REPORT_TYPE=open-source-reporting
-      - SANS_INSTITUTE_TLP=TLP:CLEAR
-      - SANS_INSTITUTE_AUTHOR_NAME=SANS Institute
     restart: always
+    mem_limit: 512m
