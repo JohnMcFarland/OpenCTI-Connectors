@@ -1,0 +1,29 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'Remix News'
+  scope: 'remix_news'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 21600        # seconds between polls (6h)
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
+  confidence: 30              # below the kit default (50): partisan, low-reliability outlet
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  author_name: 'Remix News'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+remix_news:
+  base_url: 'https://rmx.news'
+  category_ids: '1,1751,104989,104279'   # crime, migration, migrant-crisis, illegal-migrants; empty = rule off
+  tag_ids: '103072,100411,102705,101079,100651,102337,100127,100357,100081'   # migrant/crime tags; empty = rule off
+  title_scope: 'migra|asylum|refugee|deport|smuggl|border|illegal|foreigner|crime|criminal|police|arrest|murder|kill|stab|rape|assault|attack|gang|knife|terror|prosecut|court|jail|prison|suspect|convict|sentenc|trafficking'   # off = rule off
+  promo_exclude: 'newsletter|subscribe|subscription|donat(e|ion)|podcast|sponsored'   # off = rule off

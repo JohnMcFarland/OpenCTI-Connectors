@@ -1,0 +1,47 @@
+# Remix News OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+# Built on the shared connector kit: the settings under "Connector kit" have the
+# same names in every kit connector.
+services:
+  remix_news:
+    build: .
+    container_name: opencti-connector-remix-news
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
+      # Classify job queue; survives restarts.
+      - ./state:/state
+    environment:
+      # --- OpenCTI platform connection ---
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
+      # --- Connector identity ---
+      - CONNECTOR_ID=                           # generate once: uuidgen
+      - CONNECTOR_TYPE=EXTERNAL_IMPORT
+      - CONNECTOR_NAME=Remix News
+      - CONNECTOR_SCOPE=remix_news
+      - CONNECTOR_LOG_LEVEL=info
+      # --- Connector kit (microservices/report_connector.py; defaults shown) ---
+      - CONNECTOR_POLL_INTERVAL=21600           # seconds between polls (6h)
+      - CONNECTOR_REQUEST_DELAY=2               # seconds between requests and between items
+      - CONNECTOR_MAX_REPORTS=0                 # 0 = unlimited; 3 for a bounded test
+      - CONNECTOR_DRY_RUN=false                 # true: print what would be written, write nothing
+      - CONNECTOR_MAX_AGE_DAYS=7                # freshness gate; also the REST "after" window
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
+      - PDF_RENDER_TIMEOUT=120                  # seconds, enforced by pdf-renderer
+      - REPORT_CONFIDENCE=30                     # partisan, low-reliability outlet (kit default 50)
+      - REPORT_TYPE_DEFAULT=open-source-reporting
+      - REPORT_TLP=TLP:CLEAR
+      - REPORT_AUTHOR_NAME=Remix News
+      - CRUCIBLE_COLLECTOR_URL=                 # classifier service; blank = default type only
+      - CLASSIFY_RETRIES=3                      # tries when the classifier itself falls back
+      - CLASSIFY_QUEUE_DIR=/state/classify-queue
+      # --- Source ---
+      - REMIX_NEWS_BASE_URL=https://rmx.news
+      - REMIX_NEWS_CATEGORY_IDS=1,1751,104989,104279      # scope categories; empty = rule off
+      - REMIX_NEWS_TAG_IDS=103072,100411,102705,101079,100651,102337,100127,100357,100081   # scope tags; empty = rule off
+      - REMIX_NEWS_TITLE_SCOPE=migra|asylum|refugee|deport|smuggl|border|illegal|foreigner|crime|criminal|police|arrest|murder|kill|stab|rape|assault|attack|gang|knife|terror|prosecut|court|jail|prison|suspect|convict|sentenc|trafficking   # off = rule off
+      - REMIX_NEWS_PROMO_EXCLUDE=newsletter|subscribe|subscription|donat(e|ion)|podcast|sponsored   # title/slug regex; off = rule off
+    restart: always
+    mem_limit: 512m
