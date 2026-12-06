@@ -92,10 +92,13 @@ from pycti import OpenCTIConnectorHelper, get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from microservices.classify_report import classify_report
-from microservices.make_pdf import render_page_to_pdf
-
-# Playwright is imported lazily inside the renderer so a syntax/import check of
-# this module does not require the browser stack to be present.
+# UNIT42-LIVEPDF-V1: pdf-renderer service client (live PDF, TLP:CLEAR file marking)
+from microservices.make_pdf import (
+    ContentUnavailable,
+    RendererUnavailable,
+    attach_pdf,
+    render_live_pdf,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -110,10 +113,6 @@ BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
-
-# Recycle the Chromium browser after this many renders to cap memory growth on a
-# host that co-locates Elasticsearch.
-BROWSER_RECYCLE_EVERY = 50
 
 # Earliest plausible real publication year; guards against a malformed pubDate.
 MIN_VALID_YEAR = 1990
@@ -417,24 +416,30 @@ class Unit42Connector:
     # PDF rendering (Playwright)
     # ------------------------------------------------------------------ #
 
-    def _render_with_retry(self, browser, url):
-        """Render with bounded exponential backoff.
+    def _render_live(self, item):
+        """Render the live article via the pdf-renderer service (UNIT42-LIVEPDF-V1).
+
+        Title is the feed title (never the page <title>); the byline carries the
+        publisher and publication date. Extraction is the service's generic
+        (readability) mode, verified against Unit 42 article pages.
 
         Returns:
-            bytes: PDF on success, or None if all retries are exhausted.
+            bytes: PDF, or None when the service reports no usable content
+            (ContentUnavailable): the Report is then created without a PDF.
+        Raises:
+            RendererUnavailable: service unreachable/failed; caller ends the cycle
+            without creating the Report so it is retried next poll.
         """
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return render_page_to_pdf(browser, url, connector_name="Unit 42", nav_timeout_ms=self.nav_timeout_ms)
-            except Exception as exc:  # noqa: BLE001 - retried, then skipped
-                self.helper.log_warning(
-                    f"Render attempt {attempt}/{self.render_retries} failed for {url}: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
+        url = item["link"]
+        byline = {
+            "publisher": self.author_name,
+            "published": (item.get("published") or "")[:10],
+        }
+        try:
+            return render_live_pdf(url, item["title"] or url, connector="Unit 42", byline=byline)
+        except ContentUnavailable as exc:
+            self.helper.log_warning(f"No usable live content for {url}: {exc}; Report kept without PDF")
+            return None
 
     # ------------------------------------------------------------------ #
     # Report creation
@@ -481,15 +486,14 @@ class Unit42Connector:
             update=True,
         )
 
-        slug = url.rstrip("/").rsplit("/", 1)[-1] or "report"
-        file_name = f"unit42-{slug}.pdf"
-        self.helper.api.stix_domain_object.add_file(
-            id=report["id"],
-            file_name=file_name,
-            data=pdf_bytes,
-            mime_type="application/pdf",
-        )
-        self.helper.log_info(f"Created Report for {url} ({name[:80]})")
+        # UNIT42-LIVEPDF-V1: one live PDF, file marked TLP:CLEAR; None -> no PDF
+        if pdf_bytes:
+            slug = url.rstrip("/").rsplit("/", 1)[-1] or "report"
+            file_name = f"unit42-{slug}-live.pdf"
+            attach_pdf(self.helper, report["id"], file_name, pdf_bytes, self.marking_id)
+            self.helper.log_info(f"Created Report for {url} ({name[:80]}) with {file_name}")
+        else:
+            self.helper.log_info(f"Created Report for {url} ({name[:80]}) without PDF")
 
     # ------------------------------------------------------------------ #
     # Run loop
@@ -499,13 +503,14 @@ class Unit42Connector:
         """Execute one enumeration-and-ingest pass over the category feed.
 
         Walks the feed from page 1 forward until the HTTP 404 end-of-list (or the
-        max-pages safety bound), rendering each not-yet-ingested post to a
-        Report+PDF. Deduplication is graph-driven: any post whose deterministic
-        Report id already exists is skipped before rendering. There is no cursor;
-        new posts appear at the front of page 1 and are picked up on the next poll.
-        """
-        from playwright.sync_api import sync_playwright  # lazy import
+        max-pages safety bound). Deduplication is graph-driven: any post whose
+        deterministic Report id already exists is skipped before rendering. There
+        is no cursor; new posts appear at the front of page 1.
 
+        UNIT42-LIVEPDF-V1: PDFs come from the pdf-renderer service; no browser
+        runs in this connector. RendererUnavailable ends the cycle without
+        creating the Report (retried next poll).
+        """
         work_id = self.helper.api.work.initiate_work(
             self.helper.connect_id, "Unit 42 enumeration run"
         )
@@ -516,79 +521,67 @@ class Unit42Connector:
 
         processed = 0   # new Reports created
         skipped = 0     # already present in the graph
-        failed = 0      # render failed
+        no_pdf = 0      # Reports created without a PDF (no usable live content)
         stop = False
+        page_num = 1
 
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
-            renders_since_recycle = 0
-            try:
-                page_num = 1
-                while not stop and page_num <= self.max_pages:
-                    items = self._fetch_feed_page(page_num)
-                    if items is None:
-                        # Transient error: end this cycle, retry next poll from page 1.
-                        self.helper.log_warning(
-                            f"Feed page {page_num} fetch failed; ending cycle."
-                        )
-                        break
-                    if not items:
-                        # HTTP 404 past the last page: end of corpus for this run.
-                        self.helper.log_info(f"Reached end of feed at page {page_num}.")
-                        break
+        while not stop and page_num <= self.max_pages:
+            items = self._fetch_feed_page(page_num)
+            if items is None:
+                # Transient error: end this cycle, retry next poll from page 1.
+                self.helper.log_warning(f"Feed page {page_num} fetch failed; ending cycle.")
+                break
+            if not items:
+                # HTTP 404 past the last page: end of corpus for this run.
+                self.helper.log_info(f"Reached end of feed at page {page_num}.")
+                break
 
-                    self.helper.log_info(f"Page {page_num}: {len(items)} items.")
+            self.helper.log_info(f"Page {page_num}: {len(items)} items.")
 
-                    for item in items:
-                        url = item["link"]
+            for item in items:
+                url = item["link"]
 
-                        if self.max_reports and processed >= self.max_reports:
-                            self.helper.log_info(
-                                f"Reached UNIT42_MAX_REPORTS={self.max_reports}; stopping run."
-                            )
-                            stop = True
-                            break
+                if self.max_reports and processed >= self.max_reports:
+                    self.helper.log_info(
+                        f"Reached UNIT42_MAX_REPORTS={self.max_reports}; stopping run."
+                    )
+                    stop = True
+                    break
 
-                        # Dedup BEFORE rendering, keyed on the deterministic Report id.
-                        if self.helper.api.report.read(id=self._report_id(url)) is not None:
-                            skipped += 1
-                            continue
+                # Dedup BEFORE rendering, keyed on the deterministic Report id.
+                if self.helper.api.report.read(id=self._report_id(url)) is not None:
+                    skipped += 1
+                    continue
 
-                        if renders_since_recycle >= BROWSER_RECYCLE_EVERY:
-                            browser.close()
-                            browser = pw.chromium.launch(
-                                args=["--no-sandbox", "--disable-dev-shm-usage"]
-                            )
-                            renders_since_recycle = 0
+                try:
+                    pdf_bytes = self._render_live(item)
+                except RendererUnavailable as exc:
+                    self.helper.log_error(
+                        f"pdf-renderer unavailable ({exc}); ending cycle, {url} retried next poll."
+                    )
+                    stop = True
+                    break
+                if pdf_bytes is None:
+                    no_pdf += 1
 
-                        pdf_bytes = self._render_with_retry(browser, url)
-                        renders_since_recycle += 1
+                published = item["published"]
+                if not published:
+                    published = datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%S+00:00"
+                    )
+                    self.helper.log_warning(
+                        f"No usable pubDate for {url}; using ingestion time."
+                    )
 
-                        if pdf_bytes is None:
-                            failed += 1
-                            self.helper.log_warning(f"Skipping {url}: render failed after retries.")
-                            continue
+                self._create_report(item, published, pdf_bytes)
+                processed += 1
+                time.sleep(self.request_delay)
 
-                        published = item["published"]
-                        if not published:
-                            published = datetime.now(timezone.utc).strftime(
-                                "%Y-%m-%dT%H:%M:%S+00:00"
-                            )
-                            self.helper.log_warning(
-                                f"No usable pubDate for {url}; using ingestion time."
-                            )
+            if stop:
+                break
 
-                        self._create_report(item, published, pdf_bytes)
-                        processed += 1
-                        time.sleep(self.request_delay)
-
-                    if stop:
-                        break
-
-                    page_num += 1
-                    time.sleep(self.request_delay)  # politeness between page fetches
-            finally:
-                browser.close()
+            page_num += 1
+            time.sleep(self.request_delay)  # politeness between page fetches
 
         if page_num > self.max_pages and not stop:
             self.helper.log_warning(
@@ -597,8 +590,8 @@ class Unit42Connector:
             )
 
         message = (
-            f"Run complete: {processed} created, {skipped} already present, "
-            f"{failed} failed (render)."
+            f"Run complete: {processed} created ({no_pdf} without PDF), "
+            f"{skipped} already present."
         )
         self.helper.api.work.to_processed(work_id, message)
         self.helper.log_info(message)
