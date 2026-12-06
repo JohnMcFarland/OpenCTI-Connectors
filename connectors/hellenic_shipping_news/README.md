@@ -6,6 +6,11 @@ Report containers, one per post, each with a PDF of the article attached.
 
 ## How it works
 
+Built on the shared connector kit (`microservices/report_connector.py`): the kit
+writes the Reports, makes and attaches the PDF, sets the report type in the
+background, applies the freshness gate and the cap, and runs the poll loop.
+`main.py` holds only the REST, scope and description parts.
+
 - **One source surface.** Everything comes from the site's WordPress REST API
   (`/wp-json/wp/v2/posts`): title, excerpt, dates, link and the full article HTML
   (`content.rendered`), 100 posts per request. The live page is never loaded.
@@ -30,11 +35,11 @@ Report containers, one per post, each with a PDF of the article attached.
   Fujairah inventory reports. Editorial series are kept.
 - **Freshness gate.** Posts older than `CONNECTOR_MAX_AGE_DAYS` (default 7) and
   undated posts are skipped.
-- **Cursor.** Posts are walked in ascending post-id order behind a `{page, index}`
-  cursor kept in the connector state. New posts get the highest ids, so the cursor
-  rests on the last page and picks them up on each poll. Changing
-  `HSN_CATEGORIES` or `HSN_BACKFILL_START_DATE` resets it to page 1; Report-id
-  dedup makes that safe.
+- **Window, no cursor.** Each poll reads only the posts published inside the
+  freshness window (WordPress `after` = now minus `CONNECTOR_MAX_AGE_DAYS`), oldest
+  first, `HSN_PER_PAGE` per request with `HSN_PAGE_DELAY` seconds between requests.
+  Older posts could never be written, so no cursor is kept; the Report id check
+  makes reading the window again on each poll safe.
 
 ## Report shape
 
@@ -59,64 +64,68 @@ Report containers, one per post, each with a PDF of the article attached.
 ## Report type (asynchronous classification)
 
 - With `CRUCIBLE_COLLECTOR_URL` set, each new Report is queued in
-  `HSN_CLASSIFY_QUEUE_DIR` (`/state/classify-queue` on the `./state:/state` volume;
-  one JSON file per Report, kept across restarts).
+  `CLASSIFY_QUEUE_DIR` (`/state/classify-queue` on the `./state:/state` volume;
+  one JSON file per Report, kept across restarts) by the shared
+  `microservices/classify_queue.py`.
 - One background worker asks the classifier service (`/classify`) about one job at a
   time, sending the first 4,000 characters of the article text. It waits as long as
   the classifier takes (10 s connect timeout, 2-hour guard), replaces
   `report_types` when a different type comes back, retries after 5 minutes if the
-  classifier is unreachable, and tries `HSN_CLASSIFY_RETRIES` times (30 minutes
+  classifier is unreachable, and tries `CLASSIFY_RETRIES` times (30 minutes
   apart) when the classifier itself falls back.
+- On the first run after a start, posts already in OpenCTI that still have the
+  default type are queued once.
 - The worker needs the account to be able to update Reports (KNOWLEDGE_KNUPDATE);
   without it the worker does not start and jobs stay queued.
 - After every run the log reports `classify queue: N pending, M done since start`.
 
 ## Failure handling
 
-- **REST error:** the run ends and the cursor stays; the next poll retries.
-- **pdf-renderer unavailable or busy:** the run ends at that post, without moving
-  past it; the next poll retries it.
+- **REST error on the first page:** the cycle is skipped; the next poll retries.
+  A later page failing keeps the posts already read.
+- **pdf-renderer unavailable or busy:** the run ends at that post; the next poll
+  retries it while it is inside the window.
 - **Renderer refuses the content (HTTP 403/422):** the post is logged and skipped.
 
 ## Configuration
 
 Environment variables (in `docker-compose.override.yml`) take precedence over
-`config.yml`.
+`config.yml`. The connector-kit settings have the same names in every kit connector.
 
 | Variable | Default | Description |
 |---|---|---|
 | `OPENCTI_URL`, `OPENCTI_TOKEN` | (none) | Platform URL and the connector's service-account token. |
 | `CONNECTOR_ID` | (none) | Unique connector ID (`uuidgen`). |
 | `CONNECTOR_NAME`, `CONNECTOR_SCOPE` | `Hellenic Shipping News`, `hellenic_shipping_news` | Connector name and scope. |
+| `CONNECTOR_POLL_INTERVAL` | `3600` | Seconds between polls. |
+| `CONNECTOR_REQUEST_DELAY` | `2` | Seconds between written Reports. |
+| `CONNECTOR_MAX_REPORTS` | `0` | New Reports per run; 0 = unlimited, 3 for a bounded test. |
+| `CONNECTOR_DRY_RUN` | `false` | `true`: print what would be written; write nothing. |
+| `CONNECTOR_MAX_AGE_DAYS` | `7` | Freshness gate, and the REST window. |
 | `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service. |
-| `CRUCIBLE_COLLECTOR_URL` | (empty) | Classifier service base URL; empty = Reports keep the default type. |
-| `HSN_CLASSIFY_RETRIES` | `3` | Tries when the classifier itself falls back. |
-| `HSN_CLASSIFY_QUEUE_DIR` | `/state/classify-queue` | Classify queue folder. |
-| `CONNECTOR_MAX_AGE_DAYS` | `7` | Freshness gate. |
+| `PDF_RENDER_TIMEOUT` | `120` | Render timeout in seconds. |
+| `REPORT_CONFIDENCE` | `50` | OpenCTI confidence. |
+| `REPORT_TYPE_DEFAULT` | `open-source-reporting` | Type written first, and kept when the classifier has no answer. |
+| `REPORT_TLP` | `TLP:CLEAR` | Marking on the Report and file. |
+| `REPORT_AUTHOR_NAME` | `Hellenic Shipping News` | Author Organization name. |
+| `CRUCIBLE_COLLECTOR_URL` | (empty) | Classifier service base URL; empty = default type only. |
+| `CLASSIFY_RETRIES` | `3` | Tries when the classifier itself falls back. |
+| `CLASSIFY_QUEUE_DIR` | `/state/classify-queue` | Classify job folder (on the `./state` volume). |
 | `HSN_BASE_URL` | `https://www.hellenicshippingnews.com` | Source site root. |
 | `HSN_CATEGORIES` | the 14 ids above | WordPress category ids (server-side OR filter). |
-| `HSN_BACKFILL_START_DATE` | (empty) | Optional absolute floor (WordPress `after`). An invalid date fails closed. |
 | `HSN_TITLE_EXCLUDE` | the series above | Title regex; empty = off. An invalid regex fails closed. |
 | `HSN_PER_PAGE` | `100` | REST page size (capped at 100). |
-| `HSN_POLL_INTERVAL` | `86400` | Seconds between runs. |
-| `HSN_REQUEST_DELAY` | `30` | Seconds between REST page requests. |
-| `HSN_MAX_REPORTS` | `0` | New Reports per run; 0 = unlimited, 3 for a bounded test. |
-| `HSN_RENDER_TIMEOUT` | `120` | Render timeout in seconds. |
-| `HSN_DRY_RUN` | `false` | `true`: print what would be written; write nothing. |
-| `HSN_CONFIDENCE` | `50` | OpenCTI confidence. |
-| `HSN_REPORT_TYPE` | `open-source-reporting` | Report type at write time. |
-| `HSN_TLP` | `TLP:CLEAR` | Marking on the Report and file. |
-| `HSN_AUTHOR_NAME` | `Hellenic Shipping News` | Author Organization name. |
+| `HSN_PAGE_DELAY` | `30` | Seconds between REST page requests. |
 
 ## Running and tests
 
 ```
-python -m pytest -q test_main.py test_classify_queue.py   # offline
-python main.py --dry-run                                   # newest posts, writes nothing
+python -m pytest -q test_main.py      # offline
+python main.py --dry-run              # posts in the window, writes nothing
 ```
 
-The dry run reads the newest in-scope posts and prints, for each, whether it would
-be written, its word count and original source. It never renders anything and never
+The dry run reads the posts in the window and prints, for each, whether it would
+be written and its word count. It never renders anything and never
 contacts OpenCTI.
 
 ## Deployment
@@ -128,12 +137,12 @@ contacts OpenCTI.
   `OPENCTI_TOKEN`, `CONNECTOR_ID` and `CRUCIBLE_COLLECTOR_URL`, and mounts
   `microservices/` read-only at `/microservices` and a writable `state/` folder at
   `/state`.
-- Start with `HSN_MAX_REPORTS=3`, check the Reports and PDFs, then set it to `0`.
+- Start with `CONNECTOR_MAX_REPORTS=3`, check the Reports and PDFs, then set it to `0`.
 
 ## Source policy
 
 The site's `robots.txt` asks for `Crawl-Delay: 30` and signals that reference use
-is permitted. The connector reads only the REST API, waits `HSN_REQUEST_DELAY` (30 s)
+is permitted. The connector reads only the REST API, waits `HSN_PAGE_DELAY` (30 s)
 between page requests, and uses the content for reference in a private OpenCTI
 instance, not for model training. Any redistribution must respect the publisher's
 terms.

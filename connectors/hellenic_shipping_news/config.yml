@@ -10,22 +10,22 @@ connector:
   name: 'Hellenic Shipping News'
   scope: 'hellenic_shipping_news'
   log_level: 'info'
-hsn:
-  base_url: 'https://www.hellenicshippingnews.com'
-  # WordPress category ids to ingest (server-side OR filter), 14 categories.
-  categories: '27,101,103,105,107,108,109,112,113,115,118,122,124,125'
-  # Optional absolute floor (WordPress `after`), e.g. '2023-07-19'. Empty = none.
-  backfill_start_date: ''
-  # Case-insensitive title regex; matching posts are skipped. Empty = off.
-  title_exclude: 'Baltic Dry Index|HOT PORT NEWS from GAC|World Container Index|Intra-Asia Container Index|Container Report|^ENGINE:|Bidding Announcement|Fujairah.*Inventor'
-  per_page: 100
-  poll_interval: 86400        # seconds between runs
-  request_delay: 30           # seconds between REST page requests (robots Crawl-Delay: 30)
-  max_reports: 0              # new Reports per run; 0 = unlimited, 3 for a bounded test
-  render_timeout: 120         # seconds, enforced by pdf-renderer
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 3600
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
   confidence: 50
-  report_type: 'open-source-reporting'
+  type_default: 'open-source-reporting'
   tlp: 'TLP:CLEAR'
   author_name: 'Hellenic Shipping News'
   classify_retries: 3
   classify_queue_dir: '/state/classify-queue'
+hsn:
+  base_url: 'https://www.hellenicshippingnews.com'
+  # WordPress category ids to ingest (server-side OR filter), 14 categories.
+  categories: '27,101,103,105,107,108,109,112,113,115,118,122,124,125'
+  # Case-insensitive title regex; matching posts are skipped. Empty = off.
+  title_exclude: 'Baltic Dry Index|HOT PORT NEWS from GAC|World Container Index|Intra-Asia Container Index|Container Report|^ENGINE:|Bidding Announcement|Fujairah.*Inventor'
+  per_page: 100
+  page_delay: 30              # seconds between REST page requests (robots Crawl-Delay: 30)
