@@ -1,255 +1,217 @@
-"""Unit tests for the Hungarian Conservative connector."""
+"""Offline tests for the Hungarian Conservative connector (no network, no OpenCTI).
 
-import sys
-from unittest.mock import MagicMock, patch
+The shared write pipeline is tested in microservices/test_report_connector.py;
+these tests cover the REST window, the body cleaning, the live-page fallback,
+the byline and description, and one run end to end.
+"""
 
-import pytest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
-# WeasyPrint requires native GTK/Pango libraries not available in every
-# environment.  Inject a stub before importing main so the pure-function tests
-# can run without them.
-if "weasyprint" not in sys.modules:
-    _wp_mock = MagicMock()
-    _wp_mock.default_url_fetcher = MagicMock(return_value={"string": b"", "mime_type": "text/plain"})
-    sys.modules["weasyprint"] = _wp_mock
-
-from main import (  # noqa: E402
+import main  # sets sys.path for microservices
+from main import (
     HungarianConservativeConnector,
+    _build_description,
+    _clean_body,
+    _extract_live_content,
+    _post_title,
+    _published_iso,
+    _seo_author,
     _strip_html,
-    PDF_VARIANT_LIVE_HTML,
-    PDF_VARIANT_REST_API,
 )
+import microservices.report_connector as kit  # noqa: E402
+from microservices.report_connector import MAX_DESCRIPTION_CHARS, report_id  # noqa: E402
+
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
+PARA = "<p>" + " ".join(["Budapest set out its position on the European budget."] * 6) + "</p>"
+SELF_EMBED = ('<figure class="wp-block-embed is-type-wp-embed is-provider-hungarian-conservative">'
+              '<div>Related article teaser</div></figure>')
+BODY = PARA + SELF_EMBED + '<div class="adsense-middle-container">ad</div><script>x()</script>' + PARA
 
 
-# --------------------------------------------------------------------------- #
-# Fixtures
-# --------------------------------------------------------------------------- #
+def post(pid, body=BODY, age_days=1, author=7, seo=None, title="Budget &amp; Brussels"):
+    """Input: id and fields. Output: a REST post dict shaped like the WordPress API."""
+    when = (NOW - timedelta(days=age_days)).strftime("%Y-%m-%dT%H:%M:%S")
+    p = {"id": pid, "date_gmt": when, "modified_gmt": when,
+         "link": f"https://www.hungarianconservative.com/articles/politics/post-{pid}/",
+         "title": {"rendered": title}, "excerpt": {"rendered": "<p>Short summary.</p>"},
+         "content": {"rendered": body}, "author": author, "categories": [88]}
+    if seo is not None:
+        p["yoast_head_json"] = seo
+    return p
 
-@pytest.fixture
+
+class FakeResp:
+    """Input: status, JSON data, optional total and text. Output: a requests-like response."""
+
+    def __init__(self, status, data=None, total=None, text=""):
+        self.status_code, self._data, self.text = status, data, text
+        self.headers = {"X-WP-Total": str(total)} if total is not None else {}
+
+    def json(self):
+        return self._data
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
 def connector():
-    with patch.object(HungarianConservativeConnector, "__init__", lambda self: None):
-        c = HungarianConservativeConnector()
-    c.base_url = "https://www.hungarianconservative.com"
-    c.api_url = f"{c.base_url}/wp-json/wp/v2/posts"
-    c.session = MagicMock()
-    c.request_delay = 0
-    c.render_retries = 3
-    c.per_page = 100
-    c.poll_interval = 0
-    c.max_reports = 0
-    c.confidence = 50
-    c.report_type = "open-source-reporting"
-    c.tlp_name = "TLP:CLEAR"
-    c.author_name = "Hungarian Conservative"
-    c.author_id = "test-author-id"
-    c.marking_id = "test-marking-id"
-    c.helper = MagicMock()
-    c._wp_authors = {1: "John Doe", 2: "Jane Smith"}
-    c._wp_categories = {10: "Politics", 20: "Culture & Society", 30: "Opinion"}
+    """Input: none. Output: a dry-run connector with lookups preloaded (no network)."""
+    c = HungarianConservativeConnector(dry_run=True)
+    c.wp_authors = {7: "Jane Example"}
+    c.wp_categories = {88: "POLITICS"}
+    c.lookups_loaded = True
     return c
 
 
-# --------------------------------------------------------------------------- #
-# _strip_html
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------- helpers
 
-class TestStripHtml:
-    def test_removes_tags(self):
-        assert _strip_html("<p>Hello <b>world</b></p>") == "Hello world"
-
-    def test_unescapes_entities(self):
-        assert _strip_html("&amp; &lt;tag&gt;") == "& <tag>"
-
-    def test_empty_string(self):
-        assert _strip_html("") == ""
-
-    def test_none(self):
-        assert _strip_html(None) == ""
-
-    def test_strips_whitespace(self):
-        assert _strip_html("  <p> spaced </p>  ") == "spaced"
-
-    def test_nested_tags(self):
-        assert _strip_html("<div><p><span>deep</span></p></div>") == "deep"
+def test_strip_html_and_title():
+    assert _strip_html("<p>Hello <b>world</b></p>") == "Hello world"
+    assert _strip_html("&amp; &lt;tag&gt;") == "& <tag>"
+    assert _strip_html(None) == ""
+    assert _post_title({"title": {"rendered": "<b>Bold &amp; Title</b>"}}) == "Bold & Title"
+    assert _post_title({}) == "" and _post_title({"title": None}) == ""
 
 
-# --------------------------------------------------------------------------- #
-# _report_id
-# --------------------------------------------------------------------------- #
-
-class TestReportId:
-    def test_deterministic(self):
-        url = "https://www.hungarianconservative.com/articles/politics/test/"
-        id1 = HungarianConservativeConnector._report_id(url)
-        id2 = HungarianConservativeConnector._report_id(url)
-        assert id1 == id2
-
-    def test_starts_with_report_prefix(self):
-        rid = HungarianConservativeConnector._report_id("https://example.com")
-        assert rid.startswith("report--")
-
-    def test_different_urls_different_ids(self):
-        id1 = HungarianConservativeConnector._report_id("https://example.com/a")
-        id2 = HungarianConservativeConnector._report_id("https://example.com/b")
-        assert id1 != id2
+def test_published_iso():
+    assert _published_iso({"date_gmt": "2024-06-15T10:30:00"}) == "2024-06-15T10:30:00+00:00"
+    assert _published_iso({"date_gmt": None, "modified_gmt": "2024-07-01T12:00:00"}).startswith("2024-07-01")
+    assert _published_iso({"date_gmt": "not-a-date", "modified_gmt": "2024-07-01T12:00:00"}).startswith("2024-07-01")
+    assert _published_iso({"date_gmt": "1999-01-01T00:00:00"}) is None
+    assert _published_iso({}) is None
 
 
-# --------------------------------------------------------------------------- #
-# _published_iso
-# --------------------------------------------------------------------------- #
-
-class TestPublishedIso:
-    def test_date_gmt_preferred(self):
-        post = {"date_gmt": "2024-06-15T10:30:00", "modified_gmt": "2024-07-01T12:00:00"}
-        result = HungarianConservativeConnector._published_iso(post)
-        assert result.startswith("2024-06-15")
-
-    def test_falls_back_to_modified(self):
-        post = {"date_gmt": None, "modified_gmt": "2024-07-01T12:00:00"}
-        result = HungarianConservativeConnector._published_iso(post)
-        assert result.startswith("2024-07-01")
-
-    def test_returns_none_for_empty(self):
-        assert HungarianConservativeConnector._published_iso({}) is None
-
-    def test_rejects_pre_2000(self):
-        post = {"date_gmt": "1999-01-01T00:00:00"}
-        assert HungarianConservativeConnector._published_iso(post) is None
-
-    def test_accepts_2000(self):
-        post = {"date_gmt": "2000-01-01T00:00:00"}
-        result = HungarianConservativeConnector._published_iso(post)
-        assert result is not None
-        assert result.startswith("2000-01-01")
-
-    def test_output_format(self):
-        post = {"date_gmt": "2024-06-15T10:30:00"}
-        result = HungarianConservativeConnector._published_iso(post)
-        assert result == "2024-06-15T10:30:00+00:00"
-
-    def test_malformed_date_skipped(self):
-        post = {"date_gmt": "not-a-date", "modified_gmt": "2024-07-01T12:00:00"}
-        result = HungarianConservativeConnector._published_iso(post)
-        assert result.startswith("2024-07-01")
+def test_clean_body_strips_site_furniture():
+    cleaned, text = _clean_body(BODY)
+    assert "is-provider-hungarian-conservative" not in cleaned
+    assert "adsense-middle-container" not in cleaned and "<script" not in cleaned
+    assert "<html" not in cleaned and "<body" not in cleaned
+    assert text.startswith("Budapest set out") and "teaser" not in text
+    assert _clean_body("") == ("", "")
 
 
-# --------------------------------------------------------------------------- #
-# _post_title
-# --------------------------------------------------------------------------- #
-
-class TestPostTitle:
-    def test_strips_html(self):
-        post = {"title": {"rendered": "<b>Bold Title</b>"}}
-        assert HungarianConservativeConnector._post_title(post) == "Bold Title"
-
-    def test_missing_title(self):
-        assert HungarianConservativeConnector._post_title({}) == ""
-
-    def test_none_title(self):
-        assert HungarianConservativeConnector._post_title({"title": None}) == ""
+def test_extract_live_content():
+    page = ('<html><body><div class="elementor-widget-theme-post-content">'
+            '<div class="elementor-widget-container"><p>Article body here.</p>'
+            '<div class="hc-donation-box">donate</div></div></div></body></html>')
+    inner = _extract_live_content(page)
+    assert "Article body here." in inner
+    assert "donate" not in _clean_body(inner)[1]
+    assert "Fallback" in _extract_live_content('<div class="entry-content"><p>Fallback</p></div>')
+    assert "Tag" in _extract_live_content("<article><p>Tag</p></article>")
+    assert _extract_live_content("<div>no article</div>") is None
 
 
-# --------------------------------------------------------------------------- #
-# _extract_live_content
-# --------------------------------------------------------------------------- #
-
-class TestExtractLiveContent:
-    ELEMENTOR_HTML = """
-    <html><body>
-    <div class="elementor-widget-theme-post-content">
-        <div class="elementor-widget-container">
-            <p>Article body here.</p>
-            <div class="adsense-middle-container">ad</div>
-            <div class="hc-donation-box">donate</div>
-        </div>
-    </div>
-    </body></html>
-    """
-
-    def test_extracts_content(self):
-        content = HungarianConservativeConnector._extract_live_content(self.ELEMENTOR_HTML)
-        assert content is not None
-        text = content.get_text()
-        assert "Article body here." in text
-
-    def test_strips_ads(self):
-        content = HungarianConservativeConnector._extract_live_content(self.ELEMENTOR_HTML)
-        text = str(content)
-        assert "adsense-middle-container" not in text
-        assert "hc-donation-box" not in text
-
-    def test_returns_none_when_no_content(self):
-        html = "<html><body><div>no article</div></body></html>"
-        assert HungarianConservativeConnector._extract_live_content(html) is None
-
-    def test_fallback_selectors(self):
-        html = '<html><body><div class="entry-content"><p>Fallback</p></div></body></html>'
-        content = HungarianConservativeConnector._extract_live_content(html)
-        assert content is not None
-        assert "Fallback" in content.get_text()
-
-    def test_article_fallback(self):
-        html = "<html><body><article><p>Article tag</p></article></body></html>"
-        content = HungarianConservativeConnector._extract_live_content(html)
-        assert content is not None
-        assert "Article tag" in content.get_text()
+def test_byline_and_description():
+    assert _seo_author({"yoast_head_json": {"author": "A. Writer"}}) == "A. Writer"
+    assert _seo_author({"yoast_head_json": {"twitter_misc": {"Written by": "B. Writer"}}}) == "B. Writer"
+    assert _seo_author({}) == ""
+    assert _build_description("Summary.", "Jane Example") == "By Jane Example. Summary."
+    assert _build_description("", "Jane Example") == "By Jane Example."
+    assert _build_description("Summary.", "") == "Summary."
+    assert _build_description("x" * 5000, "") == "x" * MAX_DESCRIPTION_CHARS
 
 
-# --------------------------------------------------------------------------- #
-# _format_byline (instance method)
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------- articles
 
-class TestFormatByline:
-    def test_author_only(self, connector):
-        post = {"author": 1, "categories": []}
-        assert connector._format_byline(post) == "John Doe"
-
-    def test_categories_only(self, connector):
-        post = {"author": 999, "categories": [10, 20]}
-        assert connector._format_byline(post) == "Politics, Culture & Society"
-
-    def test_author_and_categories(self, connector):
-        post = {"author": 1, "categories": [10, 30]}
-        assert connector._format_byline(post) == "John Doe  |  Politics, Opinion"
-
-    def test_unknown_author_no_categories(self, connector):
-        post = {"author": 999, "categories": []}
-        assert connector._format_byline(post) == ""
-
-    def test_unknown_category_shows_id(self, connector):
-        post = {"author": 999, "categories": [9999]}
-        assert connector._format_byline(post) == "9999"
+def test_article_from_post():
+    c = connector()
+    a = c.build_article(post(1))
+    assert a["url"].endswith("/post-1/") and a["title"] == "Budget & Brussels"
+    assert a["summary"] == "By Jane Example. Short summary."
+    assert a["byline"] == {"author": "Jane Example"}
+    assert "is-provider-hungarian-conservative" not in a["html"]
+    assert a["text"].startswith("Budapest set out") and len(a["text"]) > 200
+    # Users endpoint unreadable: the SEO author is used instead.
+    c.wp_authors = {}
+    a = c.build_article(post(2, seo={"twitter_misc": {"Written by": "Doug Example"}}))
+    assert a["summary"].startswith("By Doug Example.")
+    assert c.describe_cycle([post(1)]) == "categories: ['POLITICS']"
 
 
-# --------------------------------------------------------------------------- #
-# _retry (instance method)
-# --------------------------------------------------------------------------- #
+def test_thin_rest_body_uses_live_page():
+    c = connector()
+    page = ('<html><body><div class="entry-content">' + PARA +
+            '<div class="hc-donation-box">donate</div></div></body></html>')
+    with patch.object(c.session, "get", return_value=FakeResp(200, text=page)) as get:
+        a = c.build_article(post(3, body="<p>Too short.</p>"))
+    assert get.call_args.args[0].endswith("/post-3/")
+    assert a["text"].startswith("Budapest set out") and "donate" not in a["html"]
+    with patch.object(c.session, "get", return_value=FakeResp(404)):
+        a = c.build_article(post(4, body="<p>Too short.</p>"))
+    assert a["text"] == "Too short."
 
-class TestRetry:
-    def test_returns_on_first_success(self, connector):
-        result = connector._retry(lambda: "ok", "test")
-        assert result == "ok"
 
-    def test_retries_on_failure(self, connector):
-        call_count = {"n": 0}
-        def flaky():
-            call_count["n"] += 1
-            if call_count["n"] < 3:
-                raise RuntimeError("fail")
-            return "recovered"
-        result = connector._retry(flaky, "test")
-        assert result == "recovered"
-        assert call_count["n"] == 3
+# ---------------------------------------------------------------- REST window
 
-    def test_returns_none_after_exhausted_retries(self, connector):
-        connector.render_retries = 2
-        result = connector._retry(lambda: (_ for _ in ()).throw(RuntimeError("always")), "test")
-        assert result is None
+def test_fetch_reads_the_window_oldest_first_across_pages(monkeypatch):
+    monkeypatch.setattr(main.time, "sleep", lambda s: None)
+    c = connector()
+    c.per_page = 2
+    calls = []
 
-    def test_logs_each_failure(self, connector):
-        connector.render_retries = 2
-        connector._retry(lambda: (_ for _ in ()).throw(RuntimeError("boom")), "test-label")
-        assert connector.helper.log_warning.call_count == 2
-        first_msg = connector.helper.log_warning.call_args_list[0][0][0]
-        assert "test-label" in first_msg
-        assert "1/2" in first_msg
+    def fake_get(url, params=None, timeout=None):
+        calls.append(dict(params))
+        return FakeResp(200, {1: [post(1), post(2)], 2: [post(3)]}[params["page"]])
+
+    with patch.object(c.session, "get", side_effect=fake_get):
+        items = c.fetch_items(now=NOW)
+    assert [p["id"] for p in items] == [1, 2, 3]
+    assert calls[0]["order"] == "asc" and calls[0]["orderby"] == "date"
+    assert calls[0]["after"] == (NOW - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
+    assert "content" in calls[0]["_fields"] and "categories" not in calls[0]
+
+
+def test_fetch_failure_on_first_page_is_none_later_keeps_pages(monkeypatch):
+    monkeypatch.setattr(main.time, "sleep", lambda s: None)
+    c = connector()
+    with patch.object(c.session, "get", return_value=FakeResp(500)):
+        assert c.fetch_items(now=NOW) is None
+    c.per_page = 1
+    with patch.object(c.session, "get", side_effect=[FakeResp(200, [post(1)]), FakeResp(503)]):
+        assert [p["id"] for p in c.fetch_items(now=NOW)] == [1]
+
+
+def test_lookups_are_loaded_once_and_tolerate_403():
+    c = HungarianConservativeConnector(dry_run=True)
+
+    def fake_get(url, params=None, timeout=None):
+        if url.endswith("/users"):
+            return FakeResp(403)
+        if url.endswith("/categories"):
+            return FakeResp(200, [{"id": 5, "name": "CULTURE &amp; SOCIETY"}])
+        return FakeResp(200, [])
+
+    with patch.object(c.session, "get", side_effect=fake_get) as get:
+        c.fetch_items(now=NOW)
+        c.fetch_items(now=NOW)
+    assert c.wp_authors == {} and c.wp_categories == {5: "CULTURE & SOCIETY"}
+    assert sum(1 for call in get.call_args_list if call.args[0].endswith("/users")) == 1
+
+
+# ---------------------------------------------------------------- end to end
+
+def test_one_run_end_to_end(monkeypatch):
+    from microservices.test_report_connector import FakeHelper
+    monkeypatch.setattr(kit.time, "sleep", lambda s: None)
+    c = connector()
+    c.helper = FakeHelper()
+    c.author_id, c.marking_id = "author-1", "tlp-clear"
+    c.helper.existing.add(report_id(post(3)["link"]))
+    attach = []
+    with patch.object(c, "fetch_items", return_value=[post(1), post(2, age_days=30), post(3)]), \
+         patch.object(kit, "render_html_pdf", return_value=b"%PDF") as render, \
+         patch.object(kit, "attach_pdf", side_effect=lambda *a: attach.append(a)):
+        counts = c.process()
+    assert counts["created"] == 1 and counts["skipped"] == 1 and counts["present"] == 1
+    rep = c.helper.created[0]
+    assert rep["stix_id"] == report_id("https://www.hungarianconservative.com/articles/politics/post-1/")
+    assert rep["name"] == "Budget & Brussels" and rep["description"].startswith("By Jane Example.")
+    assert rep["update"] is False
+    html_sent = render.call_args.args[0]
+    assert "Budapest set out" in html_sent and "is-provider-hungarian-conservative" not in html_sent
+    assert render.call_args.kwargs["byline"]["author"] == "Jane Example"
+    assert render.call_args.kwargs["byline"]["publisher"] == "Hungarian Conservative"
+    assert attach[0][2] == "hungarian-conservative-post-1.pdf"
