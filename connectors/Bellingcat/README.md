@@ -1,98 +1,122 @@
 # Bellingcat OpenCTI Connector
 
-External-import connector that ingests Bellingcat investigative output into
-OpenCTI as Report containers, each with the source article attached as a
-full-fidelity PDF.
+External-import connector that ingests [Bellingcat](https://www.bellingcat.com)
+investigative output into OpenCTI as Report containers, one per article, each
+with a PDF of the live article attached.
 
-## Functionality
+## How it works
 
-Polls the Bellingcat WordPress REST API (`/wp-json/wp/v2/posts`), filtered to a
-configurable set of categories, and creates one OpenCTI **Report** per post.
-Each Report carries the verbatim title, source publication date, the Bellingcat
-organization as author, TLP:CLEAR marking, the `open-source-reporting`
-report-type, a Medium-band confidence, and an External Reference to the
-canonical article URL. The live article is rendered to PDF with headless
-Chromium (Playwright) and attached to the Report.
+Built on the shared connector kit (`microservices/report_connector.py`): the
+kit writes the Reports, makes and attaches the PDF, sets the report type in the
+background, applies the freshness gate and the cap, and runs the poll loop.
+`main.py` holds only the Bellingcat-specific parts.
 
-## Design philosophy
+- **Archives, not the API.** The site's WordPress REST content routes are
+  disabled, so the connector walks the public archives in `BELLINGCAT_ARCHIVES`
+  (category or tag paths): `/<archive>/`, then `/<archive>/page/N/`. Article
+  links are taken from the server-rendered listing by the dated permalink shape
+  `/<segment>/YYYY/MM/DD/<slug>/` (any first segment). A URL listed in more than
+  one archive is read once.
+- **Window.** An archive walk stops at the first page with no permalink inside
+  the freshness window, at a 404 (end of pagination) or at a page with no
+  article links, so each poll reads only a page or two per archive.
+- **Metadata.** For each article inside the window, one plain HTTP request reads
+  the page's Open Graph tags: `og:title` (a trailing "- bellingcat" is removed),
+  `og:description`, and `article:published_time` (JSON-LD `datePublished` as a
+  fallback), and the article body text for the classifier. Articles outside the
+  window are never loaded.
+- **PDF.** Made by the shared `pdf-renderer` service (`POST /render/url`), which
+  loads and prints the live article (article container
+  `.singular__content__text__content`; related-post cards removed). No browser
+  runs in this container.
+- **Freshness gate.** Articles older than `CONNECTOR_MAX_AGE_DAYS` (default 7) and
+  articles without a published timestamp are skipped.
+- **Forward-only.** Collection starts when the connector is turned on; the archive
+  history is not backfilled.
 
-**Container-only.** The connector creates Report containers and nothing else:
-no Domain Objects, no Observables, no Relationships. Bellingcat content is
-narrative investigative OSINT, not an indicator feed. Automated entity
-extraction is a separate, out-of-scope phase. Keeping this connector
-container-only makes it purely additive to the knowledge graph and prevents it
-from acting as a contamination vector. Entity-graph construction from these
-reports is performed downstream by analysts.
+## Report shape
 
-## Key decisions
+- **ID:** `uuid5(NAMESPACE_URL, article URL)`. An existing Report is skipped before
+  anything is rendered, so every write is idempotent (`update=False`). Articles
+  already held by a Report from an earlier version of this connector are found
+  by their External Reference URL and skipped.
+- **Name:** the page title. **Published:** the page's `article:published_time`.
+- **Description:** the page's `og:description` (at most 2,000 characters).
+- **Author:** the Organization "Bellingcat", never the article byline.
+  **Marking:** TLP:CLEAR on the Report and on the file. **Confidence:** 60.
+- **External Reference:** the article URL.
+- **File:** `bellingcat-<slug>.pdf`.
+- **Report type:** written as `open-source-reporting`, then set by a background
+  worker (shared `microservices/classify_queue.py`) that asks the classifier
+  service (`/classify`) when `CRUCIBLE_COLLECTOR_URL` is set. The classifier is
+  given the title, the description and the article body text (read from the
+  same page load, same container as the PDF). The poll never waits on the
+  classifier. Jobs are files under `/state/classify-queue` and
+  survive restarts; a classifier fallback is retried 30 minutes later, up to
+  `CLASSIFY_RETRIES` times. On the first run after a start, items already present
+  with the default type are queued once. The connector's account needs the right
+  to update Reports.
+- **No labels, entities, observables or relationships.** The archive an article
+  came from is not recorded on the Report.
 
-- **Report, not Incident Response.** Bellingcat is third-party assertion
-  (external intelligence), never first-hand observation. No Sightings.
-- **Author is the Bellingcat organization**, never the individual byline and
-  never the connector service account.
-- **Graph-driven deduplication** via External Reference URL lookup. No local
-  state file and no last-processed cursor. Every run enumerates the full
-  in-scope set and skips posts already present in the graph, which makes an
-  interrupted backfill inherently resumable.
-- **Playwright rendering** of the live URL captures JavaScript-embedded
-  evidence (maps, satellite imagery, embeds) that an HTML-only renderer would
-  lose. For this connector the standard weasyprint render-timeout wrap does not
-  apply; Playwright's navigation timeout replaces it.
-- **Failed render means the post is skipped**, never a Report without its PDF.
-  The skipped post is retried on the next pass via deduplication.
+## Failure handling
+
+- **No archive readable:** the cycle is skipped; the next poll retries. One
+  failing archive does not stop the others.
+- **Article page unreachable:** the article is skipped; the next poll retries it
+  while it is inside the window.
+- **pdf-renderer unavailable or busy:** the run stops at that item and writes
+  nothing for it; the next poll retries it.
+- **Renderer refuses the content (HTTP 403/422):** the item is logged and skipped.
+- **Classifier unreachable or busy:** the Report keeps the default type; the job
+  stays queued and is retried (5 minutes after an error, 30 after a fallback).
 
 ## Configuration
 
-All configuration is supplied via environment variables (in
-`docker-compose.override.yml`). Environment variables take precedence over
-`config.yml`.
+Environment variables (in `docker-compose.override.yml`) take precedence over
+`config.yml`. The connector-kit settings have the same names in every kit connector.
 
-| Variable | Type | Default | Description |
-|---|---|---|---|
-| `OPENCTI_URL` | string | — | Platform URL (pycti `opencti.url`). Canonical per resolution A. |
-| `OPENCTI_TOKEN` | string | — | Connector service-account token. |
-| `CONNECTOR_ID` | uuid | — | Unique connector ID (`uuidgen`). |
-| `CONNECTOR_TYPE` | string | `EXTERNAL_IMPORT` | Connector type. |
-| `CONNECTOR_NAME` | string | `Bellingcat` | Connector name. |
-| `CONNECTOR_SCOPE` | string | `bellingcat` | Connector scope. |
-| `CONNECTOR_LOG_LEVEL` | string | `info` | Log verbosity. |
-| `BELLINGCAT_BASE_URL` | string | `https://www.bellingcat.com` | Source site root. |
-| `BELLINGCAT_CATEGORIES` | csv | `news,open-source-in-short,resources` | Category **slugs** to ingest. Provisional; confirmed against the live categories endpoint at init. Unresolved slugs are logged and skipped. |
-| `BELLINGCAT_POLL_INTERVAL` | int (s) | `21600` | Seconds between full enumeration runs. |
-| `BELLINGCAT_REQUEST_DELAY` | int (s) | `3` | Delay between successive renders. |
-| `BELLINGCAT_MAX_POSTS` | int | `0` | Per-run cap on new Reports. `0` = unlimited. Set to a small value for a bounded test run. |
-| `PLAYWRIGHT_NAV_TIMEOUT` | int (ms) | `60000` | Page navigation timeout. |
-| `BELLINGCAT_RENDER_RETRIES` | int | `3` | Render attempts before skipping a post. |
-| `BELLINGCAT_CONFIDENCE` | int | `60` | OpenCTI confidence 0-100 (Medium band). |
-| `BELLINGCAT_REPORT_TYPE` | string | `open-source-reporting` | report_type vocabulary value. |
-| `BELLINGCAT_TLP` | string | `TLP:CLEAR` | Marking applied to every Report. |
+| Variable | Default | Description |
+|---|---|---|
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | (none) | Platform URL and the connector's service-account token. |
+| `CONNECTOR_ID` | (none) | Unique connector ID (`uuidgen`). |
+| `CONNECTOR_NAME`, `CONNECTOR_SCOPE` | `Bellingcat`, `bellingcat` | Connector name and scope. |
+| `CONNECTOR_POLL_INTERVAL` | `21600` | Seconds between polls (compose value; kit default 3600). |
+| `CONNECTOR_REQUEST_DELAY` | `3` | Seconds between page loads and between written Reports. |
+| `CONNECTOR_MAX_REPORTS` | `0` | New Reports per run; 0 = unlimited, 3 for a bounded test. |
+| `CONNECTOR_DRY_RUN` | `false` | `true`: print what would be written; write nothing. |
+| `CONNECTOR_MAX_AGE_DAYS` | `7` | Freshness gate and archive window. |
+| `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service. |
+| `PDF_RENDER_TIMEOUT` | `120` | Render timeout in seconds. |
+| `REPORT_CONFIDENCE` | `60` | OpenCTI confidence (compose value; kit default 50). |
+| `REPORT_TYPE_DEFAULT` | `open-source-reporting` | Type written first, and kept when the classifier has no answer. |
+| `REPORT_TLP` | `TLP:CLEAR` | Marking on the Report and file. |
+| `REPORT_AUTHOR_NAME` | `Bellingcat` | Author Organization name. |
+| `CRUCIBLE_COLLECTOR_URL` | (empty) | Classifier service base URL; empty = default type only. |
+| `CLASSIFY_RETRIES` | `3` | Tries when the classifier falls back. |
+| `CLASSIFY_QUEUE_DIR` | `/state/classify-queue` | Classify job folder (on the `./state` volume). |
+| `BELLINGCAT_BASE_URL` | `https://www.bellingcat.com` | Source site root. |
+| `BELLINGCAT_ARCHIVES` | `/category/news/,/category/resources/,/tag/open-source-in-short/` | Archive paths to walk, comma-separated, each starting and ending with `/`. |
+
+## Running and tests
+
+```
+python -m pytest -q test_main.py      # offline
+python main.py --dry-run              # reads the archives, writes nothing
+```
 
 ## Deployment
 
-1. Place under `~/opencti-docker/connectors/custom/Bellingcat/`.
-2. Add the service to `docker-compose.override.yml` with real values
-   (`OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID`).
-3. Build with `--no-cache` and bring up; tail logs and watch for the resolved
-   author, marking, and category IDs at startup.
-4. Validate deduplication with a bounded test (`BELLINGCAT_MAX_POSTS=3`) before
-   running the full backfill.
-
-## Known limitations
-
-- **No in-graph topic faceting.** No Labels are applied, so the category scope
-  is a collection-time filter only and is not queryable on the Reports.
-- **Live-page rendering** archives current page state, which can drift from the
-  API content snapshot (consent banners, late edits).
-- **Steady-state re-scan.** With no cursor, each poll re-enumerates the full
-  in-scope post set; dedup makes already-ingested posts cheap to skip.
-- **Cloudflare.** Large first-run backfills may trigger rate limiting or bot
-  challenges; the connector backs off and the run is resumable.
-- **Category slugs are provisional** until confirmed against the live
-  categories endpoint.
+- The connector folder sits next to the shared `microservices/` folder in the
+  compose project of the OpenCTI host, and the `pdf-renderer` service must be
+  reachable on the same Docker network.
+- A local `docker-compose.override.yml` (never committed) supplies `OPENCTI_URL`,
+  `OPENCTI_TOKEN`, `CONNECTOR_ID` and `CRUCIBLE_COLLECTOR_URL`.
+- Start with `CONNECTOR_MAX_REPORTS=3`, check the Reports and PDFs, then set it to `0`.
 
 ## License note
 
-Bellingcat content is published under a Creative Commons license (verify the
-exact variant against the publisher's terms). Internal ingestion under
-TLP:CLEAR with attribution is consistent with CC terms; any future
-redistribution must respect NonCommercial/NoDerivatives conditions if present.
+Bellingcat content is published under a Creative Commons license (check the
+exact variant against the publisher's terms). Internal ingestion under TLP:CLEAR
+with attribution is consistent with those terms; any redistribution must respect
+NonCommercial/NoDerivatives conditions if present.

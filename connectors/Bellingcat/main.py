@@ -1,659 +1,573 @@
 """
 Bellingcat OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests Bellingcat investigative output and
-creates one OpenCTI Report container per post, with the source article attached
-as a full-fidelity PDF.
+External-import connector that ingests Bellingcat investigative output from
+https://www.bellingcat.com as OpenCTI Reports, one per article, each with a PDF
+of the live article attached.
 
-Collection model (re-scoped)
-----------------------------
-Bellingcat's WordPress REST API is disabled for the wp/v2 content routes
-(the handler returns rest_no_route for posts and categories, on every path form
-and User-Agent). Collection therefore walks the public front-end archives:
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-  - Category archives paginate: /category/<slug>/ , then /category/<slug>/page/N/
-    until the boundary 404. (Confirmed: page/2 -> 200, rel="next" present.)
-  - Tag archives are single-page here: /tag/<slug>/ with no pagination controls
-    (page/2 -> 404). The same walk handles this: it simply stops at the first
-    404 / empty page.
+- Source: the public front-end archives (the site's WordPress REST content
+  routes are disabled). Each configured archive (BELLINGCAT_ARCHIVES, category
+  or tag paths) is walked page by page: /<archive>/, then /<archive>/page/N/.
+  Article permalinks are taken from the server-rendered listing HTML by the
+  dated-permalink shape /<segment>/YYYY/MM/DD/<slug>/; the first segment is
+  not fixed, so posts filed under any segment are kept. A URL listed in more
+  than one archive is read once.
+- Window: the permalink date bounds the walk. An archive stops at the first
+  page with no permalink inside the freshness window (CONNECTOR_MAX_AGE_DAYS),
+  at a 404 (end of pagination) or at a page with no article links.
+- Per article inside the window: one plain HTTP GET of the article page for
+  its Open Graph metadata: og:title (a trailing "- bellingcat" is removed),
+  og:description, and article:published_time with a JSON-LD datePublished
+  fallback, plus the article body text (same container as the PDF) for the
+  report-type classifier. Articles outside the window are never loaded.
+- PDF: the shared pdf-renderer loads and prints the live article page
+  (RENDER_MODE "url"), so no browser runs in this container.
+- Reports written by earlier versions of this connector (random Report ids)
+  are recognised by their External Reference URL and skipped, so they are not
+  written a second time.
 
-Article permalinks are extracted from the archive HTML (server-rendered) by the
-dated-permalink pattern /<segment>/YYYY/MM/DD/<slug>/. The first path segment is
-NOT hardcoded, so a post filed under a segment other than news/resources is not
-silently dropped.
-
-Per-article metadata (title, published date, description) is read from the
-rendered page's Open Graph / JSON-LD tags during the same Playwright load that
-produces the PDF. The published date comes from article:published_time (full
-ISO-8601 with timezone), with a JSON-LD datePublished fallback. This replaces
-the REST date_gmt field.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain Objects,
-no Observables, no Relationships. This keeps the connector purely additive and
-prevents it from acting as a graph-contamination vector. Entity extraction is a
-separate, out-of-scope phase.
-
-Key decisions (see CONNECTOR_SCOPE.md decision log)
----------------------------------------------------
-- Container type: Report (external intelligence). Never Incident Response.
-- TLP: CLEAR (public source).
-- Author: the Bellingcat Organization identity. Never the byline, never the
-  connector service account.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: a single blanket value (Medium band).
-- Deduplication: graph-driven via External Reference URL lookup. No state file
-  and no cursor; every run re-enumerates and skips URLs already on a Report,
-  which makes an interrupted backfill inherently resumable.
-- Scope is defined purely by which archives are walked. With no Labels applied,
-  the originating archive is NOT recorded on the Report; the three buckets are
-  traversal-defined and overlapping, not disjoint partitions.
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
+import html
+import json
 import os
 import re
 import sys
 import time
-import html
+from datetime import date, timedelta
+from html.parser import HTMLParser
 from urllib.parse import urlparse
 
 import requests
-import yaml
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_page_to_pdf
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from microservices.freshness import is_fresh  # noqa: E402
+from microservices.report_connector import Article, ReportConnector, report_id  # noqa: E402
 
-# Playwright is imported lazily inside the renderer so a syntax/import check of
-# this module does not require the browser stack to be present.
-
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
-# Browser User-Agent for BOTH the archive HTTP client and the Playwright
-# context. A realistic UA avoids any front-end UA gating and keeps enumeration
-# and rendering consistent.
+# Browser User-Agent for the archive and article requests (keeps the plain HTTP
+# client clear of any front-end User-Agent gating).
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-# Hard ceiling on archive pages walked per archive, a safety stop against an
-# archive that never returns a 404 boundary.
-MAX_ARCHIVE_PAGES = 1000
+# Safety stop per archive, for an archive that never returns a 404 boundary.
+MAX_ARCHIVE_PAGES = 50
 
-# Recycle the Chromium browser after this many renders to cap memory growth on
-# a host that co-locates Elasticsearch.
-BROWSER_RECYCLE_EVERY = 50
+# Article container on the live page, first match wins (pdf-renderer selectors).
+CONTENT_SELECTORS = [".singular__content__text__content", ".singular__content", "main"]
+# In-article blocks that are not part of the article (related-post cards).
+STRIP_SELECTORS = [".wp-block-bellingcat-related-article-block", ".singular__related__posts"]
 
-def _strip_html(value: str) -> str:
-    """Strip tags and decode HTML entities from a text fragment.
+# Trailing site-name suffix that the page puts on og:title.
+TITLE_SUFFIX_RE = re.compile(r"\s*[-|]\s*bellingcat\s*$", re.IGNORECASE)
 
-    Args:
-        value: raw string that may contain tags/entities (may be empty/None).
 
-    Returns:
-        Plain text, tags removed and entities decoded.
+def _strip_html(value):
+    """
+    Input:  a string that may contain tags and entities (or None).
+    Process: remove tags, decode entities, collapse whitespace.
+    Output: plain text.
     """
     if not value:
         return ""
-    no_tags = re.sub(r"<[^>]+>", "", value)
-    return html.unescape(no_tags).strip()
+    no_tags = re.sub(r"<[^>]+>", " ", value)
+    return " ".join(html.unescape(no_tags).split())
 
 
-class BellingcatConnector:
-    """External-import connector that mirrors Bellingcat posts into Reports."""
+def _clean_title(value):
+    """
+    Input:  a page title (og:title or <title>).
+    Process: plain text, then drop a trailing "- bellingcat" / "| bellingcat".
+    Output: the article title ("" when nothing is left).
+    """
+    return TITLE_SUFFIX_RE.sub("", _strip_html(value)).strip()
+
+
+def _slug(url):
+    """
+    Input:  an article URL.
+    Process: take the last path segment.
+    Output: the slug ("article" when the path is empty).
+    """
+    return url.rstrip("/").rsplit("/", 1)[-1] or "article"
+
+
+def _url_date(url):
+    """
+    Input:  an article URL with the dated-permalink shape.
+    Process: read the YYYY/MM/DD path segments.
+    Output: a datetime.date, or None when the URL carries no valid date.
+    """
+    m = re.search(r"/(\d{4})/(\d{2})/(\d{2})/", url)
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _url_date_in_window(day):
+    """
+    Input:  a permalink date (or None).
+    Process: the freshness gate applied to the end of the following day, so a
+             time-zone offset between the site date and UTC never drops an
+             article early; the exact check uses the page's own timestamp.
+    Output: True when the article may be inside the window.
+    """
+    if day is None:
+        return False
+    fresh, _why = is_fresh((day + timedelta(days=1)).isoformat() + "T23:59:59+00:00")
+    return fresh
+
+
+class _PageMeta(HTMLParser):
+    """
+    Input:  article page HTML fed via feed().
+    Process: collect <meta property/name content> pairs, the <title> text and
+             the bodies of JSON-LD script blocks.
+    Output: attributes meta (dict), title (str), ld_json (list of str).
+    """
 
     def __init__(self):
-        """Load configuration, build the OpenCTI helper, compile the article-URL
-        matcher, and prepare the HTTP client. Fixed graph references are
-        resolved later in run() via _resolve_graph_references().
         """
-        # Classic config bootstrap: optional config.yml so the module runs both
-        # in-container (env only) and locally (yaml) unchanged.
-        config_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yml")
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as f:
-                config = yaml.safe_load(f)
+        Input:  none.
+        Process: initialise the parser and the collectors.
+        Output: an empty parser.
+        """
+        super().__init__(convert_charrefs=True)
+        self.meta, self.title, self.ld_json = {}, "", []
+        self._in_title = False
+        self._in_ld = False
+
+    def handle_starttag(self, tag, attrs):
+        """
+        Input:  a start tag and its attributes.
+        Process: record meta content (first value wins); mark title and
+                 JSON-LD blocks so their text is captured.
+        Output: none.
+        """
+        a = dict(attrs)
+        if tag == "meta":
+            key = (a.get("property") or a.get("name") or "").strip().lower()
+            if key and key not in self.meta and a.get("content") is not None:
+                self.meta[key] = a.get("content")
+        elif tag == "title":
+            self._in_title = True
+        elif tag == "script" and (a.get("type") or "").lower() == "application/ld+json":
+            self._in_ld = True
+            self.ld_json.append("")
+
+    def handle_endtag(self, tag):
+        """
+        Input:  an end tag.
+        Process: close title / JSON-LD capture.
+        Output: none.
+        """
+        if tag == "title":
+            self._in_title = False
+        elif tag == "script":
+            self._in_ld = False
+
+    def handle_data(self, data):
+        """
+        Input:  text inside the current element.
+        Process: append to the title or the current JSON-LD block.
+        Output: none.
+        """
+        if self._in_title and not self.title:
+            self.title = data
+        elif self._in_ld:
+            self.ld_json[-1] += data
+
+
+def _ld_date_published(blocks):
+    """
+    Input:  JSON-LD script bodies.
+    Process: parse each (malformed blocks are ignored); look through a list,
+             an @graph list or a single node for datePublished.
+    Output: the first datePublished string, or None.
+    """
+    for raw in blocks:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(data, list):
+            nodes = data
+        elif isinstance(data, dict):
+            nodes = data.get("@graph") or [data]
         else:
-            config = {}
+            continue
+        for node in nodes:
+            if isinstance(node, dict) and node.get("datePublished"):
+                return node["datePublished"]
+    return None
 
-        self.helper = OpenCTIConnectorHelper(config)
 
-        # --- Source configuration ------------------------------------------ #
-        # Site root. Trailing slash stripped so path joins are clean.
+def parse_article_meta(page_html):
+    """
+    Input:  article page HTML.
+    Process: og:title (else <title>), og:description, the author meta,
+             article:published_time with a JSON-LD datePublished fallback.
+    Output: dict with title, description, published (None when absent),
+            author, and text (the article body as plain text).
+    """
+    p = _PageMeta()
+    p.feed(page_html or "")
+    published = p.meta.get("article:published_time") or _ld_date_published(p.ld_json)
+    return {
+        "title": _clean_title(p.meta.get("og:title") or p.title),
+        "description": _strip_html(p.meta.get("og:description") or ""),
+        "published": (published or "").strip() or None,
+        "author": _strip_html(p.meta.get("author") or ""),
+        "text": extract_body_text(page_html),
+    }
+
+
+# Elements with no end tag (they never open a nesting level).
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+             "meta", "param", "source", "track", "wbr"}
+# Elements whose text is never article text.
+NON_TEXT_TAGS = {"script", "style", "noscript", "template", "svg"}
+
+
+def _matches(selector, tag, classes):
+    """
+    Input:  a simple selector (".class" or a tag name), a tag and its classes.
+    Process: class selectors match on the class list, others on the tag name.
+    Output: True when the element matches.
+    """
+    if selector.startswith("."):
+        return selector[1:] in classes
+    return tag == selector
+
+
+class _BodyText(HTMLParser):
+    """
+    Input:  page HTML fed via feed(), a container selector and strip selectors.
+    Process: collect the text inside the first element matching the container
+             selector, leaving out stripped blocks and non-text elements.
+    Output: attributes found (bool) and parts (list of text pieces).
+    """
+
+    def __init__(self, selector, strip):
+        """
+        Input:  container selector and strip selectors.
+        Process: initialise the parser state.
+        Output: an empty parser.
+        """
+        super().__init__(convert_charrefs=True)
+        self.selector, self.strip = selector, strip
+        self.found, self.parts = False, []
+        self._depth = 0         # nesting inside the container (0 = outside)
+        self._skip = 0          # nesting inside a stripped / non-text element
+        self._done = False
+
+    def handle_starttag(self, tag, attrs):
+        """
+        Input:  a start tag and its attributes.
+        Process: enter the container on the first match; inside it, track
+                 nesting and enter stripped blocks.
+        Output: none.
+        """
+        if self._done or tag in VOID_TAGS:
+            return
+        classes = (dict(attrs).get("class") or "").split()
+        if self._depth == 0:
+            if _matches(self.selector, tag, classes):
+                self.found, self._depth = True, 1
+            return
+        self._depth += 1
+        if self._skip:
+            self._skip += 1
+        elif tag in NON_TEXT_TAGS or any(_matches(s, tag, classes) for s in self.strip):
+            self._skip = 1
+
+    def handle_endtag(self, tag):
+        """
+        Input:  an end tag.
+        Process: leave stripped blocks and, at the outer end, the container.
+        Output: none.
+        """
+        if self._done or self._depth == 0 or tag in VOID_TAGS:
+            return
+        self._depth -= 1
+        if self._skip:
+            self._skip -= 1
+        if self._depth == 0:
+            self._done = True
+
+    def handle_data(self, data):
+        """
+        Input:  text inside the current element.
+        Process: keep it when inside the container and not in a stripped block.
+        Output: none.
+        """
+        if self._depth and not self._skip and not self._done:
+            self.parts.append(data)
+
+
+def extract_body_text(page_html, selectors=None, strip=None):
+    """
+    Input:  article page HTML; container selectors (first match wins) and
+            strip selectors (default: the ones the PDF uses).
+    Process: plain text of the first matching container without the stripped
+             blocks, whitespace collapsed.
+    Output: the article text ("" when no container matches).
+    """
+    for selector in selectors or CONTENT_SELECTORS:
+        p = _BodyText(selector, strip if strip is not None else STRIP_SELECTORS)
+        p.feed(page_html or "")
+        if p.found:
+            return " ".join(" ".join(p.parts).split())
+    return ""
+
+
+class BellingcatConnector(ReportConnector):
+    """Mirrors Bellingcat articles into Reports (source parts only)."""
+
+    NAME = "Bellingcat"
+    AUTHOR_DESCRIPTION = ("Netherlands-based investigative journalism and open-source "
+                          "intelligence collective. Source organization for ingested reports.")
+    FILE_PREFIX = "bellingcat"
+    RENDER_MODE = "url"
+    REFERENCE_DESCRIPTION = "Source article on bellingcat.com"
+    MAIN_FILE = __file__
+
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings; build the permalink matcher from the
+                 configured host; prepare the HTTP session.
+        Output: None.
+        """
         self.base_url = get_config_variable(
             "BELLINGCAT_BASE_URL", ["bellingcat", "base_url"], config,
-            default="https://www.bellingcat.com",
-        ).rstrip("/")
-
-        # Comma-separated archive base PATHS to walk. Each must start and end
-        # with "/". Supports both taxonomies, e.g.
-        #   /category/news/ , /category/resources/ , /tag/open-source-in-short/
-        # This is the collection-time scope gate. (No Labels are applied, so the
-        # archive is not recorded on the resulting Report.)
+            default="https://www.bellingcat.com").rstrip("/")
+        # Archive base paths to walk, each starting and ending with "/".
         raw_archives = get_config_variable(
             "BELLINGCAT_ARCHIVES", ["bellingcat", "archives"], config,
-            default="/category/news/,/category/resources/,/tag/open-source-in-short/",
-        )
-        self.archives = [a.strip() for a in raw_archives.split(",") if a.strip()]
-
-        # Poll interval (seconds) between full enumeration runs.
-        self.poll_interval = get_config_variable(
-            "BELLINGCAT_POLL_INTERVAL", ["bellingcat", "poll_interval"], config,
-            isNumber=True, default=21600,  # 6 hours
-        )
-
-        # Politeness delay (seconds) between successive HTTP/render operations.
-        self.request_delay = get_config_variable(
-            "BELLINGCAT_REQUEST_DELAY", ["bellingcat", "request_delay"], config,
-            isNumber=True, default=3,
-        )
-
-        # Per-run cap on new Reports. 0 == unlimited. Set small (e.g. 3) for a
-        # bounded test before the full backfill.
-        self.max_posts = get_config_variable(
-            "BELLINGCAT_MAX_POSTS", ["bellingcat", "max_posts"], config,
-            isNumber=True, default=0,
-        )
-
-        # --- Render configuration ------------------------------------------ #
-        # Playwright navigation timeout (ms). Replaces the weasyprint render
-        # timeout wrap for this connector.
-        self.nav_timeout_ms = get_config_variable(
-            "PLAYWRIGHT_NAV_TIMEOUT", ["bellingcat", "playwright_nav_timeout"], config,
-            isNumber=True, default=60000,
-        )
-        # Render attempts before a post is skipped.
-        self.render_retries = get_config_variable(
-            "BELLINGCAT_RENDER_RETRIES", ["bellingcat", "render_retries"], config,
-            isNumber=True, default=3,
-        )
-
-        # --- Report field configuration ------------------------------------ #
-        # OpenCTI confidence 0-100. Medium band per credible-OSINT tier.
-        self.confidence = get_config_variable(
-            "BELLINGCAT_CONFIDENCE", ["bellingcat", "confidence"], config,
-            isNumber=True, default=60,
-        )
-        self.report_type = get_config_variable(
-            "BELLINGCAT_REPORT_TYPE", ["bellingcat", "report_type"], config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "BELLINGCAT_TLP", ["bellingcat", "tlp"], config,
-            default="TLP:CLEAR",
-        )
-
-        # Article-permalink matcher, built from the configured host so it tracks
-        # base_url rather than hardcoding the domain. Matches the dated
-        # permalink shape /<segment>/YYYY/MM/DD/<slug>/ with any first segment.
+            default="/category/news/,/category/resources/,/tag/open-source-in-short/")
+        self.archives = [a.strip() for a in str(raw_archives).split(",") if a.strip()]
+        # Dated permalink /<segment>/YYYY/MM/DD/<slug>/ on the configured host.
         host = re.escape(urlparse(self.base_url).netloc)
-        self.article_re = re.compile(
-            r"https?://" + host + r"/[a-z0-9-]+/\d{4}/\d{2}/\d{2}/[a-z0-9-]+/?"
-        )
-
-        # HTTP session for archive enumeration, browser UA.
+        self.article_re = re.compile(r"https?://" + host + r"/[a-z0-9-]+/\d{4}/\d{2}/\d{2}/[a-z0-9-]+/?")
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": BROWSER_UA})
-
-        # Resolved graph references, populated by _resolve_graph_references().
-        self.author_id = None      # Bellingcat Organization internal UUID
-        self.marking_id = None     # TLP marking internal UUID
+        self.last_stats = {}
 
     # ------------------------------------------------------------------ #
-    # Initialisation
+    # Archive walk and article metadata
     # ------------------------------------------------------------------ #
 
-    def _resolve_graph_references(self):
-        """Resolve fixed graph objects and verify archive reachability.
-
-        Resolves internal OpenCTI UUIDs (not STIX IDs) for the Bellingcat author
-        identity and the TLP marking, registers the report_type vocabulary
-        value, and confirms at least one configured archive returns HTTP 200.
-
-        Raises:
-            RuntimeError: if the marking cannot be resolved or no archive is
-                reachable, since neither can be silently tolerated.
+    def extract_article_urls(self, page_html):
         """
-        # Author: identity.create is upsert-safe (returns existing if present).
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name="Bellingcat",
-            description="Netherlands-based investigative journalism and open-source "
-                        "intelligence collective. Source organization for ingested reports.",
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(f"Resolved Bellingcat author identity: {self.author_id}")
-
-        # Marking: read to an internal UUID (TLP markings ship with the platform).
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
-        # report_type open-vocabulary registration. Idempotent; harmless failure
-        # if the vocabulary is locked (operator adds it via Settings).
-        try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(f"Ensured report_type vocabulary value: {self.report_type}")
-        except Exception as exc:  # noqa: BLE001 - non-fatal, operator-actionable
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
-
-        # Archive reachability: confirm the front-end collection surface is up.
-        reachable = 0
-        for base_path in self.archives:
-            url = f"{self.base_url}{base_path}"
-            try:
-                resp = self.session.get(url, timeout=30)
-                if resp.status_code == 200:
-                    reachable += 1
-                    self.helper.log_info(f"Archive reachable: {base_path}")
-                else:
-                    self.helper.log_warning(
-                        f"Archive {base_path} returned HTTP {resp.status_code}; it will be skipped."
-                    )
-            except Exception as exc:  # noqa: BLE001
-                self.helper.log_warning(f"Archive {base_path} unreachable ({exc}); it will be skipped.")
-        if reachable == 0:
-            raise RuntimeError(
-                f"No configured archive reachable from {self.archives}. "
-                f"Verify BELLINGCAT_ARCHIVES paths and site availability."
-            )
-
-    # ------------------------------------------------------------------ #
-    # Archive enumeration
-    # ------------------------------------------------------------------ #
-
-    def _extract_article_urls(self, page_html):
-        """Extract unique article permalinks from archive-listing HTML.
-
-        Args:
-            page_html: raw HTML of an archive page.
-
-        Returns:
-            list of unique article URLs in first-seen order.
+        Input:  archive listing HTML.
+        Process: find dated permalinks; add a trailing slash so one article is
+                 never two URLs.
+        Output: unique article URLs in first-seen order.
         """
-        seen = set()
-        ordered = []
-        for match in self.article_re.findall(page_html):
-            # Normalise to a trailing slash so the same article is not treated
-            # as two URLs by dedup.
+        seen, ordered = set(), []
+        for match in self.article_re.findall(page_html or ""):
             url = match if match.endswith("/") else match + "/"
             if url not in seen:
                 seen.add(url)
                 ordered.append(url)
         return ordered
 
-    def _walk_archive(self, base_path):
-        """Yield article URLs from one archive, paginating to the boundary.
-
-        Page 1 is the archive root; subsequent pages are <root>page/N/. The walk
-        stops at the first 404 (pagination boundary) or the first page that
-        yields no article links (end / template change).
-
-        Args:
-            base_path: archive base path, e.g. "/category/news/".
-
-        Yields:
-            str: article URL.
+    def walk_archive(self, base_path):
         """
+        Input:  an archive base path, e.g. "/category/news/".
+        Process: read page 1, then page/N/, until a 404, a page with no article
+                 links, a page with no permalink inside the window, or
+                 MAX_ARCHIVE_PAGES; request_delay seconds between pages.
+        Output: list of article URLs, or None when page 1 could not be read.
+        """
+        urls = []
         for page in range(1, MAX_ARCHIVE_PAGES + 1):
-            if page == 1:
-                url = f"{self.base_url}{base_path}"
-            else:
-                url = f"{self.base_url}{base_path}page/{page}/"
-
-            resp = self.session.get(url, timeout=60)
-            if resp.status_code == 404:
-                break  # clean pagination boundary
-            resp.raise_for_status()
-
-            urls = self._extract_article_urls(resp.text)
-            if not urls:
-                # 200 with zero article links: end of listing, or the listing is
-                # JS-rendered / the template changed. Surface page 1 explicitly
-                # since that would mean the whole archive yielded nothing.
+            url = f"{self.base_url}{base_path}" + (f"page/{page}/" if page > 1 else "")
+            if page > 1:
+                time.sleep(self.request_delay)
+            try:
+                resp = self.session.get(url, timeout=60)
+                if resp.status_code == 404:
+                    if page == 1:
+                        self.log("warning", f"Archive {base_path} returned HTTP 404; skipped.")
+                        return None
+                    break  # end of pagination
+                resp.raise_for_status()
+            except Exception as exc:  # noqa: BLE001 - this archive is skipped or cut short
+                self.log("warning", f"Archive {base_path} page {page} failed: {exc}")
+                return None if page == 1 else urls
+            found = self.extract_article_urls(resp.text)
+            if not found:
                 if page == 1:
-                    self.helper.log_warning(
-                        f"Archive {base_path} page 1 returned 200 but no article links were "
-                        f"found. Possible JS-rendered listing or template change."
-                    )
+                    self.log("warning", f"Archive {base_path} page 1 has no article links "
+                                        "(listing template changed?).")
                 break
-
-            for u in urls:
-                yield u
-
-            time.sleep(self.request_delay)  # politeness between archive pages
+            urls.extend(found)
+            if not any(_url_date_in_window(_url_date(u)) for u in found):
+                break  # everything further down the archive is older
         else:
-            # Loop exhausted without a 404 boundary.
-            self.helper.log_warning(
-                f"Archive {base_path} hit MAX_ARCHIVE_PAGES={MAX_ARCHIVE_PAGES} "
-                f"without a 404 boundary; enumeration may be incomplete."
-            )
+            self.log("warning", f"Archive {base_path} reached MAX_ARCHIVE_PAGES={MAX_ARCHIVE_PAGES}.")
+        return urls
 
-    def _all_article_urls(self):
-        """Collect de-duplicated article URLs across all configured archives.
-
-        Returns:
-            list of unique article URLs (a URL appearing in multiple archives is
-            returned once, under whichever archive reached it first).
+    def fetch_meta(self, url):
         """
-        seen = set()
-        ordered = []
-        for base_path in self.archives:
-            for url in self._walk_archive(base_path):
-                if url not in seen:
-                    seen.add(url)
-                    ordered.append(url)
-        self.helper.log_info(f"Enumerated {len(ordered)} unique article URLs across {len(self.archives)} archives.")
-        return ordered
-
-    def _already_ingested(self, url):
-        """Return True if this article URL has already been ingested.
-
-        Deduplication is graph-driven. The reports query does NOT support the
-        nested externalReferences.url filter on this platform build (it silently
-        matches zero rows, defeating dedup). The externalReferences query DOES
-        resolve by url, so dedup keys off the existence of the External
-        Reference this connector creates for each article. external_reference
-        creation is the first write in _create_report and is upsert-keyed on
-        url, so the presence of a Bellingcat external reference for a url is the
-        connector's idempotency marker.
-
-        Tradeoff: if a prior run died between external-reference creation and
-        Report creation, the orphaned reference would cause this url to be
-        skipped without a Report. That window is narrow and self-evident (one
-        missing article, not graph contamination), and is preferred over the
-        prior failure mode of re-rendering the entire corpus every poll.
-
-        Args:
-            url: canonical article URL.
-
-        Returns:
-            bool: True if an External Reference with this url already exists.
+        Input:  an article URL.
+        Process: GET the article page and parse its metadata.
+        Output: (meta dict, None), or (None, error text) on a fetch error.
         """
-        existing_ref = self.helper.api.external_reference.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "url", "values": [url]}],
-                "filterGroups": [],
-            }
-        )
-        return existing_ref is not None
-
-    # ------------------------------------------------------------------ #
-    # PDF rendering + metadata extraction (Playwright)
-    # ------------------------------------------------------------------ #
-
-    def _extract_metadata(self, page):
-        """Read title, published date, and description from the loaded page.
-
-        Reads Open Graph / standard meta tags, with a JSON-LD datePublished
-        fallback for the date. The published date is the source publication date
-        (full ISO-8601 with timezone), replacing the former REST date_gmt field.
-
-        Args:
-            page: active Playwright page positioned on the article.
-
-        Returns:
-            dict with keys title, published, description (values may be None/"" ).
-        """
-        return page.evaluate(
-            """
-            () => {
-              const attr = (sel, a) => { const e = document.querySelector(sel); return e ? e.getAttribute(a) : null; };
-              let published = attr('meta[property="article:published_time"]', 'content');
-              let title = attr('meta[property="og:title"]', 'content') || document.title;
-              let description = attr('meta[property="og:description"]', 'content') || '';
-              if (!published) {
-                for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
-                  try {
-                    const data = JSON.parse(s.textContent);
-                    const nodes = Array.isArray(data) ? data : (data['@graph'] || [data]);
-                    for (const n of nodes) { if (n && n.datePublished) { published = n.datePublished; break; } }
-                  } catch (e) { /* ignore malformed JSON-LD */ }
-                  if (published) break;
-                }
-              }
-              return { title, published, description };
-            }
-            """
-        )
-
-    def _render_and_extract(self, browser, url):
-        """Render an article to PDF and extract its metadata.
-
-        Uses render_page_to_pdf for the PDF, then opens a separate page to
-        extract metadata via _extract_metadata.
-
-        Args:
-            browser: active Playwright Chromium browser.
-            url: canonical article URL.
-
-        Returns:
-            tuple (pdf_bytes, metadata_dict).
-
-        Raises:
-            RuntimeError: on a Cloudflare challenge interstitial.
-            playwright errors: navigation timeouts propagate for retry handling.
-        """
-        pdf_bytes = render_page_to_pdf(browser, url, connector_name="Bellingcat", nav_timeout_ms=self.nav_timeout_ms)
-
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 1696},
-            user_agent=BROWSER_UA,
-        )
-        page = context.new_page()
         try:
-            page.goto(url, wait_until="networkidle", timeout=self.nav_timeout_ms)
-            meta = self._extract_metadata(page)
-        finally:
-            page.close()
-            context.close()
-
-        return pdf_bytes, meta
-
-    def _render_with_retry(self, browser, url):
-        """Render with bounded exponential backoff.
-
-        Args:
-            browser: active Playwright Chromium browser.
-            url: canonical article URL.
-
-        Returns:
-            tuple (pdf_bytes, metadata) on success, or (None, None) if all
-            retries are exhausted.
-        """
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return self._render_and_extract(browser, url)
-            except Exception as exc:  # noqa: BLE001 - retried, then skipped
-                self.helper.log_warning(
-                    f"Render attempt {attempt}/{self.render_retries} failed for {url}: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None, None
+            resp = self.session.get(url, timeout=60)
+            resp.raise_for_status()
+        except Exception as exc:  # noqa: BLE001 - the item is skipped this poll
+            return None, f"{type(exc).__name__}: {exc}"
+        return parse_article_meta(resp.text), None
 
     # ------------------------------------------------------------------ #
-    # Report creation
+    # Kit hooks
     # ------------------------------------------------------------------ #
 
-    def _slug_from_url(self, url):
-        """Derive a filesystem-safe slug from an article URL.
-
-        Args:
-            url: canonical article URL.
-
-        Returns:
-            str: trailing path segment, used to name the attached PDF.
+    def fetch_items(self):
         """
-        return url.rstrip("/").split("/")[-1] or "article"
-
-    def _create_report(self, url, meta, pdf_bytes):
-        """Create one Report container for an article and attach its PDF.
-
-        Container-only: no object_refs, so the single-step report.create path
-        is used.
-
-        Args:
-            url: canonical article URL (also the dedup key / external reference).
-            meta: dict with title, published, description.
-            pdf_bytes: rendered article PDF.
+        Input:  none.
+        Process: walk every archive; merge URLs (first archive wins); load the
+                 metadata of each article whose permalink date is inside the
+                 window, request_delay seconds apart.
+        Output: list of item dicts {url, url_date, meta, error}, or None when
+                no archive could be read.
         """
-        # Title: strip a trailing site-name suffix if the og:title carries one.
-        name = _strip_html(meta.get("title") or "")
-        name = re.sub(r"\s*[-|]\s*bellingcat\s*$", "", name, flags=re.IGNORECASE).strip()
-        if not name:
-            name = self._slug_from_url(url)
+        merged, seen, readable = [], set(), 0
+        for n, base_path in enumerate(self.archives):
+            if n:
+                time.sleep(self.request_delay)
+            urls = self.walk_archive(base_path)
+            if urls is None:
+                continue
+            readable += 1
+            for u in urls:
+                if u not in seen:
+                    seen.add(u)
+                    merged.append(u)
+        if readable == 0:
+            self.log("error", f"No archive readable from {self.archives}.")
+            return None
+        items, loaded = [], 0
+        for url in merged:
+            day = _url_date(url)
+            item = {"url": url, "url_date": day, "meta": None, "error": None}
+            if _url_date_in_window(day):
+                if loaded:
+                    time.sleep(self.request_delay)
+                item["meta"], item["error"] = self.fetch_meta(url)
+                loaded += 1
+            items.append(item)
+        self.last_stats = {"archives": readable, "urls": len(merged), "loaded": loaded}
+        return items
 
-        description = _strip_html(meta.get("description") or "")
-        published = meta.get("published")  # ISO-8601 with timezone from the page
+    def item_url(self, item):
+        """Input: an item. Output: its article URL ("" when missing)."""
+        return item.get("url") or ""
 
-        external_reference = self.helper.api.external_reference.create(
-            source_name="Bellingcat",
+    def item_published(self, item):
+        """
+        Input:  an item.
+        Process: the page timestamp when the page was loaded; otherwise the
+                 permalink date (such items are outside the window).
+        Output: ISO 8601 string, or None.
+        """
+        if item.get("meta") is not None:
+            return item["meta"].get("published")
+        day = item.get("url_date")
+        return day.isoformat() + "T00:00:00+00:00" if day else None
+
+    def skip_reason(self, item):
+        """
+        Input:  an item.
+        Process: a failed page load first, then the kit's checks (no URL,
+                 freshness); with OpenCTI connected, an article already held
+                 by a Report from an earlier version of this connector (its
+                 External Reference URL exists but the kit's Report id does not).
+        Output: a reason string, or None when the item may be written.
+        """
+        if item.get("error"):
+            return f"article page unavailable ({item['error']})"
+        why = super().skip_reason(item)
+        if why or self.helper is None:
+            return why
+        url = self.item_url(item)
+        try:
+            if self.helper.api.report.read(id=report_id(url)) is not None:
+                return None  # the kit counts it as already present
+            ref = self.helper.api.external_reference.read(filters={
+                "mode": "and", "filterGroups": [],
+                "filters": [{"key": "url", "values": [url]}]})
+        except Exception as exc:  # noqa: BLE001 - retried next poll, never duplicated
+            return f"reference lookup failed ({exc})"
+        return "already ingested by an earlier version" if ref else None
+
+    def build_article(self, item):
+        """
+        Input:  an item with its page metadata.
+        Process: title (slug when empty), description, page timestamp, body
+                 text for the classifier (the description when the page had
+                 none); the live page is rendered with the site selectors.
+        Output: Article.
+        """
+        meta = item.get("meta") or {}
+        url = item["url"]
+        description = meta.get("description") or ""
+        byline = {"author": meta["author"]} if meta.get("author") else None
+        return Article(
             url=url,
-            description="Source article on bellingcat.com",
+            title=meta.get("title") or _slug(url),
+            published=self.item_published(item),
+            summary=description,
+            text=meta.get("text") or description,
+            byline=byline,
+            selectors=CONTENT_SELECTORS,
+            strip=STRIP_SELECTORS,
+            headers={"User-Agent": BROWSER_UA},
         )
 
-        _report_types = classify_report(
-            title=name, description=description, content=description,
-            source="Bellingcat", source_url=url,
-            default_types=[self.report_type],
-        )
+    def describe_cycle(self, items):
+        """Input: the items. Output: archive and page-load counts, for the log."""
+        s = self.last_stats
+        return (f"{s.get('urls', len(items))} unique URLs from {s.get('archives', 0)} archives, "
+                f"{s.get('loaded', 0)} article pages loaded")
 
-        report = self.helper.api.report.create(
-            name=name,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
-
-        file_name = f"bellingcat-{self._slug_from_url(url)}.pdf"
-        self.helper.api.stix_domain_object.add_file(
-            id=report["id"],
-            file_name=file_name,
-            data=pdf_bytes,
-            mime_type="application/pdf",
-        )
-        self.helper.log_info(f"Created Report for {url} ({name[:80]})")
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        """Execute one full enumeration-and-ingest pass."""
-        from playwright.sync_api import sync_playwright  # lazy import
-
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "Bellingcat enumeration run"
-        )
-        try:
-
-            urls = self._all_article_urls()
-            processed = 0   # new Reports created
-            skipped = 0     # already present in the graph
-            failed = 0      # render failed, or no published date extracted
-
-            with sync_playwright() as pw:
-                browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
-                renders_since_recycle = 0
-                try:
-                    for url in urls:
-                        if self.max_posts and processed >= self.max_posts:
-                            self.helper.log_info(f"Reached BELLINGCAT_MAX_POSTS={self.max_posts}; stopping run.")
-                            break
-
-                        if self._already_ingested(url):
-                            skipped += 1
-                            continue
-
-                        if renders_since_recycle >= BROWSER_RECYCLE_EVERY:
-                            browser.close()
-                            browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
-                            renders_since_recycle = 0
-
-                        pdf_bytes, meta = self._render_with_retry(browser, url)
-                        renders_since_recycle += 1
-
-                        if pdf_bytes is None:
-                            failed += 1
-                            self.helper.log_warning(f"Skipping {url}: render failed after retries.")
-                            continue
-
-                        # A Report without a source publication date would corrupt
-                        # temporal queries; skip rather than backfill a wrong date.
-                        if not meta or not meta.get("published"):
-                            failed += 1
-                            self.helper.log_warning(f"Skipping {url}: no published date in page metadata.")
-                            continue
-
-                        self._create_report(url, meta, pdf_bytes)
-                        processed += 1
-                        time.sleep(self.request_delay)
-                finally:
-                    browser.close()
-
-            message = (
-                f"Run complete: {processed} created, {skipped} already present, "
-                f"{failed} failed (render or missing date)."
-            )
-            self.helper.api.work.to_processed(work_id, message)
-            self.helper.log_info(message)
-        except Exception as e:
-            self.helper.log_error(f"Error processing: {e}")
-            self.helper.api.work.to_processed(work_id, str(e), in_error=True)
-            raise
-
-    def run(self):
-        """Connector entrypoint: resolve references once, then poll forever."""
-        self._resolve_graph_references()
-        self.helper.log_info("Bellingcat connector started.")
-        while True:
+    def startup_check(self):
+        """
+        Input:  none.
+        Process: probe page 1 of every archive once (non-fatal).
+        Output: None.
+        """
+        reachable = 0
+        for base_path in self.archives:
             try:
-                self._process()
-            except Exception as exc:  # noqa: BLE001 - keep the connector alive
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-            time.sleep(self.poll_interval)
+                resp = self.session.get(f"{self.base_url}{base_path}", timeout=30)
+                ok = resp.status_code == 200
+                reachable += int(ok)
+                self.log("info" if ok else "warning",
+                         f"Archive {base_path}: HTTP {resp.status_code}")
+            except Exception as exc:  # noqa: BLE001
+                self.log("warning", f"Archive {base_path} unreachable ({exc}).")
+        if reachable == 0:
+            self.log("error", f"No archive reachable from {self.archives}; retrying next cycle.")
 
 
 if __name__ == "__main__":
     try:
-        BellingcatConnector().run()
+        sys.exit(BellingcatConnector.main())
     except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
