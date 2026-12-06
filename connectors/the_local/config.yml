@@ -1,0 +1,28 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'The Local'
+  scope: 'the_local'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 21600
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
+  confidence: 50
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  author_name: 'The Local'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+the_local:
+  feed_base: 'https://feeds.thelocal.com/rss'
+  editions: 'se,de,fr,dk,it,es,at,ch,no'   # edition codes (thelocal.<code>)
+  tags: 'crime,immigration'   # tag feeds read per edition
+  promo_exclude: ''   # regex; empty = built-in default, off = rule off
