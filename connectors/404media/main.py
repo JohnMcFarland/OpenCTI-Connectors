@@ -1,52 +1,36 @@
 """
 404 Media OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests 404 Media journalism and creates one
-OpenCTI Report container per article, with the source article attached as a
-full-fidelity PDF.
+External-import connector that ingests 404 Media journalism from
+https://www.404media.co as OpenCTI Reports, one per article, each with a PDF
+of the article attached.
 
-Collection model
-----------------
-404 Media runs on Ghost CMS (hosted at 404-media.ghost.io). The Ghost Content
-API exists but requires a private key not publicly exposed. Collection therefore
-paginates the public front-end listing:
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-  - Homepage pagination: /page/N/ (1-indexed, ~12 articles per page)
-  - Pagination boundary: HTTP 404 on the first page past the end
+- Source: the public front-end listing of the Ghost site (the Ghost Content
+  API needs a key that is not public). The listing is walked page by page:
+  {base_url}/, then {base_url}/page/N/, until an HTTP 404 (end of
+  pagination), a page with no new article links, or a page whose new
+  articles are all outside the freshness window (CONNECTOR_MAX_AGE_DAYS).
+- Article permalinks come from the listing HTML: the Ghost theme's card links
+  (a.post-card__image, .post-card__title a), or, when the theme has none, any
+  single-segment link on the site host that is not a known non-article path.
+  A URL listed on more than one page is read once.
+- Per article: one plain HTTP GET of the article page for its metadata
+  (og:title, else <title>; og:description; article:published_time with a
+  JSON-LD datePublished fallback) and its body: the first matching content
+  container, with the member call-to-action blocks removed.
+- PDF: the shared pdf-renderer renders that cleaned body HTML (RENDER_MODE
+  "html"), so no PDF library runs in this container.
+- Reports written by earlier versions of this connector (Report ids derived
+  from name and date) are recognised by their External Reference URL and
+  skipped, so they are not written a second time.
+- The publisher's own subscription and sale posts are skipped by a title/slug
+  regex (FOUR04MEDIA_PROMO_EXCLUDE).
 
-Article permalinks are extracted from the listing HTML via BeautifulSoup,
-targeting the Ghost theme's card-link selectors (a.post-card__image,
-.post-card__title a). A generic-link fallback with slug filtering handles
-theme changes.
-
-Per-article metadata (title, published date, description) is read from the
-article page's Open Graph and JSON-LD meta tags.
-
-PDFs are generated with WeasyPrint from the article's server-rendered HTML
-content. No browser automation is needed: Ghost delivers fully rendered HTML
-and the site has no WAF or anti-bot protection.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain Objects,
-no Observables, no Relationships. Entity extraction is a separate, out-of-scope
-phase.
-
-Key decisions
--------------
-- Container type: Report (external intelligence).
-- TLP: CLEAR (public source).
-- Author: the 404 Media Organization identity.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: 50 (Medium band).
-- Deduplication: graph-driven via External Reference URL lookup. No state file
-  and no cursor; every run re-enumerates listing pages and skips URLs already
-  on a Report. An early-stop threshold avoids re-walking the entire archive on
-  incremental runs.
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
 import html as html_mod
@@ -55,30 +39,26 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import requests
-import yaml
 from bs4 import BeautifulSoup
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
+from microservices.freshness import is_fresh  # noqa: E402
+from microservices.report_connector import Article, ReportConnector, report_id  # noqa: E402
 
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
+# Browser User-Agent for the listing and article requests.
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
+# Hard stop for the listing walk (the freshness window normally ends it early).
 MAX_LISTING_PAGES = 500
 
+# Single-segment site paths that are never articles (used by the generic-link fallback).
 NON_ARTICLE_SLUGS = frozenset({
     "tag", "author", "page", "ghost", "members", "email",
     "archive", "about", "faq", "contact", "privacy", "subscribe",
@@ -86,6 +66,7 @@ NON_ARTICLE_SLUGS = frozenset({
     "feed", "sitemap", "r", "webmentions", "404",
 })
 
+# Article body containers, most specific first; the first match is the PDF body.
 CONTENT_SELECTORS = [
     ".post__content",
     ".gh-content",
@@ -95,14 +76,17 @@ CONTENT_SELECTORS = [
     "article",
 ]
 
+# Blocks removed from the body before rendering (member sign-up call-to-action).
+STRIP_SELECTORS = [".outpost-pub-container"]
 
-
-# --------------------------------------------------------------------------- #
-# Exceptions
-# --------------------------------------------------------------------------- #
-
-class _SkipArticle(Exception):
-    """Article should be skipped permanently (missing required metadata)."""
+# Default promotion rule: the publisher's own subscription and sale posts.
+# Matched case-insensitively against the title and against the URL slug with
+# hyphens read as spaces. Override with FOUR04MEDIA_PROMO_EXCLUDE; "off" turns
+# the rule off (an empty value falls back to the config.yml default).
+DEFAULT_PROMO_EXCLUDE = (
+    r"support (cyber )?journalism|cyber monday sale|black friday sale|"
+    r"subscription sale|gift (a )?subscription"
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -110,434 +94,339 @@ class _SkipArticle(Exception):
 # --------------------------------------------------------------------------- #
 
 def _strip_html(value):
+    """
+    Input:  a string that may contain tags and entities (or None).
+    Process: remove tags, decode entities, trim the ends.
+    Output: plain text ("" for empty input).
+    """
     if not value:
         return ""
     return html_mod.unescape(re.sub(r"<[^>]+>", "", value)).strip()
 
+
+def _slug(url):
+    """
+    Input:  an article URL.
+    Process: last non-empty path segment.
+    Output: the slug, or "article" for a bare host URL.
+    """
+    path = urlparse(url).path.strip("/")
+    return path.split("/")[-1] if path else "article"
+
+
+def extract_metadata(soup):
+    """
+    Input:  BeautifulSoup of an article page.
+    Process: title from og:title, else the <title> tag; description from
+             og:description; published from article:published_time, else the
+             first JSON-LD node with datePublished.
+    Output: dict {title, published (str or None), description}; title and
+            description are plain text.
+    """
+    def _meta(prop):
+        """Input: an Open Graph property name. Output: its content, or None."""
+        tag = soup.find("meta", property=prop)
+        return tag["content"].strip() if tag and tag.get("content") else None
+
+    title = _meta("og:title") or (soup.title.string if soup.title else None)
+    description = _meta("og:description") or ""
+    published = _meta("article:published_time")
+
+    if not published:
+        # JSON-LD fallback: a single node, a list of nodes, or an @graph.
+        for script in soup.find_all("script", type="application/ld+json"):
+            try:
+                data = json.loads(script.string or "")
+                nodes = data if isinstance(data, list) else data.get("@graph", [data])
+                for node in nodes:
+                    if isinstance(node, dict) and node.get("datePublished"):
+                        published = node["datePublished"]
+                        break
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                continue
+            if published:
+                break
+
+    return {
+        "title": _strip_html(title or ""),
+        "published": published,
+        "description": _strip_html(description),
+    }
+
+
+def extract_content(soup):
+    """
+    Input:  BeautifulSoup of an article page.
+    Process: take the first container in CONTENT_SELECTORS and remove the
+             STRIP_SELECTORS blocks from it.
+    Output: the content Tag, or None when no container matches.
+    """
+    for selector in CONTENT_SELECTORS:
+        content = soup.select_one(selector)
+        if content:
+            for strip in STRIP_SELECTORS:
+                for block in content.select(strip):
+                    block.decompose()
+            return content
+    return None
+
+
+def parse_article(page_html):
+    """
+    Input:  article page HTML.
+    Process: metadata, then the cleaned body as HTML and as collapsed text.
+    Output: dict {title, published, description, html, text}; html and text
+            are "" when the page has no content container.
+    """
+    soup = BeautifulSoup(page_html or "", "lxml")
+    meta = extract_metadata(soup)
+    content = extract_content(soup)
+    meta["html"] = str(content) if content is not None else ""
+    meta["text"] = " ".join(content.get_text(" ").split()) if content is not None else ""
+    return meta
 
 
 # --------------------------------------------------------------------------- #
 # Connector
 # --------------------------------------------------------------------------- #
 
-class FourZeroFourMediaConnector:
-    """External-import connector that mirrors 404 Media posts into Reports."""
+class FourZeroFourMediaConnector(ReportConnector):
+    """Mirrors 404 Media articles into Reports (source parts only)."""
 
-    def __init__(self):
-        config_file_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )
-        config = {}
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
+    NAME = "404 Media"
+    AUTHOR_DESCRIPTION = ("Independent technology and science journalism outlet "
+                          "founded in 2023. Source organization for ingested reports.")
+    FILE_PREFIX = "404media"
+    RENDER_MODE = "html"
+    REFERENCE_DESCRIPTION = "Source article on 404media.co"
+    MAIN_FILE = __file__
 
-        self.helper = OpenCTIConnectorHelper(config)
-
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings (fail-closed on a bad promotion
+                 regex); prepare the HTTP session.
+        Output: None.
+        """
         self.base_url = get_config_variable(
             "FOUR04MEDIA_BASE_URL", ["four04media", "base_url"], config,
-            default="https://www.404media.co",
-        ).rstrip("/")
-
-        self.poll_interval = get_config_variable(
-            "FOUR04MEDIA_POLL_INTERVAL", ["four04media", "poll_interval"], config,
-            isNumber=True, default=21600,
-        )
-
-        self.request_delay = get_config_variable(
-            "FOUR04MEDIA_REQUEST_DELAY", ["four04media", "request_delay"], config,
-            isNumber=True, default=3,
-        )
-
-        self.max_posts = get_config_variable(
-            "FOUR04MEDIA_MAX_POSTS", ["four04media", "max_posts"], config,
-            isNumber=True, default=0,
-        )
-
-        self.render_retries = get_config_variable(
-            "FOUR04MEDIA_RENDER_RETRIES", ["four04media", "render_retries"], config,
-            isNumber=True, default=3,
-        )
-
-        self.pdf_render_timeout = get_config_variable(
-            "FOUR04MEDIA_PDF_RENDER_TIMEOUT",
-            ["four04media", "pdf_render_timeout"],
-            config,
-            isNumber=True,
-            default=120,
-        )
-
-        self.early_stop_skips = get_config_variable(
-            "FOUR04MEDIA_EARLY_STOP_SKIPS", ["four04media", "early_stop_skips"],
-            config, isNumber=True, default=24,
-        )
-
-        self.confidence = get_config_variable(
-            "FOUR04MEDIA_CONFIDENCE", ["four04media", "confidence"], config,
-            isNumber=True, default=50,
-        )
-        self.report_type = get_config_variable(
-            "FOUR04MEDIA_REPORT_TYPE", ["four04media", "report_type"], config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "FOUR04MEDIA_TLP", ["four04media", "tlp"], config,
-            default="TLP:CLEAR",
-        )
-
-        self._host = urlparse(self.base_url).netloc
-
+            default="https://www.404media.co").rstrip("/")
+        raw = get_config_variable(
+            "FOUR04MEDIA_PROMO_EXCLUDE", ["four04media", "promo_exclude"], config,
+            default=DEFAULT_PROMO_EXCLUDE)
+        raw = (raw or "").strip()
+        if raw.lower() == "off":
+            raw = ""  # rule turned off
+        try:
+            self.promo_re = re.compile(raw, re.IGNORECASE) if raw else None
+        except re.error as exc:
+            raise RuntimeError(f"FOUR04MEDIA_PROMO_EXCLUDE is not a valid regex ({exc}): {raw!r}. "
+                               "Refusing to start.")
+        self.host = urlparse(self.base_url).netloc
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": BROWSER_UA})
-
-        self.author_id = None
-        self.marking_id = None
+        self.last_stats = {}
 
     # ------------------------------------------------------------------ #
-    # Initialisation
+    # Listing walk and article pages
     # ------------------------------------------------------------------ #
 
-    def _resolve_graph_references(self):
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name="404 Media",
-            description="Independent technology and science journalism outlet "
-                        "founded in 2023. Source organization for ingested reports.",
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(f"Resolved 404 Media author identity: {self.author_id}")
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
-        try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(
-                f"Ensured report_type vocabulary value: {self.report_type}"
-            )
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
-
-        resp = self.session.get(self.base_url, timeout=30)
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"Site unreachable: {self.base_url} returned HTTP {resp.status_code}"
-            )
-        self.helper.log_info(f"Site reachable: {self.base_url}")
-
-    # ------------------------------------------------------------------ #
-    # Listing-page enumeration
-    # ------------------------------------------------------------------ #
-
-    def _extract_article_urls(self, page_html):
-        soup = BeautifulSoup(page_html, "lxml")
-        seen = set()
-        ordered = []
-
-        card_links = (
-            soup.select("a.post-card__image[href]")
-            + soup.select(".post-card__title a[href]")
-        )
-
+    def extract_article_urls(self, page_html):
+        """
+        Input:  listing page HTML.
+        Process: take the Ghost card links; when the page has none, take every
+                 link and drop known non-article paths. Relative links are made
+                 absolute; only single-segment paths on the site host are kept.
+        Output: unique article URLs ({base_url}/<slug>/) in first-seen order.
+        """
+        soup = BeautifulSoup(page_html or "", "lxml")
+        seen, ordered = set(), []
+        card_links = soup.select("a.post-card__image[href]") + soup.select(".post-card__title a[href]")
         targets = card_links if card_links else soup.find_all("a", href=True)
-
         for a_tag in targets:
             href = a_tag["href"]
-
             if href.startswith("/") and not href.startswith("//"):
                 href = f"{self.base_url}{href}"
-
             parsed = urlparse(href)
-            if parsed.netloc != self._host:
+            if parsed.netloc != self.host:
                 continue
-
             path = parsed.path.strip("/")
             if not path or "/" in path:
-                continue
-
+                continue  # home page, tag/author pages and other nested paths
             if not card_links and path.lower() in NON_ARTICLE_SLUGS:
                 continue
-
             url = f"{self.base_url}/{path}/"
             if url not in seen:
                 seen.add(url)
                 ordered.append(url)
-
         return ordered
 
-    def _walk_listing_pages(self):
-        seen = set()
-        for page in range(1, MAX_LISTING_PAGES + 1):
-            if page == 1:
-                url = f"{self.base_url}/"
-            else:
-                url = f"{self.base_url}/page/{page}/"
-
-            resp = self.session.get(url, timeout=60)
-            if resp.status_code == 404:
-                break
-            resp.raise_for_status()
-
-            urls = self._extract_article_urls(resp.text)
-            if not urls:
-                if page == 1:
-                    self.helper.log_warning(
-                        "Homepage returned 200 but no article links found. "
-                        "Possible JS-rendered listing or template change."
-                    )
-                break
-
-            for u in urls:
-                if u not in seen:
-                    seen.add(u)
-                    yield u
-
-            time.sleep(self.request_delay)
-        else:
-            self.helper.log_warning(
-                f"Hit MAX_LISTING_PAGES={MAX_LISTING_PAGES} without a 404 boundary."
-            )
-
-    def _already_ingested(self, url):
-        existing_ref = self.helper.api.external_reference.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "url", "values": [url]}],
-                "filterGroups": [],
-            }
-        )
-        return existing_ref is not None
-
-    # ------------------------------------------------------------------ #
-    # Metadata + content extraction
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _extract_metadata(soup):
-        def _meta(prop):
-            tag = soup.find("meta", property=prop)
-            return tag["content"].strip() if tag and tag.get("content") else None
-
-        title = _meta("og:title") or (
-            soup.title.string if soup.title else None
-        )
-        description = _meta("og:description") or ""
-        published = _meta("article:published_time")
-
-        if not published:
-            for script in soup.find_all("script", type="application/ld+json"):
-                try:
-                    data = json.loads(script.string or "")
-                    nodes = (
-                        data if isinstance(data, list)
-                        else data.get("@graph", [data])
-                    )
-                    for node in nodes:
-                        if isinstance(node, dict) and node.get("datePublished"):
-                            published = node["datePublished"]
-                            break
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if published:
-                    break
-
-        return {
-            "title": _strip_html(title or ""),
-            "published": published,
-            "description": _strip_html(description),
-        }
-
-    @staticmethod
-    def _extract_content(soup):
-        for selector in CONTENT_SELECTORS:
-            content = soup.select_one(selector)
-            if content:
-                for cta in content.select(".outpost-pub-container"):
-                    cta.decompose()
-                return content
-        raise RuntimeError("No article content container found for PDF")
-
-    def _load_article(self, url):
-        resp = self.session.get(url, timeout=60)
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code} fetching {url}")
-        soup = BeautifulSoup(resp.text, "lxml")
-        metadata = self._extract_metadata(soup)
-        if not metadata.get("title"):
-            raise _SkipArticle("no title in page metadata")
-        if not metadata.get("published"):
-            raise _SkipArticle("no published date in page metadata")
-        content = self._extract_content(soup)
-        pdf_bytes = render_html_to_pdf(
-            metadata["title"], str(content), url,
-            session=self.session, timeout=self.pdf_render_timeout,
-        )
-        return metadata, pdf_bytes
-
-    def _load_with_retry(self, url):
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return self._load_article(url)
-            except _SkipArticle:
-                raise
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"Load attempt {attempt}/{self.render_retries} failed for "
-                    f"{url}: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay = min(delay * 2, 60)
-        return None, None
-
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _slug_from_url(url):
-        path = urlparse(url).path.strip("/")
-        return path.split("/")[-1] if path else "article"
-
-    def _create_report(self, url, meta, pdf_bytes):
-        name = meta["title"] or self._slug_from_url(url)
-        description = meta.get("description", "")
-        published = meta.get("published")
-
-        external_reference = self.helper.api.external_reference.create(
-            source_name="404 Media",
-            url=url,
-            description="Source article on 404media.co",
-        )
-
-        _report_types = classify_report(
-            title=name, description=description, content=description,
-            source="404 Media", source_url=url,
-            default_types=[self.report_type],
-        )
-
-        report = self.helper.api.report.create(
-            name=name,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
-
-        file_name = f"404media-{self._slug_from_url(url)}.pdf"
-        self.helper.api.stix_domain_object.add_file(
-            id=report["id"],
-            file_name=file_name,
-            data=pdf_bytes,
-            mime_type="application/pdf",
-        )
-        self.helper.log_info(f"Created Report for {url} ({name[:80]})")
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "404 Media enumeration run"
-        )
+    def load_article(self, url):
+        """
+        Input:  an article URL.
+        Process: GET the article page and parse it.
+        Output: item dict {url, meta, error}; meta is None and error holds the
+                reason when the page could not be read.
+        """
         try:
+            resp = self.session.get(url, timeout=60)
+            resp.raise_for_status()
+        except Exception as exc:  # noqa: BLE001 - the item is skipped this poll
+            return {"url": url, "meta": None, "error": f"{type(exc).__name__}: {exc}"}
+        return {"url": url, "meta": parse_article(resp.text), "error": None}
 
-            processed = 0
-            skipped = 0
-            failed = 0
-            consecutive_skips = 0
+    # ------------------------------------------------------------------ #
+    # Kit hooks
+    # ------------------------------------------------------------------ #
 
-            for url in self._walk_listing_pages():
-                if self.max_posts and processed >= self.max_posts:
-                    self.helper.log_info(
-                        f"Reached FOUR04MEDIA_MAX_POSTS={self.max_posts}; stopping run."
-                    )
-                    break
-
-                if self._already_ingested(url):
-                    skipped += 1
-                    consecutive_skips += 1
-                    if (
-                        self.early_stop_skips
-                        and consecutive_skips >= self.early_stop_skips
-                    ):
-                        self.helper.log_info(
-                            f"Hit {consecutive_skips} consecutive already-ingested "
-                            f"articles; stopping incremental walk."
-                        )
-                        break
-                    continue
-
-                try:
-                    meta, pdf_bytes = self._load_with_retry(url)
-                except _SkipArticle as exc:
-                    failed += 1
-                    self.helper.log_warning(f"Skipping {url}: {exc}")
-                    continue
-
-                if pdf_bytes is None:
-                    failed += 1
-                    self.helper.log_warning(
-                        f"Skipping {url}: load failed after retries."
-                    )
-                    continue
-
-                self._create_report(url, meta, pdf_bytes)
-                processed += 1
-                consecutive_skips = 0
+    def fetch_items(self):
+        """
+        Input:  none.
+        Process: walk the listing pages; load every article not seen on an
+                 earlier page, request_delay seconds apart; stop at a 404, a
+                 page with no new article links, a page whose new articles are
+                 all outside the freshness window, or MAX_LISTING_PAGES.
+        Output: list of item dicts {url, meta, error}, or None when the first
+                listing page could not be read.
+        """
+        items, seen, pages = [], set(), 0
+        for page in range(1, MAX_LISTING_PAGES + 1):
+            url = f"{self.base_url}/" if page == 1 else f"{self.base_url}/page/{page}/"
+            if page > 1:
                 time.sleep(self.request_delay)
-
-            message = (
-                f"Run complete: {processed} created, {skipped} already present, "
-                f"{failed} failed."
-            )
-            self.helper.api.work.to_processed(work_id, message)
-            self.helper.log_info(message)
-        except Exception as e:
-            self.helper.log_error(f"Error processing: {e}")
-            self.helper.api.work.to_processed(work_id, str(e), in_error=True)
-            raise
-
-    def run(self):
-        self._resolve_graph_references()
-        self.helper.log_info("404 Media connector started.")
-        while True:
             try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-            time.sleep(self.poll_interval)
+                resp = self.session.get(url, timeout=60)
+                if resp.status_code == 404 and page > 1:
+                    break  # end of pagination
+                resp.raise_for_status()
+            except Exception as exc:  # noqa: BLE001 - this cycle is skipped or cut short
+                if page == 1:
+                    self.log("error", f"Failed to fetch listing {url}: {exc}")
+                    return None
+                self.log("warning", f"Listing page {page} failed ({exc}); using the items already read.")
+                break
+            pages += 1
+            # The featured post repeats on every page; read each URL once.
+            new_urls = [u for u in self.extract_article_urls(resp.text) if u not in seen]
+            if not new_urls:
+                if page == 1:
+                    self.log("warning", "Listing page 1 has no article links "
+                                        "(listing template changed?).")
+                break
+            any_fresh = False
+            for article_url in new_urls:
+                seen.add(article_url)
+                time.sleep(self.request_delay)
+                item = self.load_article(article_url)
+                items.append(item)
+                any_fresh = any_fresh or is_fresh(self.item_published(item))[0]
+            if not any_fresh:
+                break  # everything further down the listing is older
+        else:
+            self.log("warning", f"Hit MAX_LISTING_PAGES={MAX_LISTING_PAGES} without an end.")
+        self.last_stats = {"pages": pages, "loaded": len(items)}
+        return items
+
+    def item_url(self, item):
+        """Input: an item. Output: its article URL ("" when missing)."""
+        return item.get("url") or ""
+
+    def item_published(self, item):
+        """Input: an item. Output: the page's published date string, or None."""
+        return (item.get("meta") or {}).get("published")
+
+    def is_promotion(self, item):
+        """
+        Input:  an item with its page metadata.
+        Process: test the promotion regex against the title and against the
+                 URL slug with hyphens read as spaces.
+        Output: True when the item is a publisher promotion post.
+        """
+        if self.promo_re is None:
+            return False
+        title = (item.get("meta") or {}).get("title") or ""
+        slug = _slug(self.item_url(item)).replace("-", " ")
+        return bool(self.promo_re.search(title) or self.promo_re.search(slug))
+
+    def skip_reason(self, item):
+        """
+        Input:  an item.
+        Process: a failed page load, a page without a title, or a publisher
+                 promotion post first, then the kit's checks (no URL, freshness), then a page without a
+                 content container; with OpenCTI connected, an article already
+                 held by a Report from an earlier version of this connector
+                 (its External Reference URL exists but the kit's Report id
+                 does not).
+        Output: a reason string, or None when the item may be written.
+        """
+        if item.get("error"):
+            return f"article page unavailable ({item['error']})"
+        meta = item.get("meta") or {}
+        if not meta.get("title"):
+            return "no title in page metadata"
+        if self.is_promotion(item):
+            return "publisher promotion"
+        why = super().skip_reason(item)
+        if why:
+            return why
+        if not meta.get("html"):
+            return "no article content container"
+        if self.helper is None:
+            return None
+        url = self.item_url(item)
+        try:
+            if self.helper.api.report.read(id=report_id(url)) is not None:
+                return None  # the kit counts it as already present
+            ref = self.helper.api.external_reference.read(filters={
+                "mode": "and", "filterGroups": [],
+                "filters": [{"key": "url", "values": [url]}]})
+        except Exception as exc:  # noqa: BLE001 - retried next poll, never duplicated
+            return f"reference lookup failed ({exc})"
+        return "already ingested by an earlier version" if ref else None
+
+    def build_article(self, item):
+        """
+        Input:  an item with its page metadata and body.
+        Process: title (slug when empty), og:description as the summary, the
+                 cleaned body HTML for the PDF and its text for the classifier
+                 (the description when the body is empty).
+        Output: Article.
+        """
+        meta = item.get("meta") or {}
+        url = item["url"]
+        description = meta.get("description") or ""
+        return Article(
+            url=url,
+            title=meta.get("title") or _slug(url),
+            published=meta.get("published"),
+            summary=description,
+            html=meta.get("html") or "",
+            text=meta.get("text") or description,
+        )
+
+    def describe_cycle(self, items):
+        """Input: the fetched items. Output: listing pages read and articles loaded, for the log."""
+        return "listing pages: %s, articles loaded: %s" % (
+            self.last_stats.get("pages", 0), self.last_stats.get("loaded", 0))
+
+    def startup_check(self):
+        """Input: none. Process: probe the site root once (non-fatal). Output: None."""
+        try:
+            resp = self.session.get(self.base_url, timeout=30)
+        except Exception as exc:  # noqa: BLE001 - informational only
+            self.log("error", f"Site {self.base_url} unreachable at startup ({exc}); retrying next cycle.")
+            return
+        if resp.status_code != 200:
+            self.log("error", f"Site {self.base_url} returned HTTP {resp.status_code} at startup; "
+                              "retrying next cycle.")
+        else:
+            self.log("info", f"Site reachable: {self.base_url}")
 
 
 if __name__ == "__main__":
     try:
-        FourZeroFourMediaConnector().run()
-    except Exception as exc:
+        sys.exit(FourZeroFourMediaConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)
