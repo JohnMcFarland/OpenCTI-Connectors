@@ -1,0 +1,18 @@
+# Defaults only (documentation of the settings). The connector reads its
+# settings from environment variables (docker-compose.yml); credentials and
+# instance values come from docker-compose.override.yml, never committed.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'NIST NVD'
+  scope: 'report,vulnerability,software'
+  log_level: 'info'
+cve:
+  interval: 4                 # CVE_INTERVAL: hours between runs (minimum 2)
+  nvd_base_url: 'https://services.nvd.nist.gov/rest/json/cves/2.0'
+  initial_lookback_days: 1825 # first run only (no saved state)
+  report_prefix: 'NVD CVEs'
+  report_author: 'NIST NVD'

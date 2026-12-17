@@ -1,0 +1,37 @@
+# NIST NVD connector - template compose file. No credentials or instance values;
+# a local docker-compose.override.yml supplies them and is never committed.
+services:
+  nist-nvd:
+    build: .
+    container_name: opencti-connector-nist-nvd
+    environment:
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
+      - CONNECTOR_ID=                           # generate once: uuidgen
+      - CONNECTOR_TYPE=EXTERNAL_IMPORT
+      - CONNECTOR_NAME=NIST NVD
+      - CONNECTOR_SCOPE=report,vulnerability,software
+      - CONNECTOR_LOG_LEVEL=info
+      - CVE_INTERVAL=4                          # hours between runs (minimum 2, as NVD asks)
+      - CVE_REFILL_FROM=                        # YYYY-MM-DD: once, resend CVEs with no CVSS 3 score from this date
+      - CVE_NVD_API_KEY=                        # NVD API key (optional; raises the rate limit)
+      - NVD_API_KEY=                            # older name for the same key (read when CVE_NVD_API_KEY is empty)
+      - CVE_NVD_BASE_URL=https://services.nvd.nist.gov/rest/json/cves/2.0
+      - CVE_NVD_TIMEOUT_SECONDS=60
+      - CVE_NVD_MAX_RETRIES=5
+      - CVE_NVD_RETRY_BACKOFF_SECONDS=10
+      - CVE_NVD_MIN_SECONDS_BETWEEN_REQUESTS=10
+      - CVE_NVD_PAGE_SIZE=2000
+      - CVE_NVD_MAX_DAYS_PER_REQUEST=120
+      - CVE_INITIAL_LOOKBACK_DAYS=1825          # first run only (no saved state)
+      - CVE_CREATE_SOFTWARE_FROM_CPE=true
+      - CVE_MAX_CPES_PER_CVE=50
+      - CVE_SOFTWARE_RELATIONSHIP_TYPE=related-to
+      - CVE_CONFIDENCE_LEVEL=15
+      - CVE_REPORT_PREFIX=NVD CVEs
+      - CVE_REPORT_TYPE=technical-report
+      - CVE_REPORT_AUTHOR=NIST NVD
+      - CVE_REPORT_MARKING_DEFINITION_ID=        # marking id; takes precedence over the name
+      - CVE_REPORT_MARKING_DEFINITION_NAME=TLP:CLEAR
+    restart: always
+    mem_limit: 1g

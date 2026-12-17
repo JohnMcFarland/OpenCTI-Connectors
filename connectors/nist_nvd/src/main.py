@@ -30,15 +30,7 @@ def main():
         helper.log_error(f"[main] FATAL: CVEReportedRunsConnector init failed: {e}")
         sys.exit(1)
 
-    # Run once immediately on startup; a failure here is non-fatal.
-    try:
-        helper.log_info("[startup] Running initial CVE ingestion cycle now.")
-        connector.process({})
-    except SystemExit:
-        raise
-    except Exception as e:
-        helper.log_error(f"[startup] Initial run failed (will rely on scheduled runs): {e}")
-
+    # NVD-SCHEDULE-V1: the first run starts at once, then every CVE_INTERVAL hours.
     connector.start()
 
 

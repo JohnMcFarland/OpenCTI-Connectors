@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple, Iterable, Set
 from threading import Lock
 
 from pycti import OpenCTIConnectorHelper
+from pycti import Report as OctiReport
 from stix2 import (
     Bundle,
     Report,
@@ -90,57 +91,93 @@ def _pick_metric(metrics: Dict[str, Any]) -> Tuple[Optional[str], Optional[Dict[
     return None, None
 
 
+def _primary(metrics: Dict[str, Any], key: str) -> Optional[Dict[str, Any]]:
+    """Input: NVD metrics and one metric key. Output: its Primary entry, else the first, else None."""
+    lst = metrics.get(key)
+    if not isinstance(lst, list) or not lst:
+        return None
+    for m in lst:
+        if isinstance(m, dict) and (m.get("type") == "Primary" or m.get("sourceType") == "Primary"):
+            return m
+    return lst[0] if isinstance(lst[0], dict) else None
+
+
+def _text(val: Any) -> Optional[str]:
+    """Input: a value. Output: the stripped string, or None when empty or not a string."""
+    return val.strip() if isinstance(val, str) and val.strip() else None
+
+
+def _score(val: Any) -> Optional[float]:
+    """Input: a value. Output: it as a float, or None."""
+    try:
+        return float(val) if val is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def needs_refill(nvd_item: Dict[str, Any]) -> bool:
+    """Input: an NVD item. Output: True when it has a CVSS 4.0 or 2.0 score but no CVSS 3 score
+    (the CVEs that OpenCTI rejected before CVSS-FIELDS-V1)."""
+    metrics = ((nvd_item or {}).get("cve") or {}).get("metrics") or {}
+    has3 = bool(metrics.get("cvssMetricV31") or metrics.get("cvssMetricV30"))
+    return not has3 and bool(metrics.get("cvssMetricV40") or metrics.get("cvssMetricV2"))
+
+
 def extract_cvss_custom_properties(cve_obj: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Input:  an NVD 2.0 "cve" object.
+    Process: CVSS-FIELDS-V1: each CVSS version goes to its own OpenCTI fields:
+             v3.1/v3.0 -> x_opencti_cvss_*, v4.0 -> x_opencti_cvss_v4_*,
+             v2 -> x_opencti_cvss_v2_*. (Before, a CVE without a v3 score had
+             its v4.0 or v2 vector put in the v3 field, and OpenCTI rejected
+             the whole Vulnerability: "This is not a valid CVSS3 vector".)
+    Output: dict of custom properties (empty when NVD has no score).
+    """
     metrics = (cve_obj or {}).get("metrics") or {}
     if not isinstance(metrics, dict):
         return {}
-
-    key, metric = _pick_metric(metrics)
-    if metric is None:
-        return {}
-
     out: Dict[str, Any] = {}
-    cvss_data = (metric or {}).get("cvssData") or {}
 
-    base_score = cvss_data.get("baseScore")
-    base_severity = cvss_data.get("baseSeverity")
-    vector_string = cvss_data.get("vectorString")
-    av = cvss_data.get("attackVector")
-    ci = cvss_data.get("confidentialityImpact")
-    ii = cvss_data.get("integrityImpact")
-    ai = cvss_data.get("availabilityImpact")
-
-    if base_score is None:
-        base_score = cvss_data.get("score")
-    if base_severity is None:
-        base_severity = (metric or {}).get("baseSeverity")
-    if vector_string is None:
-        vector_string = cvss_data.get("vector")
-
+    key, _m = _pick_metric(metrics)
     if key:
         out["x_opencti_cvss_version"] = key.replace("cvssMetric", "").lower()
 
-    if base_score is not None:
-        try:
-            out["x_opencti_cvss_base_score"] = float(base_score)
-        except Exception:
-            pass
+    v3 = _primary(metrics, "cvssMetricV31") or _primary(metrics, "cvssMetricV30")
+    if v3:
+        d = v3.get("cvssData") or {}
+        fields = {
+            "x_opencti_cvss_base_score": _score(d.get("baseScore")),
+            "x_opencti_cvss_base_severity": _text(d.get("baseSeverity") or v3.get("baseSeverity")),
+            "x_opencti_cvss_attack_vector": _text(d.get("attackVector")),
+            "x_opencti_cvss_confidentiality_impact": _text(d.get("confidentialityImpact")),
+            "x_opencti_cvss_integrity_impact": _text(d.get("integrityImpact")),
+            "x_opencti_cvss_availability_impact": _text(d.get("availabilityImpact")),
+        }
+        vec = _text(d.get("vectorString"))
+        if vec and vec.startswith("CVSS:3."):
+            fields["x_opencti_cvss_vector_string"] = vec
+        out.update({k: v for k, v in fields.items() if v is not None})
 
-    if isinstance(base_severity, str) and base_severity.strip():
-        out["x_opencti_cvss_base_severity"] = base_severity.strip()
+    v4 = _primary(metrics, "cvssMetricV40")
+    if v4:
+        d = v4.get("cvssData") or {}
+        fields = {
+            "x_opencti_cvss_v4_base_score": _score(d.get("baseScore")),
+            "x_opencti_cvss_v4_base_severity": _text(d.get("baseSeverity")),
+        }
+        vec = _text(d.get("vectorString"))
+        if vec and vec.startswith("CVSS:4."):
+            fields["x_opencti_cvss_v4_vector_string"] = vec
+        out.update({k: v for k, v in fields.items() if v is not None})
 
-    if isinstance(vector_string, str) and vector_string.strip():
-        out["x_opencti_cvss_vector_string"] = vector_string.strip()
-
-    if isinstance(av, str) and av.strip():
-        out["x_opencti_cvss_attack_vector"] = av.strip()
-
-    if isinstance(ci, str) and ci.strip():
-        out["x_opencti_cvss_confidentiality_impact"] = ci.strip()
-    if isinstance(ii, str) and ii.strip():
-        out["x_opencti_cvss_integrity_impact"] = ii.strip()
-    if isinstance(ai, str) and ai.strip():
-        out["x_opencti_cvss_availability_impact"] = ai.strip()
+    v2 = _primary(metrics, "cvssMetricV2")
+    if v2:
+        d = v2.get("cvssData") or {}
+        fields = {"x_opencti_cvss_v2_base_score": _score(d.get("baseScore"))}
+        vec = _text(d.get("vectorString"))
+        if vec and vec.startswith("AV:"):
+            fields["x_opencti_cvss_v2_vector_string"] = vec
+        out.update({k: v for k, v in fields.items() if v is not None})
 
     return out
 
@@ -347,6 +384,17 @@ class CVEReportedRunsConnector:
 
         self.initial_lookback_days = safe_int(os.getenv("CVE_INITIAL_LOOKBACK_DAYS", "1825"), 1825)
 
+        # NVD-SCHEDULE-V1: hours between runs (NVD asks for at most one poll every 2 hours).
+        try:
+            self.interval_hours = max(2.0, float(os.getenv("CVE_INTERVAL", "4")))
+        except ValueError:
+            self.interval_hours = 4.0
+
+        # CVSS-FIELDS-V1 refill: once per value, resend CVEs that earlier runs
+        # lost (no CVSS 3 score; see extract_cvss_custom_properties), from this
+        # date (YYYY-MM-DD) to the last successful run. Empty = no refill.
+        self.refill_from = (os.getenv("CVE_REFILL_FROM") or "").strip()
+
         self.client = NvdClient(
             base_url=self.nvd_base_url,
             api_key=self.nvd_api_key,
@@ -368,12 +416,28 @@ class CVEReportedRunsConnector:
         if self.marking_definition_stix_id is None:
             self.helper.log_error(f"[marking] Marking '{self.report_marking_name or self.report_marking_id}' not resolved. Proceeding without object_marking_refs.")
         else:
-            self.helper.log_info(f"[marking] Resolved marking '{self.report_marking_name or self.report_marking_id}' → {self.marking_definition_stix_id}")
+            self.helper.log_info(f"[marking] Resolved marking '{self.report_marking_name or self.report_marking_id}' -> {self.marking_definition_stix_id}")
 
         self.helper.log_info(f"[NVD] Using base URL: {self.nvd_base_url}")
 
-    def start(self):
-        self.helper.listen(message_callback=self.process)
+    def start(self, sleep=time.sleep, forever=True):
+        """
+        Input:  sleep function and whether to loop forever (both for tests).
+        Process: NVD-SCHEDULE-V1: run, then wait interval_hours, again and
+                 again. A failed run is logged and retried at the next run; it
+                 never stops the loop. (The old helper.listen() only waited for
+                 a manual trigger, so runs happened only at container restarts.)
+        Output: never returns when forever is True.
+        """
+        self.helper.log_info(f"[schedule] Running every {self.interval_hours:g} hours.")
+        while True:
+            try:
+                self.process({})
+            except Exception as e:  # noqa: BLE001 - keep the schedule alive
+                self.helper.log_error(f"[schedule] Run failed; retrying in {self.interval_hours:g} hours: {e}")
+            if not forever:
+                return
+            sleep(self.interval_hours * 3600)
 
     # -------------------------
     # State
@@ -531,7 +595,7 @@ class CVEReportedRunsConnector:
     def _build_report(self, start: datetime, end: datetime, start_index: int, page_count: int, vuln_ids: List[str]) -> Report:
         start_s = start.strftime("%Y-%m-%d %H:%MZ")
         end_s = end.strftime("%Y-%m-%d %H:%MZ")
-        name = f"{self.report_prefix} — {start_s} to {end_s} (page startIndex={start_index}, count={page_count})"
+        name = f"{self.report_prefix} - {start_s} to {end_s} (page startIndex={start_index}, count={page_count})"
 
         # NVD source URL scoped to the modification date window
         nvd_search_url = (
@@ -559,16 +623,18 @@ class CVEReportedRunsConnector:
             kwargs["created_by_ref"] = self.author_identity_stix_id
         if self.marking_definition_stix_id:
             kwargs["object_marking_refs"] = [self.marking_definition_stix_id]
-        return Report(**kwargs)
+        # Deterministic id: a re-run of the same window and page updates the
+        # same Report instead of adding a copy.
+        return Report(id=OctiReport.generate_id(name, end), **kwargs)
 
     # -------------------------
     # Bundle send with fallback
     # -------------------------
 
-    def _send_bundle_with_fallback(self, objects: List[Any]) -> None:
+    def _send_bundle_with_fallback(self, objects: List[Any], work_id: Optional[str] = None) -> None:
         bundle = Bundle(objects=objects, allow_custom=True)
         try:
-            self.helper.send_stix2_bundle(bundle.serialize())
+            self.helper.send_stix2_bundle(bundle.serialize(), work_id=work_id)
             return
         except Exception as e:
             msg = str(e)
@@ -580,7 +646,7 @@ class CVEReportedRunsConnector:
 
             fixed: List[Any] = [o for o in objects if not isinstance(o, Relationship)]
             for r in rels:
-                # Use stix2 dict-like .get() — getattr raises AttributeError on unset optional fields
+                # Use stix2 dict-like .get() - getattr raises AttributeError on unset optional fields
                 rel_kwargs: Dict[str, Any] = {
                     "relationship_type": "related-to",
                     "source_ref": r.get("source_ref"),
@@ -599,15 +665,73 @@ class CVEReportedRunsConnector:
                 fixed.append(Relationship(**rel_kwargs))
 
             bundle2 = Bundle(objects=fixed, allow_custom=True)
-            self.helper.send_stix2_bundle(bundle2.serialize())
+            self.helper.send_stix2_bundle(bundle2.serialize(), work_id=work_id)
 
     # -------------------------
     # Main processing
     # -------------------------
 
     def process(self, data: Dict[str, Any]) -> None:
+        """
+        Input:  unused (kept for the old callback signature).
+        Process: NVD-SCHEDULE-V1: one run inside an OpenCTI work item, so runs
+                 and their errors show in OpenCTI; the work item is closed with
+                 the totals, or in error when the run fails.
+        Output: None. Raises the run's error after closing the work item.
+        """
         state = self._load_state()
+        self._refill_if_pending(state)
         start, end = self._compute_window(state)
+        work_id = self.helper.api.work.initiate_work(
+            self.helper.connect_id, f"NIST NVD {to_rfc3339(start)} -> {to_rfc3339(end)}")
+        try:
+            message = self._run(state, start, end, work_id)
+        except Exception as e:
+            self.helper.api.work.to_processed(work_id, f"Run failed: {type(e).__name__}: {e}", in_error=True)
+            raise
+        self.helper.api.work.to_processed(work_id, message)
+
+    def _refill_if_pending(self, state: Dict[str, Any]) -> None:
+        """
+        Input:  the saved state.
+        Process: when CVE_REFILL_FROM is set and not yet done, one pass from
+                 that date to the last successful run that sends only the
+                 CVEs needs_refill() selects, in its own work item. Success
+                 records refill_done; a failure is logged and retried next run.
+                 The normal window is never moved by a refill.
+        Output: None.
+        """
+        if not self.refill_from or state.get("refill_done") == self.refill_from:
+            return
+        try:
+            start = datetime.strptime(self.refill_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            self.helper.log_error(f"[refill] CVE_REFILL_FROM={self.refill_from!r} is not YYYY-MM-DD; no refill.")
+            return
+        end, _now = self._compute_window(state)   # up to the last successful run
+        if start >= end:
+            return
+        work_id = self.helper.api.work.initiate_work(
+            self.helper.connect_id, f"NIST NVD refill {to_rfc3339(start)} -> {to_rfc3339(end)}")
+        try:
+            message = self._run(state, start, end, work_id, only=needs_refill, advance=False)
+        except Exception as e:  # noqa: BLE001 - the normal run still goes ahead
+            self.helper.api.work.to_processed(work_id, f"Refill failed: {type(e).__name__}: {e}", in_error=True)
+            self.helper.log_error(f"[refill] failed; retried next run: {e}")
+            return
+        state["refill_done"] = self.refill_from
+        self._save_state(state)
+        self.helper.api.work.to_processed(work_id, "Refill " + message)
+
+    def _run(self, state: Dict[str, Any], start: datetime, end: datetime, work_id: str,
+             only=None, advance: bool = True) -> str:
+        """
+        Input:  state, the NVD window, the work id; only = optional item
+                filter (refill); advance = move the saved window end.
+        Process: fetch, convert and send every page of the window (only the
+                 items the filter keeps); advance the state to the window end.
+        Output: the run summary.
+        """
 
         self.helper.log_info(f"[CVE] NVD window: {to_rfc3339(start)} -> {to_rfc3339(end)}")
 
@@ -628,6 +752,10 @@ class CVEReportedRunsConnector:
             ):
                 if not items:
                     break
+                if only is not None:
+                    items = [i for i in items if only(i)]
+                    if not items:
+                        continue
 
                 vulnerabilities: List[Vulnerability] = []
                 softwares_by_id: Dict[str, Software] = {}
@@ -654,7 +782,7 @@ class CVEReportedRunsConnector:
                 report = self._build_report(chunk_start, chunk_end, start_index, len(vulnerabilities), vuln_ids)
 
                 all_objects: List[Any] = [report, *vulnerabilities, *softwares_by_id.values(), *relationships]
-                self._send_bundle_with_fallback(all_objects)
+                self._send_bundle_with_fallback(all_objects, work_id)
 
                 total_vulns += len(vulnerabilities)
                 total_sw += len(softwares_by_id)
@@ -665,6 +793,10 @@ class CVEReportedRunsConnector:
                     f"Totals this run: vulns={total_vulns}, software={total_sw}, rels={total_rels}"
                 )
 
-        state["last_successful_ts"] = int(end.timestamp())
-        self._save_state(state)
-        self.helper.log_info(f"[CVE] Run complete. Total: vulns={total_vulns}, software={total_sw}, rels={total_rels}. State advanced.")
+        if advance:
+            state["last_successful_ts"] = int(end.timestamp())
+            self._save_state(state)
+        message = (f"Run complete. Total: vulns={total_vulns}, software={total_sw}, rels={total_rels}. "
+                   + ("State advanced." if advance else "Window unchanged."))
+        self.helper.log_info(f"[CVE] {message}")
+        return message

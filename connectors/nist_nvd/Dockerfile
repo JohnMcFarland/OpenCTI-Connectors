@@ -5,10 +5,10 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends libmagic1 && \
     rm -rf /var/lib/apt/lists/*
 
-COPY src /opt/opencti-connector-cve
+COPY requirements.txt /opt/opencti-connector-cve/requirements.txt
+RUN pip3 install --no-cache-dir -r /opt/opencti-connector-cve/requirements.txt
 
-RUN cd /opt/opencti-connector-cve && \
-    pip3 install --no-cache-dir -r requirements.txt
+COPY src /opt/opencti-connector-cve
 
 COPY entrypoint.sh /
 RUN chmod +x /entrypoint.sh
