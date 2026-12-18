@@ -17,11 +17,16 @@ A connector built on this base supplies only its source-specific parts:
 Everything else is shared, so every connector behaves the same way:
 - settings with the same names in every connector (see SETTINGS below);
 - the author Organization, the TLP marking (fail-closed), the vocabulary entry;
-- the freshness gate (microservices/freshness.py) and the cap;
+- the freshness gate (microservices/freshness.py, report.max_age_days;
+  0 or invalid = 7 days) and the cap;
 - the deterministic Report id: uuid5(NAMESPACE_URL, article URL), checked
   before anything is rendered; Reports are created with update=False;
 - the PDF from the shared pdf-renderer, attached with its own TLP marking;
-- a renderer outage stops the run, a refusal (403/422) skips the item;
+- a renderer outage stops the run, a refusal (403/413/422) skips the item
+  and is remembered (in memory and in a file next to the classify queue),
+  so it is not rendered again on every poll;
+- a Report that exists without a PDF (an upload that failed after the
+  Report was written) gets its PDF on the next run;
 - the report type from the shared background classify queue
   (microservices/classify_queue.py); on the first run after a start, items
   already present with the default type are queued once;
@@ -31,16 +36,18 @@ ASCII only. Targets pycti 6.9.x.
 """
 
 import html
+import json
 import os
 import sys
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import yaml
 from pycti import OpenCTIConnectorHelper, get_config_variable
 
 from microservices.classify_queue import ClassifyQueue, ClassifyWorker, can_update
-from microservices.freshness import is_fresh
+from microservices.freshness import is_fresh, parse_max_age_days
 from microservices.make_pdf import (
     ContentUnavailable,
     RendererUnavailable,
@@ -52,6 +59,10 @@ from microservices.make_pdf import (
 MIN_BODY_CHARS = 200            # below this, the PDF uses the summary fallback
 MAX_DESCRIPTION_CHARS = 2000    # Report description limit
 SHORT_NOTE = "Article body not available from source."
+REFUSAL_KEEP_DAYS = 30          # a remembered renderer refusal is retried after this
+REFUSALS_FILE = "render-refusals.json"
+# Lean read for the dedup check: the type (for the requeue) and the file names.
+EXISTING_ATTRIBUTES = "id standard_id report_types importFiles { edges { node { id name } } }"
 
 
 def report_id(url):
@@ -84,6 +95,41 @@ def pdf_body(content_html, text, summary):
     body = (f"<p>{html.escape(summary or '')}</p>"
             f"<p><em>{SHORT_NOTE}</em></p>")
     return body, True
+
+
+def skip_bucket(reason):
+    """
+    Input:  a skip reason string (from skip_reason).
+    Process: sort it by kind: the freshness gate ("undated", "stale ..."),
+             a publisher promotion or sponsored post, a page or lookup
+             error ("unavailable", "failed", "error"), or any other filter.
+    Output: "stale", "promotion", "error" or "filtered".
+    """
+    text = str(reason or "").strip().lower()
+    if text == "undated" or text.startswith("stale"):
+        return "stale"
+    if "promotion" in text or "sponsored" in text:
+        return "promotion"
+    if any(word in text for word in ("unavailable", "failed", "error")):
+        return "error"
+    return "filtered"
+
+
+def has_pdf(report):
+    """
+    Input:  a Report dict from report.read (with importFiles).
+    Process: look for an attached file whose name ends in .pdf. A dict
+             without an importFiles key (a read that did not ask for files)
+             tells nothing about files and counts as holding one, so it is
+             never re-rendered.
+    Output: True when the Report holds a PDF.
+    """
+    if "importFiles" not in report:
+        return True
+    for entry in report.get("importFiles") or []:
+        if str((entry or {}).get("name") or "").lower().endswith(".pdf"):
+            return True
+    return False
 
 
 def load_config(main_file):
@@ -175,6 +221,11 @@ class ReportConnector:
         self.collector_url = (get_config_variable(
             "CRUCIBLE_COLLECTOR_URL", ["report", "collector_url"], config,
             default="") or "").strip()
+        self.max_age_days = parse_max_age_days(get_config_variable(
+            "CONNECTOR_MAX_AGE_DAYS", ["report", "max_age_days"], config, default=7))
+        queue_parent = os.path.dirname(str(self.classify_queue_dir).rstrip("/\\"))
+        self.refusals_path = os.path.join(queue_parent or ".", REFUSALS_FILE)
+        self.refused = self.load_refusals()
 
         self.author_id = None
         self.marking_id = None
@@ -291,8 +342,58 @@ class ReportConnector:
         """
         if not self.item_url(item):
             return "no url"
-        fresh, why = is_fresh(self.item_published(item))
+        fresh, why = is_fresh(self.item_published(item), max_age_days=self.max_age_days)
         return None if fresh else why
+
+    def load_refusals(self):
+        """
+        Input:  none (reads refusals_path when the file exists).
+        Process: load the remembered renderer refusals and drop the ones
+                 older than REFUSAL_KEEP_DAYS; an unreadable file counts as
+                 empty.
+        Output: dict of Report id -> {"url", "at", "reason"}.
+        """
+        try:
+            with open(self.refusals_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        cutoff = datetime.now(timezone.utc) - timedelta(days=REFUSAL_KEEP_DAYS)
+        kept = {}
+        for rid, entry in data.items():
+            try:
+                at = datetime.fromisoformat(str(entry.get("at")))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+            if at >= cutoff:
+                kept[rid] = entry
+        return kept
+
+    def remember_refusal(self, article, reason):
+        """
+        Input:  an Article the renderer refused, and the refusal text.
+        Process: record it in memory; when the folder of refusals_path
+                 exists (the /state volume), also write the file atomically.
+                 The folder is never created and a write error is logged,
+                 never raised.
+        Output: none.
+        """
+        self.refused[report_id(article["url"])] = {
+            "url": article["url"], "reason": str(reason)[:300],
+            "at": datetime.now(timezone.utc).replace(microsecond=0).isoformat()}
+        folder = os.path.dirname(self.refusals_path) or "."
+        if not os.path.isdir(folder):
+            return
+        tmp = self.refusals_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.refused, fh, indent=1, sort_keys=True)
+            os.replace(tmp, self.refusals_path)
+        except OSError as exc:
+            self.log("warning", f"Could not save renderer refusals to {self.refusals_path}: {exc}")
 
     def enqueue(self, article):
         """
@@ -371,10 +472,32 @@ class ReportConnector:
             externalReferences=refs,
             update=False,
         )
-        slug = url.rstrip("/").rsplit("/", 1)[-1] or "report"
-        attach_pdf(self.helper, report["id"], f"{self.FILE_PREFIX}-{slug}.pdf", pdf_bytes, self.marking_id)
+        self.attach(report["id"], article, pdf_bytes)
         self.enqueue(article)
         return report
+
+    def attach(self, internal_id, article, pdf_bytes):
+        """
+        Input:  the Report's id, its Article and the PDF.
+        Process: upload the PDF as <FILE_PREFIX>-<last URL segment>.pdf with
+                 the Report's marking.
+        Output: none.
+        """
+        slug = article["url"].rstrip("/").rsplit("/", 1)[-1] or "report"
+        attach_pdf(self.helper, internal_id, f"{self.FILE_PREFIX}-{slug}.pdf", pdf_bytes, self.marking_id)
+
+    def repair_pdf(self, existing, article, pdf_bytes):
+        """
+        Input:  an existing Report without a PDF (from report.read), its
+                Article and the newly rendered PDF.
+        Process: attach the PDF to that Report (no new Report is created);
+                 when it still has exactly the default type, queue the
+                 classify job the failed write never queued.
+        Output: none.
+        """
+        self.attach(existing["id"], article, pdf_bytes)
+        if (existing.get("report_types") or []) == [self.report_type]:
+            self.enqueue(article)
 
     # ------------------------------------------------------------------ #
     # Runs
@@ -383,18 +506,24 @@ class ReportConnector:
     def process(self):
         """
         Input:  none.
-        Process: fetch; for each item: gate, dedup by Report id (first run:
-                 requeue default-typed ones), render, create. A renderer
-                 outage stops the run; a refusal skips the item; the cap
-                 ends the run.
-        Output: the counts dict (also logged and written to the work item).
+        Process: fetch; for each item: gate (each skip counted in its
+                 bucket), a remembered refusal, dedup by Report id (first
+                 run: requeue default-typed ones; a Report without a PDF
+                 gets its PDF attached), render, create. A renderer outage
+                 stops the run; a refusal skips the item and is remembered;
+                 the cap ends the run.
+        Output: the counts dict (also logged and written to the work item);
+                "skipped" is the total of the stale, promotion, error and
+                filtered buckets.
         """
         items = self.fetch_items()
         if items is None:
             self.log("warning", "Fetch failed; skipping this cycle.")
             return None
         work_id = self.helper.api.work.initiate_work(self.helper.connect_id, f"{self.NAME} poll")
-        counts = {"created": 0, "short": 0, "present": 0, "skipped": 0, "refused": 0, "requeued": 0}
+        counts = {"created": 0, "short": 0, "present": 0, "skipped": 0, "stale": 0, "promotion": 0,
+                  "error": 0, "filtered": 0, "refused": 0, "refused_before": 0, "repaired": 0,
+                  "requeued": 0}
         stopped = ""
         try:
             extra = self.describe_cycle(items)
@@ -403,11 +532,17 @@ class ReportConnector:
                 if self.max_reports and counts["created"] >= self.max_reports:
                     stopped = f" Stopped at CONNECTOR_MAX_REPORTS={self.max_reports}."
                     break
-                if self.skip_reason(item):
+                why = self.skip_reason(item)
+                if why:
                     counts["skipped"] += 1
+                    counts[skip_bucket(why)] += 1
                     continue
-                existing = self.helper.api.report.read(id=report_id(self.item_url(item)))
-                if existing is not None:
+                rid = report_id(self.item_url(item))
+                if rid in self.refused:
+                    counts["refused_before"] += 1
+                    continue
+                existing = self.helper.api.report.read(id=rid, customAttributes=EXISTING_ATTRIBUTES)
+                if existing is not None and has_pdf(existing):
                     counts["present"] += 1
                     counts["requeued"] += int(self.requeue_if_default(existing, item))
                     continue
@@ -420,7 +555,14 @@ class ReportConnector:
                     break
                 except ContentUnavailable as exc:
                     counts["refused"] += 1
+                    self.remember_refusal(article, exc)
                     self.log("warning", f"Skipping {article['url']}: renderer refused ({exc}).")
+                    continue
+                if existing is not None:
+                    self.repair_pdf(existing, article, pdf_bytes)
+                    counts["repaired"] += 1
+                    self.log("info", f"Attached the missing PDF to the Report for {article['url']}")
+                    time.sleep(self.request_delay)
                     continue
                 self.create_report(article, pdf_bytes)
                 counts["created"] += 1
@@ -429,8 +571,14 @@ class ReportConnector:
                                  + (" [summary fallback]" if short else ""))
                 time.sleep(self.request_delay)
             message = (f"Run complete: {counts['created']} created ({counts['short']} from summary), "
-                       f"{counts['present']} already present, {counts['skipped']} stale/undated, "
-                       f"{counts['refused']} refused by renderer"
+                       f"{counts['present']} already present, {counts['stale']} stale/undated, "
+                       + (f"{counts['promotion']} promotion, " if counts["promotion"] else "")
+                       + (f"{counts['error']} page or lookup error, " if counts["error"] else "")
+                       + (f"{counts['filtered']} filtered, " if counts["filtered"] else "")
+                       + f"{counts['refused']} refused by renderer"
+                       + (f", {counts['refused_before']} refused earlier (not retried)"
+                          if counts["refused_before"] else "")
+                       + (f", {counts['repaired']} missing PDF attached" if counts["repaired"] else "")
                        + (f", {counts['requeued']} queued for classification" if counts["requeued"] else "")
                        + "." + stopped)
             self.seed_pending = False

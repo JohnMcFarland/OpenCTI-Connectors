@@ -278,7 +278,8 @@ class RendererUnavailable(Exception):
 
 
 class ContentUnavailable(Exception):
-    """pdf-renderer reached but no usable article (422) or URL blocked (403).
+    """pdf-renderer reached but no usable article (422), URL blocked (403) or
+    the article HTML too large to render (413).
 
     Policy: the connector creates the Report without a PDF and logs it.
     """
@@ -291,8 +292,17 @@ def _renderer_base_url():
 
 
 def _post_render(path, payload, timeout):
-    """POST a JSON render request and return PDF bytes, mapping failures to
-    RendererUnavailable / ContentUnavailable."""
+    """POST a JSON render request and return PDF bytes.
+
+    Input:  path ("/render/url" or "/render/html"), the JSON payload and the
+        render timeout in seconds.
+    Process: POST to the pdf-renderer with a timeout of the render timeout
+        plus 30 seconds. HTTP 403, 413 and 422 are faults of this one
+        article; any other HTTP error, and any network failure, is a
+        renderer outage.
+    Output: PDF bytes.
+    Raises: ContentUnavailable (403, 413, 422), RendererUnavailable (others).
+    """
     import json as _json
     import urllib.error
     import urllib.request
@@ -307,7 +317,7 @@ def _post_render(path, payload, timeout):
             return resp.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read()[:300].decode("utf-8", "ignore")
-        if exc.code in (403, 422):
+        if exc.code in (403, 413, 422):
             raise ContentUnavailable(f"HTTP {exc.code}: {detail}")
         raise RendererUnavailable(f"HTTP {exc.code}: {detail}")
     except Exception as exc:  # URLError, timeout, connection refused
