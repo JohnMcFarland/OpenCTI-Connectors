@@ -1,4 +1,4 @@
-# arXiv OpenCTI connector — GitHub template compose file.
+# arXiv OpenCTI connector - GitHub template compose file.
 # Contains NO credentials, tokens, UUIDs, or instance-specific values.
 # The local docker-compose.override.yml supplies real values and is never
 # committed.
@@ -7,6 +7,9 @@ services:
   arxiv:
     build: .
     container_name: opencti-connector-arxiv
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
     environment:
       # --- OpenCTI platform connection ---
       # OPENCTI_URL is the canonical platform pointer (pycti opencti.url).

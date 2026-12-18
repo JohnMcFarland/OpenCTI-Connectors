@@ -4,6 +4,8 @@ Imports preprints from [arXiv](https://arxiv.org), the open-access preprint serv
 OpenCTI. Each paper becomes one Report with the paper's own PDF attached. By default it reads
 the whole corpus, all subjects, from the earliest record, and then keeps up with new papers.
 
+**Status:** Due for a rebuild; not deployed.
+
 - Source: the arXiv OAI-PMH metadata API (`https://oaipmh.arxiv.org/oai`, `ListRecords`,
   metadata format `arXiv`) and the paper PDFs (`https://arxiv.org/pdf/<id>`). Public, no
   account needed.
@@ -155,8 +157,7 @@ Environment variables override `config.yml` (keys under `arxiv:`).
 
 1. Make the shared `microservices/` folder available at `/microservices` in the container.
    `main.py` imports the classifier client from it and does not start without it. The
-   committed `docker-compose.yml` does not mount it and the image does not copy it, so add a
-   read-only volume `../microservices:/microservices:ro` (see Known limitations).
+   committed `docker-compose.yml` mounts it read-only from `../microservices`.
 2. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`,
    `OPENCTI_TOKEN`, `CONNECTOR_ID` and, if used, `CRUCIBLE_COLLECTOR_URL`.
 3. Decide the scope before the first run: `ARXIV_OAI_SET` and `ARXIV_FROM_DATE`. Check that the
@@ -231,9 +232,6 @@ Environment variables override `config.yml` (keys under `arxiv:`).
 
 ## Known limitations
 
-- The committed compose file and image do not provide `microservices/`, which `main.py`
-  imports unconditionally. Without a volume added in the override, the container fails at
-  start.
 - A paper whose PDF fetch fails is skipped and the cursor moves past it, so it is never
   retried unless the harvest is run again over that date range.
 - When the per-run cap is reached in the middle of a page, the cursor saved is the token of
