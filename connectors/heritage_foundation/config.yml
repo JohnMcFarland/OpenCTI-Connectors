@@ -1,0 +1,30 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'The Heritage Foundation'
+  scope: 'heritage_foundation'
+  log_level: 'info'
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 21600        # seconds between polls (6h; the feed holds about 20 items)
+  request_delay: 2
+  max_reports: 0
+  render_timeout: 120
+  confidence: 50
+  type_default: 'open-source-reporting'
+  tlp: 'TLP:CLEAR'
+  author_name: 'The Heritage Foundation'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+heritage_foundation:
+  base_url: 'https://www.heritage.org'
+  feed_url: ''                # empty = {base_url}/rss
+  topics: 'immigration,border-security'   # URL topic segments kept; "off" = no topic rule
+  title_scope: 'immigra|migrant|migration|asylum|refugee|deport|\bborder\b|\bvisas?\b|green card|naturaliz|illegal alien|\bICE\b|\bCBP\b|sanctuary|amnesty'
+  promo_exclude: '/(events?|video|podcasts?|heritage-explains|press)/|\bpodcast\b|\bwebinar\b|\bregister (now|today)\b|\binternships?\b|\bnow hiring\b|\bdonate\b|\bjoin us\b'
+  user_agent: 'OpenCTI-Connector/1.0 (article import; +https://github.com/OpenCTI-Platform/connectors)'
