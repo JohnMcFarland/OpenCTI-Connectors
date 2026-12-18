@@ -13,8 +13,9 @@ Report.
 - Output: Infrastructure, IPv4-Addr and IPv6-Addr observables, `related-to` relationships,
   Notes, and one Report per day.
 
-This folder holds only `connector.py`, a `Dockerfile` and `requirements.txt`. There is no
-`docker-compose.yml`, no `config.yml` and no tests. The design and scope documents that the
+This folder holds `connector.py`, a `Dockerfile`, `requirements.txt`, a template
+`docker-compose.yml`, a `config.yml` listing the defaults (for reference; the connector reads
+environment variables only) and `test_connector.py`. The design and scope documents that the
 code refers to are not in the folder.
 
 ## Expected utility
@@ -47,7 +48,8 @@ code refers to are not in the folder.
 
 ## What it does
 
-On every run the connector:
+On every run the connector opens a work item in OpenCTI, sends every bundle of the run under
+it, and closes it at the end (in error when the run fails). Within the run it:
 
 1. Streams the anonymizers feed (`last_observed` window, JSONL, newest first) and applies the
    category, provider and country filters.
@@ -57,10 +59,11 @@ On every run the connector:
 4. Finds today's Report (`Synthient Proxy Feed -- YYYY-MM-DD`) by name, or creates it, then sends
    it again with every object of this run in `object_refs`.
 5. If the blacklist is enabled, waits 10 seconds for the platform to process the bundles, then
-   fetches the blacklist, groups CIDRs by provider and creates one Note per provider attached
+   fetches the blacklist, groups CIDRs by provider and writes one Note per provider attached
    to its Infrastructure (creating the Infrastructure first if the provider was not in this
-   run).
-6. Writes a summary to the state file, then sleeps `SYNTHIENT_INTERVAL` seconds.
+   run). A provider's Note is found by its title and author and updated in place, so each
+   provider keeps one Note. Each Note is also added to the day's Report.
+6. Sleeps `SYNTHIENT_INTERVAL` seconds.
 
 ## What it creates in OpenCTI
 
@@ -69,20 +72,20 @@ On every run the connector:
 | Infrastructure | `<PROVIDER> Proxy Infrastructure`, type `anonymization`, description with the category and provider |
 | IPv4-Addr / IPv6-Addr | The IP. Score 50. Description: category, provider, country, last observed. |
 | Relationship | IP `related-to` Infrastructure, with a description of the sighting |
-| Note | "Synthient Blacklist CIDRs -- <PROVIDER>", type `analysis`, listing the provider's CIDR ranges, attached to its Infrastructure |
+| Note | "Synthient Blacklist CIDRs -- <PROVIDER>", type `analysis`, listing the provider's CIDR ranges, attached to its Infrastructure and to the day's Report; one per provider, updated each run |
 | Report | `Synthient Proxy Feed -- YYYY-MM-DD`, published at midnight UTC, with run counts and filters in the description and an external reference to the feed URL |
 | Identity | Organization "Synthient", author of everything |
 | Marking | `SYNTHIENT_TLP` (default TLP:AMBER+STRICT) on every object |
 | Confidence | `SYNTHIENT_CONFIDENCE` (default 90) on the Infrastructure, relationships, Notes and Report |
 
-The Report type is `threat-report`, or the classifier's answer when `CRUCIBLE_COLLECTOR_URL`
-is set.
+The Report type is `SYNTHIENT_REPORT_TYPE` (default `observable-feed`), or the classifier's
+answer when `CRUCIBLE_COLLECTOR_URL` is set.
 
 ## Errors and retries
 
 | Situation | What happens |
 |---|---|
-| Anonymizers feed unreachable or HTTP error | The run fails and is logged; the next run is one interval later. |
+| Anonymizers feed unreachable or HTTP error | The run fails and is logged, and its work item is closed in error; the next run is one interval later. |
 | Malformed JSONL line | Skipped (debug log). |
 | Blacklist fetch fails | Logged; the run still completes without Notes. |
 | Infrastructure not yet visible for a Note (worker still busy) | Retried 6 times, 5 seconds apart; then that provider's Note is skipped. |
@@ -111,25 +114,24 @@ Read from environment variables only.
 | `SYNTHIENT_TLP` | `TLP:AMBER+STRICT` | Marking on every object |
 | `SYNTHIENT_CONFIDENCE` | `90` | |
 | `SYNTHIENT_INTERVAL` | `86400` | Seconds between runs |
-| `SYNTHIENT_STATE_FILE` | `/var/lib/synthient/state.json` | Run summary file (written, never read) |
-| `CRUCIBLE_COLLECTOR_URL` | empty | Base URL of a report-type classifier service; empty = `threat-report` |
+| `SYNTHIENT_REPORT_TYPE` | `observable-feed` | Report type of the daily feed Report |
+| `CRUCIBLE_COLLECTOR_URL` | empty | Base URL of a report-type classifier service; empty = `SYNTHIENT_REPORT_TYPE` |
 | `CRUCIBLE_CLASSIFY_TIMEOUT` | `30` | Seconds per classifier call |
 
 ## Deploying
 
-1. Write a compose service for it (none is provided): build from this folder, set the
-   variables above in an override file that is never committed, and mount the shared
+1. Use the template `docker-compose.yml`: it builds from this folder and mounts the shared
    `microservices/` package read-only at `/microservices`. `connector.py` imports
    `microservices.classify_report` from the folder above `/app`, so it stops at start without
-   that mount.
-2. Optionally mount a volume at `/var/lib/synthient` to keep the run summary.
-3. For a first test, set `SYNTHIENT_FEED_MAX_IPS=100` and check the results, then raise it.
+   that mount. Set the credentials and instance values in a `docker-compose.override.yml`
+   that is never committed.
+2. For a first test, set `SYNTHIENT_FEED_MAX_IPS=100` and check the results, then raise it.
 
 ## Expected volume
 
 - **Each run:** at most `SYNTHIENT_FEED_MAX_IPS` IPs (5,000 by default), so about 10,000
   observables and relationships plus one Infrastructure per provider, in bundles of 1,000.
-- **Blacklist:** one Note per provider in the blacklist, every run.
+- **Blacklist:** one Note per provider in the blacklist, created once and updated each run.
 - **Runs:** one immediately at start, then every 24 hours.
 
 ## Analyst checks
@@ -137,7 +139,7 @@ Read from environment variables only.
 ### It runs
 
 1. **Registered.** Data > Ingestion > Connectors > Synthient Feed.
-   - *Expect:* active.
+   - *Expect:* active, with one completed work per run.
 2. **Log.** Read the container log.
    - *Expect:* "Anonymizers complete -- IPs: N | providers: M | filtered: K | cap_reached: ...",
      "Sent Report bundle with N object_refs", "Blacklist parsed -- N CIDRs across M providers"
@@ -146,8 +148,9 @@ Read from environment variables only.
 ### The data is right
 
 3. **Today's Report.** Search Reports for `Synthient Proxy Feed -- <today's UTC date>`.
-   - *Expect:* one Report, author Synthient, TLP:AMBER+STRICT, holding Infrastructure, IP
-     observables and relationships; the description shows the counts and filters.
+   - *Expect:* one Report, author Synthient, TLP:AMBER+STRICT, type `observable-feed`,
+     holding Infrastructure, IP observables, relationships and the CIDR Notes; the
+     description shows the counts and filters.
 4. **Spot-check an IP.** Open an IP from the Report.
    - *Expect:* score 50, a description naming the category, provider and country, and a
      `related-to` link to `<PROVIDER> Proxy Infrastructure`.
@@ -162,7 +165,7 @@ Read from environment variables only.
 7. **Same day, one Report.** Restart the container on the same UTC day.
    - *Expect:* still one Report for the day.
 8. **Notes.** Count the CIDR Notes on one Infrastructure after several runs.
-   - *Expect:* see Known limitations; Notes are not deduplicated.
+   - *Expect:* one Note per provider, its "Last updated" line showing the latest run.
 
 ### What failure looks like
 
@@ -176,21 +179,23 @@ Read from environment variables only.
 
 ## Known limitations
 
-- The folder is incomplete for deployment: no compose file, no config file, no tests, and the
-  design and scope documents named in the code are missing.
-- No work items are opened; bundles are sent without a work id, so runs do not show as works
-  in the connector view.
-- CIDR Notes are created on every run with no duplicate check, so Notes accumulate on each
-  Infrastructure over time.
-- The CIDR Notes are not added to the day's Report.
+- The design and scope documents named in the code are missing.
+- CIDR Notes written before Notes were updated in place are not removed; a provider may still
+  carry older duplicate Notes from those runs.
+- The Note and Report-link calls are direct API calls, not part of the run's work item.
 - Only the newest `SYNTHIENT_FEED_MAX_IPS` IPs are imported each run; the rest of the window
   is dropped.
-- The Report type defaults to `threat-report`, not a feed type, so the daily feed Report is not
-  separable from analyst reporting by type.
-- When today's Report already exists, its report type is not updated.
-- The state file is written but never read, and is lost on restart unless a volume is mounted.
+- When today's Report already exists, its report type is not updated; Reports of days before
+  the `observable-feed` default keep `threat-report`.
 - No ASN data and no Location relationships; the country is in the description only.
 
 ## Tests
 
-There are no tests for this connector.
+`test_connector.py` holds offline unit tests (OpenCTI and HTTP mocked): the report type
+default and setting, Note update-in-place and creation, Notes linked to the Infrastructure and
+the day's Report, the work item closed on success and in error, and bundles sent under the
+run's work id.
+
+```
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider test_connector.py
+```

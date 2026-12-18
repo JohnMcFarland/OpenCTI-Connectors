@@ -1,0 +1,36 @@
+# Synthient Feed OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+services:
+  synthient-feed:
+    build: .
+    container_name: opencti-connector-synthient-feed
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required:
+      # connector.py imports microservices.classify_report from the parent of /app.
+      - ../microservices:/microservices:ro
+    environment:
+      # --- OpenCTI platform connection ---
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
+      # --- Connector identity ---
+      - CONNECTOR_ID=                           # generate once: uuidgen
+      - CONNECTOR_NAME=Synthient Feed
+      - CONNECTOR_SCOPE=IPv4-Addr,IPv6-Addr
+      - CONNECTOR_LOG_LEVEL=info
+      # --- Synthient feed ---
+      - SYNTHIENT_API_KEY=                      # Synthient API key with feed access
+      - SYNTHIENT_FEED_LAST_OBSERVED=7D         # window passed to the API: 24H, 7D, 1M
+      - SYNTHIENT_FEED_CATEGORIES=              # comma-separated; empty = all
+      - SYNTHIENT_FEED_PROVIDERS=               # comma-separated; empty = all
+      - SYNTHIENT_FEED_COUNTRY_CODES=           # comma-separated; empty = all
+      - SYNTHIENT_FEED_MAX_IPS=5000             # IPs per run; 100 for a first test
+      - SYNTHIENT_INCLUDE_BLACKLIST=true        # CIDR Notes per provider
+      # --- OpenCTI metadata ---
+      - SYNTHIENT_TLP=TLP:AMBER+STRICT          # marking must exist on the platform
+      - SYNTHIENT_CONFIDENCE=90
+      - SYNTHIENT_REPORT_TYPE=observable-feed   # type of the daily feed Report
+      - SYNTHIENT_INTERVAL=86400                # seconds between runs
+      - CRUCIBLE_COLLECTOR_URL=                 # classifier service; blank = SYNTHIENT_REPORT_TYPE
+      - CRUCIBLE_CLASSIFY_TIMEOUT=30
+    restart: always

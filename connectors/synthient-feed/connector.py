@@ -95,9 +95,15 @@ class SynthientFeedConnector:
 
         # ── Connector behaviour ──────────────────────────────────────────
         self.interval: int = int(os.environ.get("SYNTHIENT_INTERVAL", "86400"))
-        self.state_file: str = os.environ.get(
-            "SYNTHIENT_STATE_FILE", "/var/lib/synthient/state.json"
+        # Report type of the daily feed Report; a feed type by default so the
+        # Report is separable from analyst reporting.
+        self.report_type: str = (
+            os.environ.get("SYNTHIENT_REPORT_TYPE", "observable-feed").strip()
+            or "observable-feed"
         )
+
+        # Work id of the run in progress; None between runs.
+        self.work_id: str | None = None
 
         # ── Resolved at startup ──────────────────────────────────────────
         # createdBy parameters require internal OpenCTI UUIDs (not STIX IDs).
@@ -158,12 +164,17 @@ class SynthientFeedConnector:
         return marking["id"], marking["standard_id"]
 
     def _send_chunks(self, objects: list) -> None:
-        """Send a list of STIX objects in bundles of CHUNK_SIZE."""
+        """
+        Input:  objects -- list of stix2 objects.
+        Process: splits the list into bundles of CHUNK_SIZE and sends each one
+                 under the work of the current run (self.work_id).
+        Output: None.
+        """
         total_chunks = -(-len(objects) // CHUNK_SIZE)  # ceiling division
         for i in range(0, len(objects), CHUNK_SIZE):
             chunk = objects[i : i + CHUNK_SIZE]
             bundle = stix2.Bundle(objects=chunk, allow_custom=True)
-            self.helper.send_stix2_bundle(bundle.serialize())
+            self.helper.send_stix2_bundle(bundle.serialize(), work_id=self.work_id)
             self.helper.log_debug(
                 f"Bundle chunk {i // CHUNK_SIZE + 1}/{total_chunks} sent "
                 f"({len(chunk)} objects)"
@@ -190,10 +201,44 @@ class SynthientFeedConnector:
         )
         return None
 
-    def _save_state(self, state: dict) -> None:
-        os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
-        with open(self.state_file, "w") as f:
-            json.dump(state, f, indent=2)
+    def _upsert_cidr_note(self, provider: str, content: str) -> str | None:
+        """
+        Input:  provider -- provider name (upper case).
+                content  -- full Note text for this run.
+        Process: looks up the provider's CIDR Note by its abstract
+                 ("Synthient Blacklist CIDRs -- <PROVIDER>") and author. When
+                 one exists its content is replaced with this run's text;
+                 otherwise a new Note is created. One Note per provider is
+                 kept across runs.
+        Output: the internal id of the Note, or None when neither read nor
+                create returned one.
+        """
+        abstract = f"Synthient Blacklist CIDRs -- {provider}"
+        existing = self.helper.api.note.read(
+            filters={
+                "mode": "and",
+                "filters": [
+                    {"key": "attribute_abstract", "values": [abstract]},
+                    {"key": "createdBy", "values": [self.author_id]},
+                ],
+                "filterGroups": [],
+            }
+        )
+        if existing:
+            self.helper.api.stix_domain_object.update_field(
+                id=existing["id"],
+                input={"key": "content", "value": content},
+            )
+            return existing["id"]
+        note = self.helper.api.note.create(
+            attribute_abstract=abstract,
+            content=content,
+            note_types=["analysis"],
+            confidence=self.confidence,
+            createdBy=self.author_id,
+            objectMarking=[self.tlp_id],
+        )
+        return note["id"] if note else None
 
     # ────────────────────────────────────────────────────────────────────
     # STIX object factories
@@ -436,10 +481,19 @@ class SynthientFeedConnector:
         self,
         provider_infra_map: dict[str, stix2.Infrastructure],
         run_date_str: str,
+        report_id: str | None = None,
     ) -> None:
         """
         Fetch the blacklist endpoint (CSV) and attach CIDR Notes to each
         provider's Infrastructure entity.
+
+        Input:  provider_infra_map -- {provider: stix2.Infrastructure} of this run.
+                run_date_str       -- run date, YYYY-MM-DD.
+                report_id          -- internal id of the day's Report, or None.
+        Process: one Note per provider, updated in place on later runs
+                 (_upsert_cidr_note), linked to the provider's Infrastructure
+                 and added to the day's Report.
+        Output: None.
 
         CIDRs are not representable as IPv4-Addr observables in OpenCTI
         (no native subnet/CIDR observable type). They are stored as Notes
@@ -515,20 +569,20 @@ class SynthientFeedConnector:
             )
 
             try:
-                note = self.helper.api.note.create(
-                    attribute_abstract=f"Synthient Blacklist CIDRs -- {provider}",
-                    content=note_content,
-                    note_types=["analysis"],
-                    confidence=self.confidence,
-                    createdBy=self.author_id,
-                    objectMarking=[self.tlp_id],
-                )
+                note_id = self._upsert_cidr_note(provider, note_content)
+                if not note_id:
+                    raise ValueError("no Note id returned")
                 self.helper.api.note.add_stix_object_or_stix_relationship(
-                    id=note["id"],
+                    id=note_id,
                     stixObjectOrStixRelationshipId=internal_id,
                 )
+                if report_id:
+                    self.helper.api.report.add_stix_object_or_stix_relationship(
+                        id=report_id,
+                        stixObjectOrStixRelationshipId=note_id,
+                    )
                 self.helper.log_debug(
-                    f"CIDR note created for {provider} ({len(cidrs)} ranges)"
+                    f"CIDR note written for {provider} ({len(cidrs)} ranges)"
                 )
             except Exception as e:
                 self.helper.log_warning(
@@ -561,7 +615,10 @@ class SynthientFeedConnector:
         skips creation. The object_refs bundle is still sent to add any new
         objects from this run.
 
-        Returns the internal OpenCTI UUID of the Report.
+        Input:  run_date_str, run_ts, all_stix_ids, stats of this run.
+        Process: as above; the report type is the classifier's answer, or
+                 SYNTHIENT_REPORT_TYPE (default observable-feed).
+        Output: the internal OpenCTI UUID of the Report.
         """
         report_name = f"Synthient Proxy Feed -- {run_date_str}"
 
@@ -596,7 +653,7 @@ class SynthientFeedConnector:
             title=report_name, description=description or "",
             content="", source="Synthient",
             source_url=ext_ref.get("url", ""),
-            default_types=["threat-report"],
+            default_types=[self.report_type],
         )
 
         # ── Dedup: check for existing Report ─────────────────────────
@@ -662,7 +719,7 @@ class SynthientFeedConnector:
                 },
             )
             bundle = stix2.Bundle(objects=[stix_report], allow_custom=True)
-            self.helper.send_stix2_bundle(bundle.serialize())
+            self.helper.send_stix2_bundle(bundle.serialize(), work_id=self.work_id)
             self.helper.log_info(
                 f"Sent Report bundle with {len(all_stix_ids)} object_refs"
             )
@@ -673,7 +730,46 @@ class SynthientFeedConnector:
     # Main process
     # ────────────────────────────────────────────────────────────────────
 
+    def _run_with_work(self) -> None:
+        """
+        Input:  none.
+        Process: opens an OpenCTI work item for the run, runs _process with
+                 every bundle sent under that work, then closes the work:
+                 processed on success, in error when the run raises. The
+                 exception is re-raised for the run loop to log.
+        Output: None.
+        """
+        friendly_name = (
+            "Synthient Feed run @ "
+            + datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        )
+        self.work_id = self.helper.api.work.initiate_work(
+            self.helper.connect_id, friendly_name
+        )
+        try:
+            self._process()
+        except Exception as e:
+            if self.work_id:
+                self.helper.api.work.to_processed(
+                    self.work_id, f"Run failed: {e}", in_error=True
+                )
+            raise
+        else:
+            if self.work_id:
+                self.helper.api.work.to_processed(
+                    self.work_id, "Synthient Feed run complete"
+                )
+        finally:
+            self.work_id = None
+
     def _process(self) -> None:
+        """
+        Input:  none (settings from the environment).
+        Process: streams the anonymizers feed, sends the content bundles,
+                 creates or reuses the day's Report and, when enabled, writes
+                 the blacklist CIDR Notes and adds them to that Report.
+        Output: None. Raises on a feed or platform failure.
+        """
         run_ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         run_date = run_ts[:10]
         self.helper.log_info(f"{'='*60}")
@@ -712,20 +808,7 @@ class SynthientFeedConnector:
                     f"content bundles before blacklist Note creation..."
                 )
                 time.sleep(BLACKLIST_WORKER_WAIT)
-            self._run_blacklist(provider_infra_map, run_date)
-
-        # 5. Persist state
-        self._save_state(
-            {
-                "last_run_timestamp": run_ts,
-                "last_run_date": run_date,
-                "last_run_ip_count": stats["ip_count"],
-                "last_run_cap_reached": stats["cap_reached"],
-                "last_run_provider_count": stats["provider_count"],
-                "last_run_filtered_count": stats["filtered_count"],
-                "report_id": report_id,
-            }
-        )
+            self._run_blacklist(provider_infra_map, run_date, report_id)
 
         self.helper.log_info(f"{'='*60}")
         self.helper.log_info(
@@ -742,6 +825,12 @@ class SynthientFeedConnector:
     # ────────────────────────────────────────────────────────────────────
 
     def start(self) -> None:
+        """
+        Input:  none.
+        Process: resolves the author and marking once, then runs
+                 _run_with_work every SYNTHIENT_INTERVAL seconds.
+        Output: None; runs until stopped.
+        """
         self.helper.log_info("Synthient Feed connector initialising...")
 
         # Resolve author organization and TLP marking once at startup.
@@ -758,7 +847,7 @@ class SynthientFeedConnector:
 
         while True:
             try:
-                self._process()
+                self._run_with_work()
             except KeyboardInterrupt:
                 self.helper.log_info("Connector stopped.")
                 sys.exit(0)

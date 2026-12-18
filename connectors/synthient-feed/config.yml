@@ -1,0 +1,26 @@
+# Defaults of the Synthient Feed connector, for reference.
+# The connector reads environment variables only; this file is not loaded.
+# The values below are the defaults used when a variable is not set. Real
+# credentials and instance values come from docker-compose.override.yml,
+# which is never committed.
+opencti:
+  url: ''                         # OPENCTI_URL (required)
+  token: ''                       # OPENCTI_TOKEN (required)
+connector:
+  id: ''                          # CONNECTOR_ID (required)
+  type: 'EXTERNAL_IMPORT'
+  name: 'Synthient Feed'          # CONNECTOR_NAME
+  scope: 'IPv4-Addr,IPv6-Addr'    # CONNECTOR_SCOPE
+  log_level: 'info'               # CONNECTOR_LOG_LEVEL
+synthient:
+  api_key: ''                     # SYNTHIENT_API_KEY (required)
+  feed_last_observed: '7D'        # SYNTHIENT_FEED_LAST_OBSERVED
+  feed_categories: ''             # SYNTHIENT_FEED_CATEGORIES
+  feed_providers: ''              # SYNTHIENT_FEED_PROVIDERS
+  feed_country_codes: ''          # SYNTHIENT_FEED_COUNTRY_CODES
+  feed_max_ips: 5000              # SYNTHIENT_FEED_MAX_IPS
+  include_blacklist: true         # SYNTHIENT_INCLUDE_BLACKLIST
+  tlp: 'TLP:AMBER+STRICT'         # SYNTHIENT_TLP
+  confidence: 90                  # SYNTHIENT_CONFIDENCE
+  report_type: 'observable-feed'  # SYNTHIENT_REPORT_TYPE
+  interval: 86400                 # SYNTHIENT_INTERVAL
