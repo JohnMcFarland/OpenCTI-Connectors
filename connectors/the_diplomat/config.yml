@@ -1,5 +1,5 @@
 # Structure-documenting defaults only. Real platform credentials and instance
-# values are supplied by docker-compose.override.yml (env vars), which is never
+# values come from docker-compose.override.yml (env vars), which is never
 # committed. Environment variables take precedence over anything set here.
 opencti:
   url: ''
@@ -10,15 +10,18 @@ connector:
   name: 'The Diplomat'
   scope: 'the_diplomat'
   log_level: 'info'
-the_diplomat:
-  base_url: 'https://thediplomat.com'
-  poll_interval: 86400        # seconds between enumeration runs (24h)
-  request_delay: 3            # seconds between Playwright navigations (courteous)
-  max_reports: 0              # 0 = unlimited; set to 3 for a bounded test
-  render_retries: 3
-  pdf_render_timeout: 120       # seconds; wall-clock limit on a single PDF render
-  playwright_nav_timeout: 60000  # ms; Cloudflare challenge may need time
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 86400
+  request_delay: 3
+  max_reports: 0
+  render_timeout: 120
   confidence: 50
-  report_type: 'open-source-reporting'
+  type_default: 'open-source-reporting'
   tlp: 'TLP:CLEAR'
   author_name: 'The Diplomat'
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+the_diplomat:
+  base_url: 'https://thediplomat.com'
+  max_feed_pages: 5
+  promo_exclude: '\bthe diplomat(''?s)? (magazine|is hiring|podcast)\b|\bdiplomat risk intelligence\b|\bwebinar\b|\bregister (now|today)\b|\bsubscri(be|ption) (now|today|sale|offer)\b|\b(black friday|cyber monday|holiday) (sale|deal|offer)'
