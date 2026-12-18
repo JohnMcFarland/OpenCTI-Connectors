@@ -1,66 +1,27 @@
 """
 Defense One OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests articles from
-https://www.defenseone.com as container-only OpenCTI Reports, one per
-article, with two PDFs attached per Report:
+External-import connector that ingests articles from https://www.defenseone.com
+(US defense and national security news) as OpenCTI Reports, one per feed item,
+each with a PDF of the article attached.
 
-  1. RSS Content PDF (variant "rss-content") -- rendered from the RSS
-     content:encoded payload via WeasyPrint. This is the full article text
-     as the RSS feed delivers it: clean, structured, no extra network fetch.
-  2. Live HTML PDF (variant "live-html") -- fetched from the article URL
-     with requests, article body extracted from the .content-body container
-     with BeautifulSoup, cruft stripped, rendered via WeasyPrint. This
-     captures the page as a reader sees it and serves as the
-     auditor/processor reference.
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-Collection model (RSS feed + graph-dedup re-walk)
--------------------------------------------------
-Defense One is a US defense/national security journalism site published by
-Government Media Group (Atlantic Media). The RSS feed at /rss/all/ is
-RSS 2.0 with content:encoded providing the full article text. The feed
-returns the ~21 most recent articles in newest-first order with no
-pagination support.
+- Source: the RSS feed (DEFENSE_ONE_RSS_URL, default /rss/all/), about 23 items,
+  newest first, no pagination.
+- Feed repair: the publisher escapes the CDATA wrapper of content:encoded
+  ("&lt;![CDATA[...]]&gt;"), which makes a feed parser drop the whole article.
+  The wrapper is removed before parsing, so the full article text is read from
+  the feed and the article page is not loaded.
+- PDF: the article HTML from the feed, sent to the shared pdf-renderer. When a
+  feed item holds under MIN_BODY_CHARS of text, the renderer loads the live
+  article page instead.
+- Skipped: sponsored content and the publisher's own event posts, by URL path
+  and by a title/slug regex (DEFENSE_ONE_PROMO_EXCLUDE).
 
-Because the feed is newest-first and non-paginated, there is no stable
-positional cursor. Instead the connector re-walks the entire feed on each
-poll cycle and relies on graph deduplication: before processing each item,
-it checks report.read(id) against a deterministic STIX id derived from the
-article URL (uuid5). If the Report already exists, the item is skipped.
-If all items in the feed are already known, the run finishes immediately.
-
-Deduplication and crash-safety
-------------------------------
-Dedup keys on a deterministic Report STIX id derived from the article URL
-(uuid5 over the URL). Before rendering, the connector checks report.read(id)
-and skips if the Report already exists. For a new article it creates the
-External Reference (upsert-safe), then the Report (with the deterministic
-stix_id), then attaches the PDFs. Because the existence check keys on the
-Report id (not on the External Reference), every sub-write is idempotent
-a crash after report.create but before the add_file calls will leave the
-Report permanently orphaned without its PDF attachments.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain
-Objects, no Observables, no Relationships, no Labels. Named-entity / IOC
-extraction is a separate, out-of-scope downstream phase. Keeping this
-connector container-only makes it purely additive and prevents it from
-acting as a graph-contamination vector.
-
-Key decisions
--------------
-- Container type: Report (external intelligence). Never Incident Response.
-- TLP: CLEAR (free, publicly published source).
-- Author: the single "Defense One" Organization identity.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: 50 (Medium band: editorial secondary analysis).
-- No content filtering: all site categories are substantive editorial content.
-- Crawl-delay: 1 second (per robots.txt).
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
 import html as html_mod
@@ -68,542 +29,297 @@ import os
 import re
 import sys
 import time
-import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import feedparser
 import requests
-import yaml
 from bs4 import BeautifulSoup
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
+from microservices.report_connector import (  # noqa: E402
+    MAX_DESCRIPTION_CHARS,
+    MIN_BODY_CHARS,
+    Article,
+    ReportConnector,
+)
 
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
+# User-Agent for the feed request.
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-LIVE_CONTENT_SELECTORS = [
-    ".content-body",
-    ".wysiwyg-article",
-]
+# The publisher's CDATA wrapper when its angle brackets are entity-escaped.
+ESCAPED_CDATA_RE = re.compile(rb"&lt;!\[CDATA\[(.*?)\]\]&gt;", re.DOTALL)
 
+# Article container and page furniture on the live page (thin-feed fallback).
+LIVE_SELECTORS = [".content-body", ".wysiwyg-article"]
 STRIP_SELECTORS = [
     ".ad-container", ".comments-area", ".related-stories",
     ".newsletter-module", ".social-share", "nav", "footer",
     "iframe", "script", "style",
 ]
+# Extra blocks removed from the feed body: empty video embeds.
+FEED_STRIP_SELECTORS = STRIP_SELECTORS + [".embed-wrapper"]
 
-PDF_VARIANT_RSS_CONTENT = "rss-content"
-PDF_VARIANT_LIVE_HTML = "live-html"
+# First URL path segments that are never editorial articles.
+SKIP_SECTIONS = frozenset({"sponsors", "sponsor-content", "sponsored", "events", "event"})
 
-MAX_CONTENT_BYTES = 2 * 1024 * 1024  # 2 MB
-MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
+# Default promotion rule, matched case-insensitively against the title and the
+# URL slug with hyphens read as spaces. Override with DEFENSE_ONE_PROMO_EXCLUDE;
+# "off" turns the rule off (an empty value falls back to the config.yml default).
+DEFAULT_PROMO_EXCLUDE = (
+    r"\bsponsor(ed)? content\b|\bsponsored by\b|\bwebinar\b|"
+    r"\bregister (now|today)\b|\bsubscribe (now|today)\b"
+)
+
+# Length of the article opening used when the feed item has no summary.
+LEAD_CHARS = 500
 
 
 def _strip_html(value):
+    """
+    Input:  a string that may contain tags and entities (or None).
+    Process: remove tags, decode entities, collapse whitespace.
+    Output: plain text.
+    """
     if not value:
         return ""
-    return html_mod.unescape(re.sub(r"<[^>]+>", "", value)).strip()
+    no_tags = re.sub(r"<[^>]+>", " ", value)
+    return re.sub(r"\s+", " ", html_mod.unescape(no_tags)).strip()
 
 
-class DefenseOneConnector:
-    """External-import connector that mirrors Defense One articles into Reports."""
+def _lead(text, limit=LEAD_CHARS):
+    """
+    Input:  plain article text; a character limit.
+    Process: cut at the last word boundary before the limit.
+    Output: the opening of the text, with "..." when it was cut.
+    """
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "..."
 
-    def __init__(self):
-        config_file_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )
-        config = {}
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
 
-        self.helper = OpenCTIConnectorHelper(config)
+def repair_feed(raw):
+    """
+    Input:  feed bytes.
+    Process: remove every entity-escaped CDATA wrapper, keeping its content.
+    Output: feed bytes a parser can read in full.
+    """
+    return ESCAPED_CDATA_RE.sub(lambda m: m.group(1), raw or b"")
 
+
+def clean_body(content_html):
+    """
+    Input:  article HTML from the feed.
+    Process: remove the FEED_STRIP_SELECTORS blocks.
+    Output: cleaned HTML fragment ("" for an empty input).
+    """
+    if not content_html:
+        return ""
+    soup = BeautifulSoup(content_html, "lxml")
+    for sel in FEED_STRIP_SELECTORS:
+        for el in soup.select(sel):
+            el.decompose()
+    body = soup.body
+    return body.decode_contents().strip() if body is not None else str(soup).strip()
+
+
+def _entry_content(entry):
+    """
+    Input:  a feedparser entry.
+    Process: take the first content:encoded value.
+    Output: HTML string ("" when the item has none).
+    """
+    for block in entry.get("content") or []:
+        if block.get("value"):
+            return block["value"]
+    return ""
+
+
+def _entry_categories(entry):
+    """Input: a feedparser entry. Process: collect category terms. Output: list of terms."""
+    return [t["term"].strip() for t in entry.get("tags") or [] if (t.get("term") or "").strip()]
+
+
+def _published_iso(entry):
+    """
+    Input:  a feedparser entry.
+    Process: the parsed published date (UTC); a year before 2000 is no date.
+    Output: ISO 8601 string with +00:00, or None.
+    """
+    parsed = entry.get("published_parsed")
+    if not parsed:
+        return None
+    try:
+        dt = datetime(*parsed[:6], tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00") if dt.year >= 2000 else None
+
+
+def build_description(author, categories, summary, text):
+    """
+    Input:  author, category terms, feed summary and article text.
+    Process: "By <author>.", then the summary (the article opening when the
+             feed has none), then "[<categories>]".
+    Output: description string, at most MAX_DESCRIPTION_CHARS.
+    """
+    parts = []
+    if author:
+        parts.append(f"By {author}.")
+    body = summary or _lead(text)
+    if body:
+        parts.append(body)
+    if categories:
+        parts.append(f"[{', '.join(categories)}]")
+    return " ".join(parts)[:MAX_DESCRIPTION_CHARS]
+
+
+class DefenseOneConnector(ReportConnector):
+    """Mirrors Defense One feed items into Reports (source parts only)."""
+
+    NAME = "Defense One"
+    AUTHOR_DESCRIPTION = ("US defense and national security news outlet "
+                          "(Government Media Group). Source organization "
+                          "for ingested reports.")
+    FILE_PREFIX = "defense-one"
+    RENDER_MODE = "html"
+    REFERENCE_DESCRIPTION = "Source article on defenseone.com"
+    MAIN_FILE = __file__
+
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings (fail-closed on a bad promotion
+                 regex); prepare the HTTP session.
+        Output: None.
+        """
         self.base_url = get_config_variable(
-            "DEFENSE_ONE_BASE_URL",
-            ["defense_one", "base_url"], config,
-            default="https://www.defenseone.com",
-        ).rstrip("/")
+            "DEFENSE_ONE_BASE_URL", ["defense_one", "base_url"], config,
+            default="https://www.defenseone.com").rstrip("/")
         self.rss_url = get_config_variable(
-            "DEFENSE_ONE_RSS_URL",
-            ["defense_one", "rss_url"], config,
-            default=f"{self.base_url}/rss/all/",
-        )
-
-        self.poll_interval = get_config_variable(
-            "DEFENSE_ONE_POLL_INTERVAL",
-            ["defense_one", "poll_interval"], config,
-            isNumber=True, default=86400,
-        )
-
-        self.request_delay = get_config_variable(
-            "DEFENSE_ONE_REQUEST_DELAY",
-            ["defense_one", "request_delay"], config,
-            isNumber=True, default=1,
-        )
-
-        self.max_reports = get_config_variable(
-            "DEFENSE_ONE_MAX_REPORTS",
-            ["defense_one", "max_reports"], config,
-            isNumber=True, default=0,
-        )
-
-        self.render_retries = get_config_variable(
-            "DEFENSE_ONE_RENDER_RETRIES",
-            ["defense_one", "render_retries"], config,
-            isNumber=True, default=3,
-        )
-
-        self.pdf_render_timeout = get_config_variable(
-            "DEFENSE_ONE_PDF_RENDER_TIMEOUT",
-            ["defense_one", "pdf_render_timeout"],
-            config,
-            isNumber=True,
-            default=120,
-        )
-
-        self.confidence = get_config_variable(
-            "DEFENSE_ONE_CONFIDENCE",
-            ["defense_one", "confidence"], config,
-            isNumber=True, default=50,
-        )
-        self.report_type = get_config_variable(
-            "DEFENSE_ONE_REPORT_TYPE",
-            ["defense_one", "report_type"], config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "DEFENSE_ONE_TLP",
-            ["defense_one", "tlp"], config,
-            default="TLP:CLEAR",
-        )
-        self.author_name = get_config_variable(
-            "DEFENSE_ONE_AUTHOR_NAME",
-            ["defense_one", "author_name"], config,
-            default="Defense One",
-        )
-
-        self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": BROWSER_UA,
-            "Accept": "*/*",
-        })
-
-        self.author_id = None
-        self.marking_id = None
-        self._work_id = None
-
-    # ------------------------------------------------------------------ #
-    # Initialisation
-    # ------------------------------------------------------------------ #
-
-    def _resolve_graph_references(self):
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name=self.author_name,
-            description="US defense and national security news outlet "
-                        "(Government Media Group). Source organization "
-                        "for ingested reports.",
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(
-            f"Resolved author identity '{self.author_name}': {self.author_id}"
-        )
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
+            "DEFENSE_ONE_RSS_URL", ["defense_one", "rss_url"], config,
+            default=f"{self.base_url}/rss/all/")
+        raw = (get_config_variable(
+            "DEFENSE_ONE_PROMO_EXCLUDE", ["defense_one", "promo_exclude"], config,
+            default=DEFAULT_PROMO_EXCLUDE) or "").strip()
+        if raw.lower() == "off":
+            raw = ""  # rule turned off
         try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(
-                f"Ensured report_type vocabulary value: {self.report_type}"
-            )
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
+            self.promo_re = re.compile(raw, re.IGNORECASE) if raw else None
+        except re.error as exc:
+            raise RuntimeError(f"DEFENSE_ONE_PROMO_EXCLUDE is not a valid regex ({exc}): {raw!r}. "
+                               "Refusing to start.")
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": BROWSER_UA, "Accept": "*/*"})
 
-    # ------------------------------------------------------------------ #
-    # RSS enumeration
-    # ------------------------------------------------------------------ #
-
-    def _fetch_feed(self):
-        """Fetch and parse the RSS feed. Returns list of entries or None on failure."""
+    def fetch_items(self):
+        """
+        Input:  none.
+        Process: GET the feed, repair it and parse it; a parse error with no
+                 entries counts as a failed fetch.
+        Output: list of feed entries, or None on any fetch, HTTP or parse error.
+        """
         try:
             resp = self.session.get(self.rss_url, timeout=60)
-            if resp.status_code != 200:
-                self.helper.log_error(
-                    f"RSS feed returned HTTP {resp.status_code}; skipping this cycle."
-                )
-                return None
-            feed = feedparser.parse(resp.text)
-            if feed.bozo and not feed.entries:
-                self.helper.log_error(
-                    f"RSS feed parse error: {feed.bozo_exception}; skipping this cycle."
-                )
-                return None
-            return feed.entries
-        except Exception as exc:
-            self.helper.log_error(f"Failed to fetch RSS feed: {exc}")
+            resp.raise_for_status()
+        except Exception as exc:  # noqa: BLE001 - cycle is skipped
+            self.log("error", f"Failed to fetch feed {self.rss_url}: {exc}")
             return None
-
-    @staticmethod
-    def _report_id(link):
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, link))
-
-    @staticmethod
-    def _entry_link(entry):
-        """Extract the article URL from an RSS entry."""
-        return entry.get("link", "").strip()
-
-    @staticmethod
-    def _entry_title(entry):
-        """Extract and clean the title from an RSS entry."""
-        return _strip_html(entry.get("title", ""))
-
-    @staticmethod
-    def _entry_description(entry):
-        """Extract the description/summary from an RSS entry."""
-        return _strip_html(entry.get("description", "") or entry.get("summary", ""))
-
-    @staticmethod
-    def _entry_author(entry):
-        """Extract the author name from dc:creator."""
-        # feedparser normalizes dc:creator to 'author'
-        return (entry.get("author") or "").strip()
-
-    @staticmethod
-    def _entry_category(entry):
-        """Extract categories from an RSS entry."""
-        tags = entry.get("tags", [])
-        return [t.get("term", "") for t in tags if t.get("term")]
-
-    @staticmethod
-    def _entry_content(entry):
-        """Extract content:encoded HTML from an RSS entry."""
-        # feedparser normalizes content:encoded into 'content' list
-        content_list = entry.get("content", [])
-        if content_list:
-            return content_list[0].get("value", "")
-        return ""
-
-    @staticmethod
-    def _entry_published_iso(entry):
-        """Extract publication date as ISO string."""
-        # feedparser normalizes pubDate into 'published_parsed'
-        parsed = entry.get("published_parsed")
-        if parsed:
-            try:
-                dt = datetime(*parsed[:6], tzinfo=timezone.utc)
-                if dt.year >= 2000:
-                    return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
-            except (TypeError, ValueError):
-                pass
-        # Fallback: try the raw string
-        raw = entry.get("published", "")
-        if raw:
-            try:
-                from email.utils import parsedate_to_datetime
-                dt = parsedate_to_datetime(raw).astimezone(timezone.utc)
-                if dt.year >= 2000:
-                    return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
-            except Exception:
-                pass
-        return None
-
-    def _format_byline(self, entry):
-        """Build a byline string from author and categories."""
-        author = self._entry_author(entry)
-        cats = self._entry_category(entry)
-        if cats:
-            return f"{author}  |  {', '.join(cats)}" if author else ", ".join(cats)
-        return author
-
-    # ------------------------------------------------------------------ #
-    # PDF rendering (WeasyPrint)
-    # ------------------------------------------------------------------ #
-
-    def _retry(self, fn, label):
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return fn()
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"{label} attempt {attempt}/{self.render_retries} failed: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
-
-    def _render_rss_pdf(self, entry):
-        """Render a PDF from the RSS content:encoded payload."""
-        title = self._entry_title(entry)
-        content_html = self._entry_content(entry)
-        url = self._entry_link(entry)
-
-        if not content_html:
-            raise RuntimeError("No content:encoded in RSS entry")
-
-        return render_html_to_pdf(title, str(content_html), url, session=self.session, timeout=self.pdf_render_timeout)
-
-    def _render_rss_with_retry(self, entry):
-        url = self._entry_link(entry)
-        return self._retry(
-            lambda: self._render_rss_pdf(entry),
-            f"RSS PDF render for {url}",
-        )
-
-    # ------------------------------------------------------------------ #
-    # Live HTML PDF rendering
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _extract_live_content(page_html):
-        soup = BeautifulSoup(page_html, "lxml")
-        content = None
-        for selector in LIVE_CONTENT_SELECTORS:
-            content = soup.select_one(selector)
-            if content:
-                break
-        if not content:
+        feed = feedparser.parse(repair_feed(resp.content))
+        if feed.bozo and not feed.entries:
+            self.log("error", f"Feed parse error with no entries: {feed.bozo_exception}")
             return None
-        for sel in STRIP_SELECTORS:
-            for el in content.select(sel):
-                el.decompose()
-        return content
+        return list(feed.entries)
 
-    def _render_live_pdf(self, url, title, byline):
-        """Fetch the live article page and render its content to PDF."""
-        resp = self.session.get(url, timeout=60, headers={"Accept": "text/html"})
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code} fetching {url}")
+    def item_url(self, item):
+        """Input: a feed entry. Output: its link, unchanged ("" when missing)."""
+        return (item.get("link") or "").strip()
 
-        content = self._extract_live_content(resp.text)
-        if content is None:
-            raise RuntimeError("No article content container found in live HTML")
+    def item_published(self, item):
+        """Input: a feed entry. Output: ISO 8601 published date, or None."""
+        return _published_iso(item)
 
-        return render_html_to_pdf(title, str(content), url, session=self.session, timeout=self.pdf_render_timeout)
+    def is_promotion(self, item):
+        """
+        Input:  a feed entry.
+        Process: a sponsor or event section in the URL path, or the promotion
+                 regex on the title or on the path (hyphens as spaces).
+        Output: True when the item is a publisher promotion post.
+        """
+        path = urlparse(self.item_url(item)).path.strip("/").lower()
+        if path.split("/")[0] in SKIP_SECTIONS:
+            return True
+        if self.promo_re is None:
+            return False
+        title = _strip_html(item.get("title", ""))
+        return bool(self.promo_re.search(title) or self.promo_re.search(path.replace("-", " ")))
 
-    def _render_live_with_retry(self, url, title, byline):
-        return self._retry(
-            lambda: self._render_live_pdf(url, title, byline),
-            f"Live PDF render for {url}",
-        )
+    def skip_reason(self, item):
+        """
+        Input:  a feed entry.
+        Process: promotion posts first, then the kit's checks (no URL, freshness).
+        Output: a reason string, or None when the item may be written.
+        """
+        if self.is_promotion(item):
+            return "publisher promotion"
+        return super().skip_reason(item)
 
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    def _create_report(self, entry, published, rss_pdf, live_pdf):
-        url = self._entry_link(entry)
-        name = self._entry_title(entry) or url
-        description = self._entry_description(entry)
-
-        byline = self._entry_author(entry)
-        if byline:
-            description = f"By {byline}. {description}" if description else f"By {byline}."
-
-        cats = self._entry_category(entry)
-        if cats:
-            description = f"{description} [{', '.join(cats)}]" if description else f"[{', '.join(cats)}]"
-
-        report_id = self._report_id(url)
-
-        external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
+    def build_article(self, item):
+        """
+        Input:  a feed entry.
+        Process: title, cleaned article HTML and its text, the description, the
+                 author for the byline, and the live-page options for a thin body.
+        Output: Article.
+        """
+        url = self.item_url(item)
+        body = clean_body(_entry_content(item))
+        text = _strip_html(body)
+        author = (item.get("author") or "").strip()
+        return Article(
             url=url,
-            description="Source article on defenseone.com",
+            title=_strip_html(item.get("title", "")) or url,
+            published=_published_iso(item),
+            summary=build_description(author, _entry_categories(item),
+                                      _strip_html(item.get("summary", "")), text),
+            html=body,
+            text=text,
+            byline={"author": author} if author else None,
+            selectors=LIVE_SELECTORS,
+            strip=STRIP_SELECTORS,
         )
 
-        _report_types = classify_report(
-            title=name, description=description, content=description or "",
-            source="Defense One", source_url=url,
-            default_types=[self.report_type],
-        )
+    def render(self, article):
+        """
+        Input:  an Article.
+        Process: the feed HTML through the kit; when its text is under
+                 MIN_BODY_CHARS, the live article page instead (no summary-only
+                 PDF is made).
+        Output: (PDF bytes, short) from the kit.
+        Raises: RendererUnavailable, ContentUnavailable.
+        """
+        if len(article.get("text") or "") >= MIN_BODY_CHARS:
+            return super().render(article)
+        self.RENDER_MODE = "url"  # this article only; restored below
+        try:
+            return super().render(article)
+        finally:
+            del self.RENDER_MODE
 
-        report = self.helper.api.report.create(
-            stix_id=report_id,
-            name=name,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
-
-        slug = urlparse(url).path.strip("/").rsplit("/", 1)[-1] or "article"
-
-        if len(rss_pdf) > MAX_PDF_BYTES:
-            self.helper.log_warning(
-                f"Skipping oversized PDF for {url} ({len(rss_pdf):,} bytes)."
-            )
-        else:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"],
-                file_name=f"defense-one-{slug}.pdf",
-                data=rss_pdf,
-                mime_type="application/pdf",
-            )
-
-        if live_pdf:
-            if len(live_pdf) > MAX_PDF_BYTES:
-                self.helper.log_warning(
-                    f"Skipping oversized PDF for {url} ({len(live_pdf):,} bytes)."
-                )
-            else:
-                self.helper.api.stix_domain_object.add_file(
-                    id=report["id"],
-                    file_name=f"defense-one-{slug}-live.pdf",
-                    data=live_pdf,
-                    mime_type="application/pdf",
-                )
-
-        live_tag = "+live" if live_pdf else " (live failed)"
-        self.helper.log_info(f"Created Report{live_tag} for {url} ({name[:80]})")
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        entries = self._fetch_feed()
-        if entries is None:
-            return
-        if not entries:
-            self.helper.log_info("RSS feed returned no entries.")
-            return
-
-        self._work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "Defense One enumeration run"
-        )
-        self.helper.log_info(
-            f"RSS feed returned {len(entries)} entries; starting graph-dedup re-walk."
-        )
-
-        processed = 0
-        skipped = 0
-        failed = 0
-
-        for entry in entries:
-            url = self._entry_link(entry)
-            if not url:
-                continue
-
-            if self.max_reports and processed >= self.max_reports:
-                self.helper.log_info(
-                    f"Reached max_reports={self.max_reports}; stopping run."
-                )
-                break
-
-            if self.helper.api.report.read(id=self._report_id(url)) is not None:
-                skipped += 1
-                continue
-
-            rss_pdf = self._render_rss_with_retry(entry)
-            title = self._entry_title(entry)
-            byline = self._format_byline(entry)
-
-            if rss_pdf is None:
-                # RSS body absent; try live page as primary
-                self.helper.log_info(
-                    f"RSS content PDF unavailable for {url}; "
-                    f"falling back to live-page render."
-                )
-                live_pdf = self._render_live_with_retry(url, title, byline)
-                if live_pdf is None:
-                    failed += 1
-                    self.helper.log_warning(
-                        f"Skipping {url}: both RSS and live PDF renders "
-                        f"failed after retries."
-                    )
-                    continue
-                # Promote live PDF to primary slot; no secondary
-                rss_pdf = live_pdf
-                live_pdf = None
-            else:
-                live_pdf = self._render_live_with_retry(url, title, byline)
-                if live_pdf is None:
-                    self.helper.log_warning(
-                        f"Live HTML PDF failed for {url}; "
-                        f"attaching RSS content PDF only."
-                    )
-
-            published = self._entry_published_iso(entry)
-            if not published:
-                published = datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%dT%H:%M:%S+00:00"
-                )
-                self.helper.log_warning(
-                    f"No usable date for {url}; using ingestion time."
-                )
-
-            self._create_report(entry, published, rss_pdf, live_pdf)
-            processed += 1
-            time.sleep(self.request_delay)
-
-        message = (
-            f"Run complete: {processed} created, {skipped} already present, "
-            f"{failed} failed (render)."
-        )
-        self.helper.api.work.to_processed(self._work_id, message)
-        self.helper.log_info(message)
-
-    def run(self):
-        self._resolve_graph_references()
-        self.helper.log_info("Defense One connector started.")
-        while True:
-            self._work_id = None
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-                if self._work_id is not None:
-                    try:
-                        self.helper.api.work.to_processed(
-                            self._work_id, str(exc), in_error=True
-                        )
-                    except Exception:
-                        pass
-            time.sleep(self.poll_interval)
+    def describe_cycle(self, items):
+        """Input: the feed entries. Output: promotion and thin-body counts, for the log."""
+        thin = sum(1 for e in items if len(_strip_html(_entry_content(e))) < MIN_BODY_CHARS)
+        return f"{sum(1 for e in items if self.is_promotion(e))} promotion, {thin} without a full feed body"
 
 
 if __name__ == "__main__":
     try:
-        DefenseOneConnector().run()
-    except Exception as exc:
+        sys.exit(DefenseOneConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)
