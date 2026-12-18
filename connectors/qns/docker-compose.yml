@@ -7,6 +7,10 @@ services:
   qns:
     build: .
     container_name: opencti-connector-qns
+    volumes:
+      # Shared microservices/ package (pdf-renderer client and classifier
+      # client), read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
     environment:
       # --- OpenCTI platform connection ---
       - OPENCTI_URL=
@@ -17,9 +21,9 @@ services:
       - CONNECTOR_NAME=QNS
       - CONNECTOR_SCOPE=qns
       - CONNECTOR_LOG_LEVEL=info
-      # --- PDF render service ---
-      - RENDER_SERVICE_URL=http://pdf-renderer:8080/render
-      - RENDER_TIMEOUT=120
+      # --- PDF render service (shared pdf-renderer) ---
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
+      - RENDER_TIMEOUT=120               # seconds, enforced by pdf-renderer
       # --- Source / behaviour (non-sensitive; defaults shown) ---
       - QNS_BASE_URL=https://qns.com
       - QNS_PER_PAGE=100

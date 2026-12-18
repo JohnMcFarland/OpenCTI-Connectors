@@ -10,7 +10,6 @@ connector:
   name: 'QNS'
   scope: 'qns'
   log_level: 'info'
-  render_service_url: 'http://pdf-renderer:8080/render'
   render_timeout: 120
 qns:
   base_url: 'https://qns.com'

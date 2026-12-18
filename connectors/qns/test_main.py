@@ -1,15 +1,30 @@
 """Unit tests for the QNS connector."""
 
+import io
+import json
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import main
 from main import (
+    ContentUnavailable,
     QnsConnector,
+    RendererUnavailable,
     _report_id,
     _slug_from_url,
     _strip_html,
+    _window_start,
 )
+
+
+class _FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -26,7 +41,6 @@ def connector():
     c.session = MagicMock()
     c.request_delay = 0
     c.render_retries = 3
-    c.render_url = "http://pdf-renderer:8080/render"
     c.render_timeout = 120
     c.confidence = 50
     c.report_type = "open-source-reporting"
@@ -47,6 +61,7 @@ def _make_post(post_id=1, date="2026-10-03T09:33:51", title="Test Article",
                author=1, categories=None):
     return {
         "id": post_id,
+        "date": date,
         "date_gmt": date,
         "modified_gmt": date,
         "link": link,
@@ -173,22 +188,22 @@ class TestPostTitle:
 # --------------------------------------------------------------------------- #
 
 class TestScopeSig:
-    def test_returns_all(self, connector):
-        assert connector._scope_sig() == "all"
+    def test_names_date_order(self, connector):
+        assert connector._scope_sig() == "all-date-asc"
 
 
 class TestSaveCursor:
     def test_persists_state(self, connector):
         connector._save_cursor(3, 7)
         connector.helper.set_state.assert_called_once_with(
-            {"page": 3, "index": 7, "window_after": None, "scope_sig": "all"}
+            {"page": 3, "index": 7, "window_after": None, "scope_sig": "all-date-asc"}
         )
 
     def test_with_window_after(self, connector):
         connector._save_cursor(1, 0, "2026-10-01T00:00:00")
         connector.helper.set_state.assert_called_once_with({
             "page": 1, "index": 0,
-            "window_after": "2026-10-01T00:00:00", "scope_sig": "all",
+            "window_after": "2026-10-01T00:00:00", "scope_sig": "all-date-asc",
         })
 
 
@@ -277,6 +292,18 @@ class TestFetchPage:
         params = call_kwargs.kwargs.get("params") or call_kwargs[1].get("params")
         assert params["after"] == "2026-01-01T00:00:00"
 
+    def test_orders_by_date_ascending(self, connector):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = []
+        connector.session.get.return_value = mock_resp
+
+        connector._fetch_page(1, window_after="2026-01-01T00:00:00")
+        params = connector.session.get.call_args.kwargs["params"]
+        assert params["orderby"] == "date"
+        assert params["order"] == "asc"
+        assert "date" in params["_fields"].split(",")
+
     def test_no_window_after_omits_param(self, connector):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -289,43 +316,105 @@ class TestFetchPage:
         assert "after" not in params
 
 
-class TestRenderConfig:
-    def test_builds_payload(self, connector):
-        cfg = connector._render_config("https://qns.com/2026/10/test/")
-        assert cfg["url"] == "https://qns.com/2026/10/test/"
-        assert cfg["content_selector"] == "article"
-        assert cfg["timeout_sec"] == 120
-        assert isinstance(cfg["hide_selectors"], list)
-        assert ".addthis_inline_share_toolbox" in cfg["hide_selectors"]
+class TestWindowStart:
+    def test_subtracts_one_second(self):
+        assert _window_start("2026-10-03T09:33:51") == "2026-10-03T09:33:50"
+
+    def test_day_boundary(self):
+        assert _window_start("2026-10-03T00:00:00") == "2026-10-02T23:59:59"
+
+    def test_missing_or_bad(self):
+        assert _window_start(None) is None
+        assert _window_start("") is None
+        assert _window_start("garbage") is None
+
+
+class TestRenderContract:
+    """Drives the real microservices/make_pdf.py client; only urlopen is faked."""
+
+    def test_posts_render_url_on_port_8000(self, connector, monkeypatch):
+        monkeypatch.delenv("PDF_RENDERER_URL", raising=False)
+        seen = {}
+
+        def fake_urlopen(req, timeout):
+            seen["url"] = req.full_url
+            seen["body"] = json.loads(req.data.decode("utf-8"))
+            seen["timeout"] = timeout
+            return _FakeResponse(b"%PDF-1.7 raw")
+
+        post = _make_post(title="Queens Story")
+        with patch("urllib.request.urlopen", fake_urlopen):
+            pdf = connector._render_live(post, "2026-10-03T09:33:51+00:00")
+
+        assert pdf == b"%PDF-1.7 raw"
+        assert seen["url"] == "http://pdf-renderer:8000/render/url"
+        assert seen["body"]["url"] == post["link"]
+        assert seen["body"]["title"] == "Queens Story"
+        assert seen["body"]["selectors"] == ["article"]
+        assert ".addthis_inline_share_toolbox" in seen["body"]["strip"]
+        assert seen["body"]["byline"] == {
+            "publisher": "QNS", "published": "2026-10-03", "author": "Shane O'Brien",
+        }
+        assert seen["body"]["timeout"] == 120
+        assert seen["timeout"] == 150
+
+    def test_422_is_content_unavailable(self, connector):
+        def fake_urlopen(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 422, "x", {}, io.BytesIO(b"none"))
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            with pytest.raises(ContentUnavailable):
+                connector._render_live(_make_post(), "2026-10-03T09:33:51+00:00")
+
+    def test_connection_refused_is_renderer_unavailable(self, connector):
+        def fake_urlopen(req, timeout):
+            raise urllib.error.URLError("refused")
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            with pytest.raises(RendererUnavailable):
+                connector._render_live(_make_post(), "2026-10-03T09:33:51+00:00")
 
 
 class TestRenderWithRetry:
     def test_success_first_try(self, connector):
-        connector._render_via_service = MagicMock(
-            return_value=(b"pdf", b"html", "Title")
-        )
-        pdf, html, title = connector._render_with_retry("https://qns.com/test/")
-        assert pdf == b"pdf"
-        assert html == b"html"
-        assert connector._render_via_service.call_count == 1
+        connector._render_live = MagicMock(return_value=b"%PDF-1")
+        assert connector._render_with_retry(_make_post(), "2026-10-03") == b"%PDF-1"
+        assert connector._render_live.call_count == 1
 
-    def test_retries_on_failure(self, connector):
-        connector._render_via_service = MagicMock(
-            side_effect=[RuntimeError("fail"), (b"pdf", b"html", "Title")]
+    def test_retries_on_renderer_unavailable(self, connector):
+        connector._render_live = MagicMock(
+            side_effect=[RendererUnavailable("busy"), b"%PDF-1"]
         )
-        pdf, html, title = connector._render_with_retry("https://qns.com/test/")
-        assert pdf == b"pdf"
-        assert connector._render_via_service.call_count == 2
+        assert connector._render_with_retry(_make_post(), "2026-10-03") == b"%PDF-1"
+        assert connector._render_live.call_count == 2
 
-    def test_exhausts_retries(self, connector):
-        connector._render_via_service = MagicMock(
-            side_effect=RuntimeError("fail")
-        )
-        pdf, html, title = connector._render_with_retry("https://qns.com/test/")
-        assert pdf is None
-        assert html is None
-        assert title is None
-        assert connector._render_via_service.call_count == 3
+    def test_exhausts_retries_and_raises(self, connector):
+        connector._render_live = MagicMock(side_effect=RendererUnavailable("down"))
+        with pytest.raises(RendererUnavailable):
+            connector._render_with_retry(_make_post(), "2026-10-03")
+        assert connector._render_live.call_count == 3
+
+    def test_non_pdf_payload_retried(self, connector):
+        connector._render_live = MagicMock(side_effect=[b"{}", b"%PDF-1"])
+        assert connector._render_with_retry(_make_post(), "2026-10-03") == b"%PDF-1"
+
+    def test_content_unavailable_returns_none(self, connector):
+        connector._render_live = MagicMock(side_effect=ContentUnavailable("422"))
+        assert connector._render_with_retry(_make_post(), "2026-10-03") is None
+        assert connector._render_live.call_count == 1
+
+
+class TestFetchHtml:
+    def test_returns_bytes(self, connector):
+        resp = MagicMock()
+        resp.content = b"<html/>"
+        connector.session.get.return_value = resp
+        assert connector._fetch_html("https://qns.com/x/") == b"<html/>"
+
+    def test_failure_returns_none(self, connector):
+        connector.session.get.side_effect = Exception("boom")
+        assert connector._fetch_html("https://qns.com/x/") is None
+        connector.helper.log_warning.assert_called()
 
 
 class TestCreateReport:
@@ -366,6 +455,26 @@ class TestCreateReport:
         file_calls = connector.helper.api.stix_domain_object.add_file.call_args_list
         assert file_calls[0].kwargs["file_name"] == "qns-my-article.pdf"
         assert file_calls[1].kwargs["file_name"] == "qns-raw-my-article.html"
+
+    def test_files_are_marked(self, connector):
+        connector.helper.api.external_reference.create.return_value = {"id": "ref-1"}
+        connector.helper.api.report.create.return_value = {"id": "report-1"}
+
+        connector._create_report(_make_post(), "2026-10-03T09:33:51+00:00", b"pdf", b"html")
+
+        for call in connector.helper.api.stix_domain_object.add_file.call_args_list:
+            assert call.kwargs["fileMarkings"] == ["test-marking-id"]
+
+    def test_no_pdf_still_creates_report(self, connector):
+        connector.helper.api.external_reference.create.return_value = {"id": "ref-1"}
+        connector.helper.api.report.create.return_value = {"id": "report-1"}
+
+        connector._create_report(_make_post(), "2026-10-03T09:33:51+00:00", None, b"html")
+
+        connector.helper.api.report.create.assert_called_once()
+        calls = connector.helper.api.stix_domain_object.add_file.call_args_list
+        assert len(calls) == 1
+        assert calls[0].kwargs["mime_type"] == "text/html"
 
     def test_no_html_skips_second_attachment(self, connector):
         post = _make_post()
@@ -496,3 +605,153 @@ class TestProbeTotal:
     def test_returns_none_on_network_error(self, connector):
         connector.session.get.side_effect = ConnectionError()
         assert connector._probe_total() is None
+
+
+# --------------------------------------------------------------------------- #
+# Run loop
+# --------------------------------------------------------------------------- #
+
+def _posts(n, start_id=1, day="2026-10-03"):
+    return [
+        _make_post(
+            post_id=start_id + i,
+            date=f"{day}T09:{i // 60:02d}:{i % 60:02d}",
+            link=f"https://qns.com/2026/10/post-{start_id + i}/",
+        )
+        for i in range(n)
+    ]
+
+
+class TestProcess:
+    def _setup(self, connector, state=None):
+        connector.helper.get_state.return_value = state
+        connector.helper.api.work.initiate_work.return_value = "work-1"
+        connector.helper.api.report.read.return_value = None
+        connector._render_with_retry = MagicMock(return_value=b"%PDF-1")
+        connector._fetch_html = MagicMock(return_value=b"html")
+        connector._create_report = MagicMock()
+
+    def _last_state(self, connector):
+        return connector.helper.set_state.call_args.args[0]
+
+    def test_short_page_creates_all_and_parks_cursor(self, connector):
+        self._setup(connector)
+        connector._fetch_page = MagicMock(return_value=_posts(3))
+
+        connector._process()
+
+        assert connector._create_report.call_count == 3
+        assert self._last_state(connector)["page"] == 1
+        assert self._last_state(connector)["index"] == 3
+        msg = connector.helper.api.work.to_processed.call_args.args[1]
+        assert "3 created" in msg
+
+    def test_renderer_down_keeps_cursor_on_post(self, connector):
+        self._setup(connector)
+        connector._fetch_page = MagicMock(return_value=_posts(3))
+        connector._render_with_retry = MagicMock(
+            side_effect=[b"%PDF-1", RendererUnavailable("down"), b"%PDF-1"]
+        )
+
+        connector._process()
+
+        assert connector._create_report.call_count == 1
+        state = self._last_state(connector)
+        assert (state["page"], state["index"]) == (1, 1)
+        msg = connector.helper.api.work.to_processed.call_args.args[1]
+        assert "1 failed" in msg
+
+    def test_retry_next_poll_resumes_on_failed_post(self, connector):
+        self._setup(connector, state={
+            "page": 1, "index": 1, "window_after": None, "scope_sig": "all-date-asc",
+        })
+        posts = _posts(3)
+        connector._fetch_page = MagicMock(return_value=posts)
+
+        connector._process()
+
+        rendered = [c.args[0]["link"] for c in connector._render_with_retry.call_args_list]
+        assert rendered == [posts[1]["link"], posts[2]["link"]]
+
+    def test_content_unavailable_creates_report_without_pdf(self, connector):
+        self._setup(connector)
+        connector._fetch_page = MagicMock(return_value=_posts(1))
+        connector._render_with_retry = MagicMock(return_value=None)
+
+        connector._process()
+
+        assert connector._create_report.call_args.args[2] is None
+
+    def test_undated_post_skipped_not_stamped(self, connector):
+        self._setup(connector)
+        posts = _posts(2)
+        posts[0]["date_gmt"] = None
+        posts[0]["modified_gmt"] = None
+        connector._fetch_page = MagicMock(return_value=posts)
+
+        connector._process()
+
+        assert connector._create_report.call_count == 1
+        assert connector._create_report.call_args.args[0]["id"] == posts[1]["id"]
+        msg = connector.helper.api.work.to_processed.call_args.args[1]
+        assert "1 undated" in msg
+
+    def test_existing_report_skipped(self, connector):
+        self._setup(connector)
+        connector._fetch_page = MagicMock(return_value=_posts(2))
+        connector.helper.api.report.read.side_effect = [{"id": "x"}, None]
+
+        connector._process()
+
+        assert connector._create_report.call_count == 1
+
+    def test_old_scope_signature_resets_cursor(self, connector):
+        self._setup(connector, state={"page": 50, "index": 7, "scope_sig": "all"})
+        connector._fetch_page = MagicMock(return_value=[])
+
+        connector._process()
+
+        assert connector._fetch_page.call_args.args[0] == 1
+
+    def test_window_slides_on_post_date_at_page_limit(self, connector, monkeypatch):
+        monkeypatch.setattr(main, "MAX_WP_PAGES", 2)
+        connector.per_page = 2
+        self._setup(connector)
+        connector.helper.api.report.read.return_value = {"id": "exists"}
+        pages = {
+            (1, None): _posts(2, 1),
+            (2, None): _posts(2, 3, day="2026-10-04"),
+            (1, "2026-10-04T09:00:00"): _posts(1, 5, day="2026-10-05"),
+        }
+        connector._fetch_page = MagicMock(
+            side_effect=lambda page, window_after=None: pages[(page, window_after)]
+        )
+
+        connector._process()
+
+        calls = [c.args for c in connector._fetch_page.call_args_list]
+        assert calls == [(1, None), (2, None), (1, "2026-10-04T09:00:00")]
+        state = self._last_state(connector)
+        assert state["window_after"] == "2026-10-04T09:00:00"
+        assert (state["page"], state["index"]) == (1, 1)
+
+    def test_end_to_end_with_real_client(self, connector, monkeypatch):
+        """One run through the real render client; HTTP and OpenCTI are mocked."""
+        monkeypatch.delenv("PDF_RENDERER_URL", raising=False)
+        connector.helper.get_state.return_value = None
+        connector.helper.api.work.initiate_work.return_value = "work-1"
+        connector.helper.api.report.read.return_value = None
+        connector.helper.api.external_reference.create.return_value = {"id": "ext"}
+        connector.helper.api.report.create.return_value = {"id": "rep"}
+        connector._fetch_page = MagicMock(return_value=_posts(1))
+        html_resp = MagicMock()
+        html_resp.content = b"<html>article</html>"
+        connector.session.get.return_value = html_resp
+
+        with patch("urllib.request.urlopen",
+                   lambda req, timeout: _FakeResponse(b"%PDF-1.7 body")):
+            connector._process()
+
+        calls = connector.helper.api.stix_domain_object.add_file.call_args_list
+        assert [c.kwargs["data"] for c in calls] == [b"%PDF-1.7 body", b"<html>article</html>"]
+        assert all(c.kwargs["fileMarkings"] == ["test-marking-id"] for c in calls)

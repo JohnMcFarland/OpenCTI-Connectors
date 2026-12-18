@@ -9,8 +9,8 @@ new posts.
 - Connector type: `EXTERNAL_IMPORT`. Runs once a day by default; a run continues until it
   reaches the newest post or the per-run cap.
 - Output: Report containers only (no entities, observables or relationships).
-- A standalone connector. It uses the shared `microservices/` package only for the optional
-  report-type classifier, and a separate render service for the PDF.
+- A standalone connector. It uses the shared `microservices/` package (mounted read-only at
+  `/microservices`) for the `pdf-renderer` client and the optional report-type classifier.
 
 ## Expected utility
 
@@ -34,13 +34,15 @@ new posts.
 - **The REST API is the only list.** The WordPress REST API is open (no key, no bot
   protection) and paginated, so it is the one enumeration surface. No sitemap or page
   scraping is needed to find articles.
-- **Walk by ascending id.** Posts are listed in ascending post-id order, not by date. Ids are
-  stable and increase over time, and new posts always get the highest ids and land on the last
-  page. So one positional cursor `{page, index}` covers the archive backfill and, once it
-  reaches the end, picks up new posts on each later run.
+- **Walk by ascending date.** Posts are listed in ascending publication-date order. New posts
+  carry the latest dates and land on the last page. So one positional cursor `{page, index}`
+  covers the archive backfill and, once it reaches the end, picks up new posts on each later
+  run.
 - **Slide the window past the page limit.** At page 100 of a full listing the cursor adds
-  `after=<date of the last processed post>` and starts again at page 1, so any archive size can
-  be walked.
+  `after=<site-local date of the last post on that page, minus one second>` and starts again at
+  page 1, so any archive size can be walked. The listing order and the window filter use the
+  same date, so the slide cannot pass over a post; posts on the one-second boundary are listed
+  again and skipped by the graph check.
 - **Resumable cursor, graph backstop.** The cursor is saved after every post. The Report id
   is derived from the article URL and checked before rendering, so a re-scan after lost state
   imports nothing twice.
@@ -56,18 +58,24 @@ type, caches the WordPress users and categories (id -> name), and logs the total
 from the API. Then, on every run:
 
 1. Reads the saved cursor `{page, index, window_after}` (page 1 on the first run).
-2. Fetches the page of posts (`orderby=id&order=asc`, `per_page=QNS_PER_PAGE`, plus
+2. Fetches the page of posts (`orderby=date&order=asc`, `per_page=QNS_PER_PAGE`, plus
    `after=` when a window is set).
 3. For each post from the saved index:
    - a post without a link is passed over;
    - if the per-run cap is reached, the run ends;
+   - a post with neither `date_gmt` nor `modified_gmt` is skipped and logged (counted as
+     undated);
    - if a Report with the URL-derived id exists, the post is skipped;
-   - otherwise the render service is asked for a PDF and an HTML snapshot of the live page
-     (content selector `article`, with share bars, the article footer, comments and related
-     posts hidden), up to `QNS_RENDER_RETRIES` tries. A post that cannot be rendered is
-     skipped and logged;
-   - the Report is written, the PDF and HTML snapshot attached, and the connector waits
-     `QNS_REQUEST_DELAY` seconds.
+   - otherwise `pdf-renderer` is asked for a PDF of the live page (`POST /render/url`, content
+     selector `article`, with share bars, the article footer, comments and related posts
+     stripped, and an author/publisher/date byline), up to `QNS_RENDER_RETRIES` tries;
+   - if the render service stays unavailable, the run ends with the cursor left on that post,
+     so it is retried on the next run;
+   - if the service reports no usable article, the Report is written without a PDF and a
+     warning is logged;
+   - the HTML snapshot is fetched with one plain GET of the article URL, the Report is
+     written, the PDF and HTML snapshot are attached, and the connector waits
+     `QNS_REQUEST_DELAY` seconds;
    - the cursor is saved after each post.
 4. A short page means the end of the archive: the cursor is saved there and the run ends. At
    page 100 of a full listing, the window slides forward as described above.
@@ -78,13 +86,13 @@ from the API. Then, on every run:
 | Field | Value |
 |---|---|
 | Name | The post title (the URL if there is none) |
-| Published | `date_gmt` (UTC), else `modified_gmt`; with neither, the import time (logged as a warning) |
+| Published | `date_gmt` (UTC), else `modified_gmt`; with neither, the post is not imported |
 | Description | `By <author>. <excerpt> [<categories>]`, from the WordPress excerpt, author and category names |
 | Author | Organization "QNS" |
-| Marking | TLP:CLEAR, on the Report |
+| Marking | TLP:CLEAR, on the Report and on each attached file |
 | Confidence | 50 |
 | External reference | The article URL from the API, source name "QNS" |
-| Files | `qns-<slug>.pdf` and, when returned, `qns-raw-<slug>.html` |
+| Files | `qns-<slug>.pdf` (absent when the page had no usable article) and `qns-raw-<slug>.html` (absent when the snapshot fetch failed) |
 | Report type | `open-source-reporting`, or the classifier's answer when one is configured (`CRUCIBLE_COLLECTOR_URL`). The classifier gets the title and the description. |
 | Id | `uuid5(NAMESPACE_URL, article URL)`, written with `update=True` |
 
@@ -99,7 +107,10 @@ No labels, entities, observables or relationships are created.
 | Users or categories cannot be cached | Logged; descriptions fall back to ids for categories and no byline. |
 | A page fetch fails (network, non-200, not JSON) | The run ends; the cursor is kept, and the next run retries that page. |
 | HTTP 400 on a page (past the last page) | Treated as the end; the cursor is saved there. |
-| Render fails after `QNS_RENDER_RETRIES` tries | The post is skipped, counted as failed, and the cursor moves past it (not retried). |
+| Render service unavailable after `QNS_RENDER_RETRIES` tries | Counted as failed; the run ends with the cursor on that post, which is retried on the next run. |
+| Render service finds no usable article (HTTP 422/403) | The Report is written without a PDF and a warning is logged. |
+| HTML snapshot fetch fails | The Report is written without the HTML file and a warning is logged. |
+| Post has no usable date | Skipped, counted as undated, and logged. |
 | Classifier down or slow | The Report gets `open-source-reporting`; the failure is not logged. |
 | Any other error during a run | Logged; the next run starts from the saved cursor. |
 
@@ -114,8 +125,8 @@ Environment variables override `config.yml`.
 | `CONNECTOR_NAME` | `QNS` | |
 | `CONNECTOR_SCOPE` | `qns` | |
 | `CONNECTOR_LOG_LEVEL` | `info` | |
-| `RENDER_SERVICE_URL` | `http://pdf-renderer:8080/render` | Render service endpoint (see Known limitations) |
-| `RENDER_TIMEOUT` | `120` | Seconds per render |
+| `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | Base URL of the shared `pdf-renderer` service |
+| `RENDER_TIMEOUT` | `120` | Seconds per render, sent to the service; the HTTP call waits 30 seconds longer |
 | `QNS_BASE_URL` | `https://qns.com` | Site root; the API is `<base>/wp-json/wp/v2/posts` |
 | `QNS_PER_PAGE` | `100` | Posts per API page (1-100) |
 | `QNS_POLL_INTERVAL` | `86400` | Seconds between runs |
@@ -131,12 +142,10 @@ Environment variables override `config.yml`.
 
 ## Deploying
 
-1. Make the shared `microservices/` folder available at `/microservices` in the container.
-   `main.py` imports the classifier client from it and does not start without it. The
-   committed `docker-compose.yml` does not mount it and the image does not copy it, so add a
-   read-only volume `../microservices:/microservices:ro`.
-2. Point `RENDER_SERVICE_URL` at a render service that accepts this connector's request
-   format (see Known limitations).
+1. The compose file mounts the shared `microservices/` folder read-only at `/microservices`;
+   keep the connector folder next to it, as in the repository.
+2. Run the shared `pdf-renderer` on the same Docker network (reachable as
+   `http://pdf-renderer:8000`), or set `PDF_RENDERER_URL`.
 3. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`,
    `OPENCTI_TOKEN`, `CONNECTOR_ID` and, if used, `CRUCIBLE_COLLECTOR_URL`.
 4. Build and start: `docker compose up -d --build`. Run first with `QNS_MAX_REPORTS=3` and
@@ -151,6 +160,8 @@ Environment variables override `config.yml`.
 - **Steady state:** once at the end of the archive, each run reads the last page and renders
   only the posts added since the previous run.
 - **Storage:** two files per Report (PDF and HTML snapshot).
+- **Load on the site:** one API request per page, and one render plus one snapshot GET per new
+  post.
 
 ## Analyst checks
 
@@ -160,12 +171,13 @@ Environment variables override `config.yml`.
    - *Expect:* active, with "last seen" recent. During a backfill a run can last many hours.
 2. **Runs complete.** Open the connector's works.
    - *Expect:* one "QNS enumeration run" work per run, closed with `Run complete: N created,
-     M already present, K failed (render)`.
+     M already present, U undated, K failed (render)`.
 3. **Log.** Read `docker logs <container>`.
    - *Expect:* at start, `Cached N WP users`, `Cached N WP categories` and `REST endpoint
      reachable: N posts reported by API`. Each run: `Resuming at page=..., index=...,
      window_after=...`.
-   - *Problems:* `Render attempt ... failed` on every post, or `Page N fetch failed`.
+   - *Problems:* `Render service unavailable ... stopping run` (the renderer is down or
+     `PDF_RENDERER_URL` is wrong), or `Page N fetch failed`.
 
 ### The data is right
 
@@ -178,7 +190,7 @@ Environment variables override `config.yml`.
      "QNS", the marking is TLP:CLEAR and the external reference is the qns.com URL.
 6. **Files.** Open the attachments.
    - *Expect:* a PDF with the article text and no comments or related posts, and an HTML
-     snapshot.
+     snapshot, each marked TLP:CLEAR.
 7. **Cursor moves.** Compare the `Resuming at page=...` lines of two runs.
    - *Expect:* the page or window moves forward during a backfill.
 
@@ -194,26 +206,21 @@ Environment variables override `config.yml`.
 | Symptom | Likely cause |
 |---|---|
 | Container exits at start with an import error | `microservices/` not mounted at `/microservices` |
-| Every post "failed (render)" | `RENDER_SERVICE_URL` does not point to a service that speaks this connector's format |
+| Every run ends `0 created, ... 1 failed (render)` with the cursor not moving | `pdf-renderer` unreachable or `PDF_RENDERER_URL` wrong |
+| Reports without a PDF | The renderer found no `article` container on the page (logged as `No PDF for ...`) |
 | Runs end at once with `Page N fetch failed` | The API is down or now blocking the client |
 | Descriptions show category numbers | The category cache failed at start |
 | Every Report stays `open-source-reporting` | Classifier URL empty or unreachable |
 
 ## Known limitations
 
-- The render client is out of step with the shared `pdf-renderer` service. It posts to
-  `http://pdf-renderer:8080/render` and expects JSON with base64 `pdf` and `html` fields. The
-  shared service in this repository listens on port 8000 at `/render/url` and returns PDF
-  bytes. Against it, every render fails and no Report is written.
-- The committed compose file and image do not provide `microservices/`, which `main.py`
-  imports unconditionally. Without a volume added in the override, the container fails at
-  start.
-- A post that fails to render is skipped and the cursor moves past it, so it is never
-  retried.
-- The window slide filters by date (`after=`) while the listing is ordered by id. A post with
-  a higher id but an earlier date than the window start is missed.
-- The attached files have no marking of their own.
-- A post with no usable date is stamped with the import time.
+- The shared `microservices/` package is required; the container stops at start if it is not
+  mounted.
+- The walk follows publication date. A post published later with a date behind the cursor
+  (back-dated) is not seen.
+- A Report written without a PDF (no usable article) is not re-rendered later, because the post
+  is then skipped as already present.
+- Posts without a usable date are never imported.
 - The users and categories are cached once at start; new authors or sections show as missing
   or as ids until a restart.
 - Classifier failures are not logged, and the classifier sees only the excerpt-based
@@ -231,14 +238,21 @@ The tests cover:
 - HTML stripping, Report ids and URL slugs;
 - the published date (date_gmt, modified_gmt, missing, too old, malformed);
 - post titles;
-- the cursor: scope signature and saving with and without a window;
+- the cursor: scope signature and saving with and without a window, and the window start
+  (one second before the boundary post);
 - the author byline and category names;
 - page fetches: success, past the last page, HTTP errors, network errors, bad JSON, the
-  window parameter;
-- the render request and its retries;
-- Report creation: objects, file names, without an HTML snapshot, title and description
-  fallbacks;
+  window parameter, ascending date order;
+- the render request through the real `microservices/make_pdf.py` client (only the HTTP call is
+  faked): endpoint `/render/url` on port 8000, payload, byline, timeout, raw PDF bytes, and the
+  422 and connection-refused error mapping;
+- render retries, a non-PDF payload, giving up, and no usable article;
+- the HTML snapshot fetch;
+- Report creation: objects, file names, file markings, without a PDF, without an HTML
+  snapshot, title and description fallbacks;
 - paging through the WordPress users and categories;
-- start-up references and the API probe.
-
-The run loop itself (`_process`) and the window slide are not covered by tests.
+- start-up references and the API probe;
+- the run loop: a short page, the cursor left on a post when the renderer is down and the
+  retry on the next run, no usable article, undated posts, existing Reports, a cursor saved
+  under the old order, the window slide at the page limit, and one run end to end through the
+  real render client.

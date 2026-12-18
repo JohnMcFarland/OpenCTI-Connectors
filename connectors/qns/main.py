@@ -14,29 +14,40 @@ politics, arts, and neighbourhood life across Queens, New York. The WordPress
 REST API (/wp-json/wp/v2/posts) is fully open: no WAF gating, no API key,
 standard pagination. The REST API is the sole enumeration surface.
 
-Enumeration walks all posts in ascending post-id order (orderby=id&order=asc)
-behind a persisted positional {page, index, window_after} cursor held in
-OpenCTI connector state. Ascending id is used, not date: post ids are monotonic
-and stable. New posts always receive the highest ids and land on the last page,
-so a positional cursor walked from page 1 is stable for the historical backfill
-and, once it reaches the tail, naturally picks up freshly-appended posts on each
-subsequent poll.
+Enumeration walks all posts in ascending publication-date order
+(orderby=date&order=asc) behind a persisted positional {page, index,
+window_after} cursor held in OpenCTI connector state. New posts carry the
+latest dates and land on the last page, so a positional cursor walked from
+page 1 is stable for the historical backfill and, once it reaches the tail,
+picks up freshly-appended posts on each subsequent poll.
 
 The WordPress REST API caps pagination at 100 pages (10,000 posts with
 per_page=100). When the cursor reaches page 100 on a full page, it shifts the
-query window forward by adding ``after=<date of last processed post>`` and
-resetting to page 1. This sliding-window approach handles any corpus size.
+query window forward by adding ``after=<site-local date of the last processed
+post, minus one second>`` and resetting to page 1. The listing order and the
+window filter use the same field (the post date), so the slide cannot pass
+over a post; the one-second overlap re-reads boundary posts, which the graph
+check then skips.
 
 Some QNS articles redirect to the parent amNewYork (amny.com) domain. Both
 sites share the same ``article`` container structure, so the render service
 handles either transparently. External Reference URLs use the canonical qns.com
 link from the REST API.
 
-PDF rendering is delegated to the centralised pdf-renderer microservice via
-HTTP POST. The service renders the live page with Playwright and returns both
-a PDF and a raw HTML snapshot. The connector uses the ``article`` CSS selector
-to isolate article content and strips site chrome (headers, footers, social
-sharing, comments).
+PDF rendering is delegated to the shared pdf-renderer service through the
+client in microservices/make_pdf.py (render_live_pdf -> POST
+$PDF_RENDERER_URL/render/url, default http://pdf-renderer:8000). The service
+loads the live page, extracts the ``article`` container, strips site chrome
+(share bars, footers, comments, related posts) and returns the PDF bytes. The
+raw HTML snapshot is fetched separately with one plain GET of the post URL.
+
+Failure policy:
+- RendererUnavailable (service down, busy, timed out, 5xx): retried
+  render_retries times with backoff; if it persists the run stops with the
+  cursor left on that post, so the post is retried on the next poll.
+- ContentUnavailable (page reached but no usable article, or URL blocked):
+  the Report is created without a PDF and a warning is logged.
+- A post with no usable date is skipped (never stamped with the import time).
 
 Deduplication and crash-safety
 ------------------------------
@@ -59,29 +70,36 @@ Key decisions
 - Author: "QNS" Organization identity.
 - report_type: "open-source-reporting" (custom open-vocabulary value).
 - Confidence: 50 (Medium band).
-- PDF renderer: centralised pdf-renderer service (Playwright via HTTP).
+- PDF renderer: shared pdf-renderer service (microservices/make_pdf.py).
+- Files: the PDF and the HTML snapshot carry the Report's TLP marking.
 - No WAF gating on API: plain HTTP requests work for enumeration; the render
   service handles page rendering and any redirects.
 
 Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
 """
 
-import base64
 import html as html_mod
 import os
 import re
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 import requests
 import yaml
 from pycti import OpenCTIConnectorHelper, get_config_variable
 
+# The shared microservices/ package is volume-mounted read-only at
+# /microservices, the parent of /app. Required: the renderer client lives there.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
+from microservices.classify_report import classify_report  # noqa: E402
+from microservices.make_pdf import (  # noqa: E402
+    ContentUnavailable,
+    RendererUnavailable,
+    render_live_pdf,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -92,6 +110,10 @@ BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+SOURCE_NAME = "QNS"
+
+CONTENT_SELECTORS = ["article"]
 
 MAX_PER_PAGE = 100
 MAX_WP_PAGES = 100
@@ -122,6 +144,23 @@ def _report_id(link):
 def _slug_from_url(url):
     path = urlparse(url).path.strip("/")
     return path.rsplit("/", 1)[-1] if path else "article"
+
+
+def _window_start(post_date):
+    """Return the after= value that slides the window past a processed post.
+
+    Input:  post_date -- the post's site-local ``date`` (ISO-8601, no zone).
+    Process: subtracts one second so posts sharing the boundary timestamp
+        are listed again (the graph check skips the ones already imported).
+    Output: ISO-8601 string, or None when post_date is missing or malformed.
+    """
+    if not post_date:
+        return None
+    try:
+        dt = datetime.fromisoformat(post_date)
+    except (TypeError, ValueError):
+        return None
+    return (dt - timedelta(seconds=1)).replace(tzinfo=None).isoformat()
 
 
 # --------------------------------------------------------------------------- #
@@ -181,11 +220,6 @@ class QnsConnector:
             isNumber=True, default=3,
         ))
 
-        self.render_url = get_config_variable(
-            "RENDER_SERVICE_URL",
-            ["connector", "render_service_url"], config,
-            default="http://pdf-renderer:8080/render",
-        )
         self.render_timeout = int(get_config_variable(
             "RENDER_TIMEOUT",
             ["connector", "render_timeout"], config,
@@ -229,7 +263,14 @@ class QnsConnector:
     # ------------------------------------------------------------------ #
 
     def _scope_sig(self):
-        return "all"
+        """Return the cursor scope signature.
+
+        Input:  none.
+        Process: names the listing order the positional cursor belongs to; a
+            cursor saved under another order is reset by _process.
+        Output: str.
+        """
+        return "all-date-asc"
 
     def _save_cursor(self, page, index, window_after=None):
         self.helper.set_state({
@@ -356,12 +397,22 @@ class QnsConnector:
     # ------------------------------------------------------------------ #
 
     def _fetch_page(self, page, window_after=None):
+        """Fetch one page of posts in ascending date order.
+
+        Input:
+            page: 1-based page number.
+            window_after: optional after= value (site-local ISO date).
+        Process: GET the posts endpoint with orderby=date&order=asc, so the
+            listing order matches the after= window filter.
+        Output: list of post dicts; [] past the last page (HTTP 400); None on
+            network errors, other non-200 statuses or a non-list body.
+        """
         params = {
             "per_page": self.per_page,
             "page": page,
-            "orderby": "id",
+            "orderby": "date",
             "order": "asc",
-            "_fields": "id,date_gmt,modified_gmt,link,title,excerpt,author,categories",
+            "_fields": "id,date,date_gmt,modified_gmt,link,title,excerpt,author,categories",
         }
         if window_after:
             params["after"] = window_after
@@ -418,34 +469,59 @@ class QnsConnector:
     # PDF rendering (via centralised render service)
     # ------------------------------------------------------------------ #
 
-    def _render_config(self, url):
-        return {
-            "url": url,
-            "content_selector": "article",
-            "hide_selectors": STRIP_SELECTORS,
-            "timeout_sec": self.render_timeout,
-        }
+    def _render_live(self, post, published):
+        """Render the live article to PDF bytes via the shared pdf-renderer.
 
-    def _render_via_service(self, url):
-        resp = self.session.post(
-            self.render_url,
-            json=self._render_config(url),
-            timeout=self.render_timeout + 30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        return (
-            base64.b64decode(data["pdf"]),
-            base64.b64decode(data["html"]),
-            data.get("title"),
+        Input:
+            post: WordPress post dict.
+            published: ISO-8601 published date of the post.
+        Process: POST /render/url through microservices/make_pdf.py with the
+            ``article`` selector, the site chrome strip list, the post title
+            and an author/publisher/date byline.
+        Output: PDF bytes.
+            Raises RendererUnavailable or ContentUnavailable.
+        """
+        url = post.get("link")
+        byline = {"publisher": self.author_name, "published": published[:10]}
+        author = self._author_byline(post)
+        if author:
+            byline["author"] = author
+        return render_live_pdf(
+            url,
+            self._post_title(post) or url,
+            SOURCE_NAME,
+            byline=byline,
+            selectors=CONTENT_SELECTORS,
+            strip=STRIP_SELECTORS,
+            timeout=self.render_timeout,
         )
 
-    def _render_with_retry(self, url):
+    def _render_with_retry(self, post, published):
+        """Return PDF bytes, or None when the page has no usable article.
+
+        Input:
+            post: WordPress post dict.
+            published: ISO-8601 published date of the post.
+        Process: RendererUnavailable (or a non-PDF payload) is retried
+            render_retries times with doubling backoff that starts at the
+            request delay; ContentUnavailable is not retried.
+        Output: PDF bytes; None on ContentUnavailable (a warning is logged).
+            Raises RendererUnavailable after the last failed attempt.
+        """
+        url = post.get("link")
         delay = self.request_delay
+        last_exc = RendererUnavailable("render_retries is 0")
         for attempt in range(1, self.render_retries + 1):
             try:
-                return self._render_via_service(url)
-            except Exception as exc:
+                pdf_bytes = self._render_live(post, published)
+                if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
+                    raise RendererUnavailable("pdf-renderer returned a non-PDF payload")
+                return pdf_bytes
+            except ContentUnavailable as exc:
+                self.helper.log_warning(f"No PDF for {url}: {exc}")
+                return None
+            except RendererUnavailable as exc:
+                last_exc = exc
                 self.helper.log_warning(
                     f"Render attempt {attempt}/{self.render_retries} failed for "
                     f"{url}: {exc}"
@@ -453,13 +529,41 @@ class QnsConnector:
                 if attempt < self.render_retries:
                     time.sleep(delay)
                     delay *= 2
-        return None, None, None
+        raise last_exc
+
+    def _fetch_html(self, url):
+        """Fetch the raw HTML snapshot of an article.
+
+        Input:  url -- article URL (redirects are followed).
+        Process: one plain GET with the connector session.
+        Output: response bytes, or None on any failure (a warning is logged).
+        """
+        try:
+            resp = self.session.get(url, timeout=60)
+            resp.raise_for_status()
+            return resp.content or None
+        except Exception as exc:
+            self.helper.log_warning(f"HTML snapshot fetch failed for {url}: {exc}")
+            return None
 
     # ------------------------------------------------------------------ #
     # Report creation
     # ------------------------------------------------------------------ #
 
     def _create_report(self, post, published, pdf_bytes, html_bytes):
+        """Create the External Reference and Report, then attach the files.
+
+        Input:
+            post: WordPress post dict.
+            published: ISO-8601 published date.
+            pdf_bytes: rendered PDF, or None when the page had no usable article.
+            html_bytes: raw HTML snapshot, or None/empty when unavailable.
+        Process: builds the description from the excerpt, byline and section
+            names; writes the Report with update=True under the URL-derived id;
+            uploads the PDF and the HTML snapshot, each file marked with the
+            Report's TLP marking (fileMarkings).
+        Output: None.
+        """
         url = post.get("link")
         name = self._post_title(post) or url
         description = _strip_html((post.get("excerpt") or {}).get("rendered", ""))
@@ -501,12 +605,14 @@ class QnsConnector:
             update=True,
         )
 
-        self.helper.api.stix_domain_object.add_file(
-            id=report["id"],
-            file_name=f"qns-{slug}.pdf",
-            data=pdf_bytes,
-            mime_type="application/pdf",
-        )
+        if pdf_bytes:
+            self.helper.api.stix_domain_object.add_file(
+                id=report["id"],
+                file_name=f"qns-{slug}.pdf",
+                data=pdf_bytes,
+                mime_type="application/pdf",
+                fileMarkings=[self.marking_id],
+            )
 
         if html_bytes:
             self.helper.api.stix_domain_object.add_file(
@@ -514,6 +620,7 @@ class QnsConnector:
                 file_name=f"qns-raw-{slug}.html",
                 data=html_bytes,
                 mime_type="text/html",
+                fileMarkings=[self.marking_id],
             )
 
         self.helper.log_info(f"Created Report for {url} ({name[:80]})")
@@ -523,6 +630,17 @@ class QnsConnector:
     # ------------------------------------------------------------------ #
 
     def _process(self):
+        """Run one enumeration cycle from the saved cursor.
+
+        Input:  none (reads the cursor from connector state).
+        Process: walks pages in ascending date order from the cursor. Each post
+            is skipped (no link, no usable date, Report exists) or rendered and
+            written; the cursor is saved after every post. When the render
+            service stays unavailable the run stops with the cursor left on
+            that post, so it is retried on the next poll. At page 100 of a
+            full listing the date window slides forward.
+        Output: None; the work record is closed with the outcome counts.
+        """
         state = self.helper.get_state() or {}
 
         current_sig = self._scope_sig()
@@ -549,9 +667,9 @@ class QnsConnector:
 
         processed = 0
         skipped = 0
+        undated = 0
         failed = 0
         stop = False
-        last_post_date = None
 
         page_num = cursor_page
         while not stop:
@@ -578,8 +696,6 @@ class QnsConnector:
                     self._save_cursor(page_num, idx + 1, window_after)
                     continue
 
-                last_post_date = post.get("date_gmt") or post.get("modified_gmt")
-
                 if self.max_reports and processed >= self.max_reports:
                     self.helper.log_info(
                         f"Reached max_reports={self.max_reports}; stopping run."
@@ -587,29 +703,31 @@ class QnsConnector:
                     stop = True
                     break
 
+                published = self._published_iso(post)
+                if not published:
+                    undated += 1
+                    self.helper.log_warning(f"Skipping {url}: no usable date.")
+                    self._save_cursor(page_num, idx + 1, window_after)
+                    continue
+
                 if self.helper.api.report.read(id=_report_id(url)) is not None:
                     skipped += 1
                     self._save_cursor(page_num, idx + 1, window_after)
                     continue
 
-                pdf_bytes, html_bytes, _ = self._render_with_retry(url)
-                if pdf_bytes is None:
+                try:
+                    pdf_bytes = self._render_with_retry(post, published)
+                except RendererUnavailable as exc:
                     failed += 1
                     self.helper.log_warning(
-                        f"Skipping {url}: render failed after retries."
+                        f"Render service unavailable for {url} ({exc}); stopping "
+                        f"run, cursor left on this post for the next poll."
                     )
-                    self._save_cursor(page_num, idx + 1, window_after)
-                    continue
+                    self._save_cursor(page_num, idx, window_after)
+                    stop = True
+                    break
 
-                published = self._published_iso(post)
-                if not published:
-                    published = datetime.now(timezone.utc).strftime(
-                        "%Y-%m-%dT%H:%M:%S+00:00"
-                    )
-                    self.helper.log_warning(
-                        f"No usable date for {url}; using ingestion time."
-                    )
-
+                html_bytes = self._fetch_html(url)
                 self._create_report(post, published, pdf_bytes, html_bytes)
                 processed += 1
                 self._save_cursor(page_num, idx + 1, window_after)
@@ -622,12 +740,13 @@ class QnsConnector:
                 self._save_cursor(page_num, len(posts), window_after)
                 break
 
-            if page_num >= MAX_WP_PAGES and last_post_date:
+            next_window = _window_start(posts[-1].get("date"))
+            if page_num >= MAX_WP_PAGES and next_window:
                 self.helper.log_info(
                     f"Reached WP page limit ({MAX_WP_PAGES}); shifting window "
-                    f"forward past {last_post_date}."
+                    f"forward to after={next_window}."
                 )
-                window_after = last_post_date
+                window_after = next_window
                 page_num = 1
                 cursor_index = 0
                 self._save_cursor(page_num, 0, window_after)
@@ -641,7 +760,7 @@ class QnsConnector:
 
         message = (
             f"Run complete: {processed} created, {skipped} already present, "
-            f"{failed} failed (render)."
+            f"{undated} undated, {failed} failed (render)."
         )
         self.helper.api.work.to_processed(work_id, message)
         self.helper.log_info(message)
