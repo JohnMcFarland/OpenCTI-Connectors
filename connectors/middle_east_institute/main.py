@@ -1,800 +1,514 @@
 """
 Middle East Institute (MEI) OpenCTI connector.
 
-Purpose
--------
-External-import connector that ingests articles from
-https://www.mei.edu as container-only OpenCTI Reports, one per
-article, with the source article attached as a full-fidelity PDF.
+External-import connector that ingests the research and commentary of the
+Middle East Institute (https://mei.edu) as OpenCTI Reports, one per article,
+each with a PDF of the article attached.
 
-Collection model (Playwright listing walk + graph-dedup early-stop)
--------------------------------------------------------------------
-MEI is behind Cloudflare, blocking all non-browser HTTP access. Collection
-therefore uses Playwright for both enumeration and content retrieval.
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
 
-Enumeration walks one or more configurable listing-page base URLs (default:
-/publications and /experts/articles) from page 0 (Drupal-style 0-based ?page=N
-pagination) forward. An early-stop optimisation halts the walk for a given
-listing when an entire page contains only articles already present in the graph,
-since listings default to newest-first.
+- Source: the public "Research & Commentary" listing. The site has no usable
+  feed or API (its RSS feed holds one placeholder post), so the listing is
+  walked newest first: {listing}, then {listing}?pg=2, 3, ... until a page has
+  no new article inside the freshness window (CONNECTOR_MAX_AGE_DAYS), or
+  MAX_LISTING_PAGES is reached.
+- Each listing card gives the article link, the date and the abstract. Only
+  articles inside the window (or with an unreadable date) are then loaded, one
+  plain HTTP GET each, and a loaded page is not loaded again on later polls.
+- Article page: title (h1), exact published time (JSON-LD datePublished),
+  authors, topics, and the body: the sections of <main>, without the related
+  content feeds and the publisher's closing boilerplate.
+- No browser: the pages are served to a plain HTTP client. A 403/429 or a
+  challenge page stops the fetch for that poll; nothing is worked around.
+- PDF: the shared pdf-renderer renders the cleaned body HTML. When the body is
+  thin, the renderer prints the live page instead.
+- Events, podcasts and other non-articles are skipped by URL and card label,
+  and the publisher's own promotion posts by a title/slug regex.
 
-Article pages are fetched via Playwright for content extraction. BeautifulSoup
-extracts the article body from the page. WeasyPrint renders the extracted HTML
-to PDF.
+Report URL form: https://mei.edu/publication/<slug> (no "www.", no trailing
+slash). Articles already held under another spelling of the URL are skipped.
 
-Content scope
--------------
-IN:  Articles, analyses, policy briefs, publications, commentary, reports.
-OUT: Events, exhibitions, podcasts, audio, video.
-
-URL patterns containing /events/, /exhibitions/, /podcasts/, /audio/, /video/
-are filtered during enumeration.
-
-Design philosophy
------------------
-Container-only. Creates Report containers and nothing else: no Domain Objects,
-no Observables, no Relationships, no Labels. Entity extraction is a separate
-downstream phase.
-
-Key decisions
--------------
-- Container type: Report (external intelligence).
-- TLP: CLEAR (public source, no paywall).
-- Author: the "Middle East Institute" Organization identity.
-- report_type: "open-source-reporting" (custom open-vocabulary value).
-- Confidence: 50 (Medium band, policy research institute).
-- Deduplication: graph-driven via deterministic Report STIX ID
-  (uuid5 of article URL). No cursor/state; every poll re-walks the listings
-  with early-stop, which makes an interrupted backfill inherently resumable.
-- PDF rendering: WeasyPrint (Playwright is for navigation only).
-- Browser recycled every ~50 page loads to prevent memory leaks.
-- request_delay: 3 seconds between page loads.
-
-Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
+Targets pycti==6.9.13. ASCII only.
 """
 
-import html as html_mod
+import json
 import os
 import re
 import sys
 import time
-import uuid
 from datetime import datetime, timezone
-from urllib.parse import urlparse, urlencode, urlunparse, parse_qs
+from urllib.parse import urljoin, urlparse
 
-import yaml
+import requests
 from bs4 import BeautifulSoup
-from pycti import OpenCTIConnectorHelper, get_config_variable
-
-# Playwright is imported lazily inside _process() so a syntax/import check of
-# this module does not require the browser stack to be present.
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
-
-
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
-BROWSER_UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+from microservices.freshness import is_fresh  # noqa: E402
+from microservices.make_pdf import ContentUnavailable  # noqa: E402
+from microservices.report_connector import (  # noqa: E402
+    MIN_BODY_CHARS,
+    Article,
+    ReportConnector,
+    report_id,
 )
 
-MAX_LISTING_PAGES = 500  # safety cap per listing URL
+USER_AGENT = "opencti-connector-middle-east-institute/1.0"
+MAX_LISTING_PAGES = 50          # hard stop; the freshness window normally ends the walk
+HTTP_TIMEOUT = 60               # seconds per page
+CHALLENGE_TITLES = ("just a moment", "attention required")
 
-BROWSER_RECYCLE_EVERY = 50
+# Path segments that mark out-of-scope content (old and new site spellings).
+SKIP_SEGMENTS = frozenset({
+    "event", "events", "exhibition", "exhibitions", "podcast", "podcasts",
+    "audio", "video", "videos", "gallery", "calendar", "person", "about",
+    "staff", "donate", "careers", "contact", "press-room",
+})
+# Card labels that mark out-of-scope content.
+SKIP_LABELS = frozenset({"podcast", "event", "video", "audio", "exhibition"})
 
-CHALLENGE_MARKERS = ("just a moment", "attention required", "cf-browser-verification")
-
-MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
-
-# URL path segments that indicate out-of-scope content.
-SKIP_URL_SEGMENTS = ("/events/", "/exhibitions/", "/podcasts/", "/audio/", "/video/")
-
-# Article body-field selectors, tried in priority order.
-CONTENT_SELECTORS = [
-    ".field--name-body",
-    ".node__content",
-    ".article-content",
-    "article .content",
-]
-
-# Elements to strip from extracted article content.
+# Parts removed from the article body before rendering.
 STRIP_SELECTORS = [
-    "nav",
-    "footer",
-    ".sidebar",
-    ".related-content",
-    ".social-share",
-    ".comments",
-    "script",
-    "style",
-    ".ad-container",
-    ".newsletter-signup",
-    "iframe",
-    "noscript",
-    ".breadcrumb",
-    ".pager",
-    ".share-links",
-    ".social-media",
-    ".print-link",
+    "script", "style", "iframe", "noscript", "form", "nav", "svg",
+    ".feed", ".research-feature", ".social-anchor-group", ".image__loading",
+    "a.standard-button",
 ]
+# A body section that starts with this text is the publisher's closing notice.
+BOILERPLATE_RE = re.compile(
+    r"^\s*the middle east institute \(mei\) is an independent, non-?partisan", re.IGNORECASE)
 
-def _strip_html(value):
-    """Remove HTML tags and decode entities."""
-    if not value:
+# Default promotion rule: the publisher's own event, fundraising and hiring
+# posts. Matched case-insensitively against the title and the URL slug with
+# hyphens read as spaces. Override with MEI_PROMO_EXCLUDE; "off" = rule off.
+DEFAULT_PROMO_EXCLUDE = (
+    r"\bwebinar\b|\bsave the date\b|\bregister (now|today|here)\b|"
+    r"\bannual (gala|banquet)\b|\bgiving tuesday\b|\bdonate (now|today|to mei)\b|"
+    r"\bsupport mei\b|\binternships?\b|\bjob opening"
+)
+
+DATE_FORMATS = ("%B %d, %Y", "%b %d, %Y", "%B %Y")
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers
+# --------------------------------------------------------------------------- #
+
+def squash(value):
+    """
+    Input:  a string, or a BeautifulSoup tag, or None.
+    Process: take its text and collapse white space.
+    Output: plain text ("" for None).
+    """
+    if value is None:
         return ""
-    return html_mod.unescape(re.sub(r"<[^>]+>", "", value)).strip()
+    text = value if isinstance(value, str) else value.get_text(" ")
+    return " ".join(text.split())
 
 
-def _should_skip_url(url):
-    """Return True if the URL matches an out-of-scope pattern."""
-    path = urlparse(url).path.lower()
-    return any(seg in path for seg in SKIP_URL_SEGMENTS)
+def canonical_url(href, base):
+    """
+    Input:  a link from a listing page and the URL it was found on.
+    Process: make it absolute; keep the path only; drop "www." and the
+             trailing slash.
+    Output: "https://mei.edu/<path>", or "" for a link off the site.
+    """
+    parsed = urlparse(urljoin(base, href or ""))
+    host = re.sub(r"^www\.", "", parsed.netloc.lower())
+    path = parsed.path.rstrip("/")
+    if host != re.sub(r"^www\.", "", urlparse(base).netloc.lower()) or not path:
+        return ""
+    return f"https://{host}{path}"
 
 
-def _build_listing_url(base_url, page_num):
-    """Build a Drupal-style paginated listing URL (?page=N, 0-based)."""
-    parsed = urlparse(base_url)
-    params = parse_qs(parsed.query)
-    params["page"] = [str(page_num)]
-    new_query = urlencode(params, doseq=True)
-    return urlunparse(parsed._replace(query=new_query))
+def url_variants(url):
+    """
+    Input:  a canonical article URL.
+    Process: list the spellings another version of the connector could have
+             stored: with and without "www." and the trailing slash.
+    Output: list of URLs, the canonical one first.
+    """
+    rest = url.split("://", 1)[1]
+    return [f"https://{www}{rest}{slash}" for www in ("", "www.") for slash in ("", "/")]
 
 
-class MEIConnector:
-    """External-import connector that mirrors MEI articles into Reports."""
+def in_scope(url, label=""):
+    """
+    Input:  a canonical URL and the card label ("Analysis", "Podcast", ...).
+    Process: at least two path segments, no out-of-scope segment or label.
+    Output: True when the link is an article to collect.
+    """
+    segments = [s for s in urlparse(url).path.lower().split("/") if s]
+    return (len(segments) >= 2 and not SKIP_SEGMENTS.intersection(segments)
+            and label.strip().lower() not in SKIP_LABELS)
 
-    def __init__(self):
-        config_file_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )
-        config = {}
-        if os.path.isfile(config_file_path):
-            with open(config_file_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
 
-        self.helper = OpenCTIConnectorHelper(config)
-
-        # --- Source configuration ------------------------------------------ #
-        self.base_url = get_config_variable(
-            "MEI_BASE_URL", ["middle_east_institute", "base_url"], config,
-            default="https://www.mei.edu",
-        ).rstrip("/")
-
-        listing_urls_raw = get_config_variable(
-            "MEI_LISTING_URLS", ["middle_east_institute", "listing_urls"], config,
-            default="/publications,/experts/articles",
-        )
-        self.listing_urls = [
-            f"{self.base_url}{u.strip()}" if u.strip().startswith("/")
-            else u.strip()
-            for u in listing_urls_raw.split(",")
-            if u.strip()
-        ]
-
-        self.poll_interval = get_config_variable(
-            "MEI_POLL_INTERVAL", ["middle_east_institute", "poll_interval"], config,
-            isNumber=True, default=21600,
-        )
-
-        self.request_delay = get_config_variable(
-            "MEI_REQUEST_DELAY", ["middle_east_institute", "request_delay"], config,
-            isNumber=True, default=3,
-        )
-
-        self.max_reports = get_config_variable(
-            "MEI_MAX_REPORTS", ["middle_east_institute", "max_reports"], config,
-            isNumber=True, default=0,
-        )
-
-        # --- Render configuration ------------------------------------------ #
-        self.nav_timeout_ms = get_config_variable(
-            "MEI_PLAYWRIGHT_NAV_TIMEOUT", ["middle_east_institute", "playwright_nav_timeout"], config,
-            isNumber=True, default=60000,
-        )
-        self.render_retries = get_config_variable(
-            "MEI_RENDER_RETRIES", ["middle_east_institute", "render_retries"], config,
-            isNumber=True, default=3,
-        )
-        self.pdf_render_timeout = get_config_variable(
-            "MEI_PDF_RENDER_TIMEOUT",
-            ["middle_east_institute", "pdf_render_timeout"],
-            config,
-            isNumber=True,
-            default=120,
-        )
-
-        # --- Report field configuration ------------------------------------ #
-        self.confidence = get_config_variable(
-            "MEI_CONFIDENCE", ["middle_east_institute", "confidence"], config,
-            isNumber=True, default=50,
-        )
-        self.report_type = get_config_variable(
-            "MEI_REPORT_TYPE", ["middle_east_institute", "report_type"], config,
-            default="open-source-reporting",
-        )
-        self.tlp_name = get_config_variable(
-            "MEI_TLP", ["middle_east_institute", "tlp"], config,
-            default="TLP:CLEAR",
-        )
-        self.author_name = get_config_variable(
-            "MEI_AUTHOR_NAME", ["middle_east_institute", "author_name"], config,
-            default="Middle East Institute",
-        )
-
-        self.author_id = None
-        self.marking_id = None
-
-    # ------------------------------------------------------------------ #
-    # Initialisation
-    # ------------------------------------------------------------------ #
-
-    def _resolve_graph_references(self):
-        author = self.helper.api.identity.create(
-            type="Organization",
-            name=self.author_name,
-            description="Nonpartisan policy research institute focused on the "
-                        "Middle East, based in Washington, D.C. Source "
-                        "organization for ingested reports.",
-        )
-        self.author_id = author["id"]
-        self.helper.log_info(f"Resolved author identity: {self.author_id}")
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(
-                f"Could not resolve marking '{self.tlp_name}'. Refusing to create "
-                f"Reports without a resolved marking UUID."
-            )
-        self.marking_id = marking["id"]
-        self.helper.log_info(f"Resolved marking {self.tlp_name}: {self.marking_id}")
-
+def parse_date(raw):
+    """
+    Input:  an ISO 8601 or US-style date string, or None.
+    Process: parse it; a date without a time zone is UTC.
+    Output: ISO 8601 string, or None when missing or unparseable.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+    except ValueError:
+        pass
+    for fmt in DATE_FORMATS:
         try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type,
-                category="report_types_ov",
-                description="Open-source reporting ingested from public OSINT publishers.",
-            )
-            self.helper.log_info(f"Ensured report_type vocabulary value: {self.report_type}")
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc}). "
-                f"Add it under Settings -> Taxonomies -> Report types if missing."
-            )
+            return datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc).isoformat()
+        except ValueError:
+            continue
+    return None
 
-    # ------------------------------------------------------------------ #
-    # Deduplication
-    # ------------------------------------------------------------------ #
 
-    @staticmethod
-    def _report_id(url):
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, url))
+def parse_listing(page_html, page_url):
+    """
+    Input:  listing page HTML and its URL.
+    Process: read every article card: link, title, label, date, abstract;
+             keep the in-scope ones, each URL once.
+    Output: (list of item dicts, number of cards on the page).
+    """
+    soup = BeautifulSoup(page_html or "", "lxml")
+    items, seen = [], set()
+    cards = soup.select("article.article-card")
+    for card in cards:
+        link = card.select_one("a.overlink[href]")
+        if link is None:
+            continue
+        url = canonical_url(link["href"], page_url)
+        if not url or url in seen or not in_scope(url, squash(card.select_one(".tag"))):
+            continue
+        seen.add(url)
+        items.append({
+            "url": url,
+            "card_title": squash(card.select_one(".article-card__title")) or squash(link),
+            "card_date": parse_date(squash(card.select_one(".meta-list__item--date"))),
+            "abstract": squash(card.select_one(".article-card__abstract")),
+        })
+    return items, len(cards)
 
-    def _already_ingested(self, url):
-        return self.helper.api.report.read(id=self._report_id(url)) is not None
 
-    # ------------------------------------------------------------------ #
-    # Cloudflare challenge detection
-    # ------------------------------------------------------------------ #
+def json_ld_date(soup):
+    """
+    Input:  BeautifulSoup of an article page.
+    Process: first JSON-LD node (plain, list or @graph) with datePublished.
+    Output: the date string, or None.
+    """
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(script.string or "")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        nodes = data if isinstance(data, list) else [data]
+        for node in list(nodes):
+            if isinstance(node, dict) and isinstance(node.get("@graph"), list):
+                nodes = nodes + node["@graph"]
+        for node in nodes:
+            if isinstance(node, dict) and node.get("datePublished"):
+                return node["datePublished"]
+    return None
 
-    def _check_cloudflare(self, page, label):
-        """Return True if a Cloudflare challenge is detected and persists.
 
-        On first detection, waits 5 seconds and reloads. Returns True only if
-        the challenge is still present after the retry.
-        """
-        page_text = (page.inner_text("body") or "").lower()[:2000]
-        if not any(marker in page_text for marker in CHALLENGE_MARKERS):
-            return False
-        self.helper.log_warning(
-            f"Cloudflare challenge on {label}; waiting 5s and reloading."
-        )
-        time.sleep(5)
-        page.reload(wait_until="networkidle", timeout=self.nav_timeout_ms)
-        page_text = (page.inner_text("body") or "").lower()[:2000]
-        if any(marker in page_text for marker in CHALLENGE_MARKERS):
-            self.helper.log_warning(
-                f"Cloudflare challenge persists on {label}."
-            )
-            return True
-        return False
-
-    # ------------------------------------------------------------------ #
-    # Listing-page enumeration (Playwright)
-    # ------------------------------------------------------------------ #
-
-    def _scrape_listing_page(self, page, listing_url, page_num):
-        """Navigate to a listing page and return unique article URLs.
-
-        Returns a list of URLs on success, an empty list if the page is
-        genuinely empty (end-of-data), or None on transient failure
-        (Cloudflare challenge, network error).
-        """
-        url = _build_listing_url(listing_url, page_num)
-        page.goto(url, wait_until="networkidle", timeout=self.nav_timeout_ms)
-
-        if self._check_cloudflare(page, f"listing page {page_num}"):
-            return None
-
-        base_url = self.base_url
-        article_urls = page.evaluate(
-            """
-            (baseUrl) => {
-              // Look for article links in the main content area.
-              const containers = [
-                document.querySelector('.view-content'),
-                document.querySelector('.views-element-container'),
-                document.querySelector('main .content'),
-                document.querySelector('main'),
-                document.querySelector('#content'),
-                document.querySelector('.layout-content'),
-              ];
-              const container = containers.find(c => c !== null) || document.body;
-
-              const links = container.querySelectorAll('a[href]');
-              const seen = new Set();
-              const urls = [];
-              for (const a of links) {
-                let href = a.href;
-                if (!href) continue;
-                // Normalise: strip trailing slash for dedup
-                href = href.replace(/\\/+$/, '');
-                if (!href.startsWith(baseUrl)) continue;
-
-                const path = new URL(href).pathname;
-                // Must have at least 2 path segments (section + article slug)
-                const segments = path.split('/').filter(Boolean);
-                if (segments.length < 2) continue;
-
-                // Skip non-content patterns
-                const lower = path.toLowerCase();
-                if (/\\/(events|exhibitions|podcasts|audio|video|about|staff|donate|careers|contact|press-room|gallery|calendar)\\//i.test(lower)) continue;
-                // Skip listing/section pages that end in common section names
-                if (/^\\/(publications|experts|articles|programs|topics|regions)\\/?$/i.test(lower)) continue;
-                // Skip anchor-only or query-only links
-                if (href.includes('#') && href.split('#')[0] === '') continue;
-
-                if (!seen.has(href)) {
-                  seen.add(href);
-                  urls.push(href);
-                }
-              }
-              return urls;
-            }
-            """,
-            base_url,
-        )
-        return article_urls or []
-
-    # ------------------------------------------------------------------ #
-    # Article content extraction (Playwright + BS4)
-    # ------------------------------------------------------------------ #
-
-    def _extract_article(self, page, url):
-        """Navigate to an article page and extract metadata + body HTML.
-
-        Returns (meta_dict, body_html_string) or (None, None) on failure.
-        Meta dict keys: title, published, description, topics, author.
-        """
-        page.goto(url, wait_until="networkidle", timeout=self.nav_timeout_ms)
-
-        if self._check_cloudflare(page, f"article {url}"):
-            raise RuntimeError("Cloudflare challenge persists after reload")
-
-        # --- Metadata extraction via JS -------------------------------- #
-        meta = page.evaluate(
-            """
-            () => {
-              // Title
-              const h1 = document.querySelector('h1');
-              const title = h1 ? h1.textContent.trim() : document.title;
-
-              // Published date: <time> element, meta tags, or field
-              let published = null;
-              const timeEl = document.querySelector('time[datetime]');
-              if (timeEl) {
-                published = timeEl.getAttribute('datetime');
-              }
-              if (!published) {
-                const metaDate = document.querySelector(
-                  'meta[property="article:published_time"]'
-                );
-                if (metaDate) published = metaDate.getAttribute('content');
-              }
-              if (!published) {
-                const dateField = document.querySelector(
-                  '.field--name-field-date, .field--name-created, ' +
-                  '.date-display-single, .publication-date, .post-date'
-                );
-                if (dateField) published = dateField.textContent.trim();
-              }
-
-              // Description
-              const ogDesc = document.querySelector(
-                'meta[property="og:description"]'
-              );
-              let description = ogDesc ? ogDesc.getAttribute('content') : '';
-              if (!description) {
-                const metaDesc = document.querySelector(
-                  'meta[name="description"]'
-                );
-                description = metaDesc ? metaDesc.getAttribute('content') : '';
-              }
-
-              // Topics / taxonomy terms
-              const topicEls = document.querySelectorAll(
-                '.field--name-field-topics a, ' +
-                '.field--name-field-tags a, ' +
-                '.field--name-field-categories a, ' +
-                '.taxonomy-term a, ' +
-                '.field--name-field-program a, ' +
-                '.field--name-field-regions a, ' +
-                '.field--name-field-country a'
-              );
-              const topics = [];
-              const topicSet = new Set();
-              for (const el of topicEls) {
-                const t = el.textContent.trim();
-                if (t && !topicSet.has(t)) {
-                  topicSet.add(t);
-                  topics.push(t);
-                }
-              }
-
-              // Author byline
-              const authorEl = document.querySelector(
-                '.field--name-field-author, ' +
-                '.field--name-field-authors, ' +
-                '.author-name, ' +
-                '.byline, ' +
-                '.field--name-field-expert'
-              );
-              const author = authorEl ? authorEl.textContent.trim() : null;
-
-              return { title, published, description, topics, author };
-            }
-            """
-        )
-
-        # --- Body extraction via BS4 ----------------------------------- #
-        page_html = page.content()
-        soup = BeautifulSoup(page_html, "lxml")
-
-        content = None
-        for selector in CONTENT_SELECTORS:
-            content = soup.select_one(selector)
-            if content:
-                break
-
-        if not content:
-            return meta, None
-
-        # Strip cruft elements.
-        for sel in STRIP_SELECTORS:
-            for el in content.select(sel):
+def parse_article(page_html):
+    """
+    Input:  article page HTML.
+    Process: title, date, authors and topics from the page head; body = the
+             blocks of <main> without feeds, buttons and the closing notice.
+    Output: dict {title, published, author, topics, description, html, text}.
+    """
+    soup = BeautifulSoup(page_html or "", "lxml")
+    published = parse_date(json_ld_date(soup)) or parse_date(
+        squash(soup.select_one(".post-hero .meta-list__item--date")))
+    og = soup.find("meta", property="og:description")
+    parts, texts = [], []
+    main_el = soup.select_one("main")
+    for block in (main_el.find_all(True, recursive=False) if main_el is not None else []):
+        classes = block.get("class") or []
+        if "feed" in classes or "research-feature" in classes or block.name in ("script", "style"):
+            continue
+        for selector in STRIP_SELECTORS:
+            for el in block.select(selector):
                 el.decompose()
+        text = squash(block)
+        if BOILERPLATE_RE.match(text) or not (text or block.find("img")):
+            continue
+        parts.append(str(block))
+        texts.append(text)
+    return {
+        "title": squash(soup.select_one("h1")),
+        "published": published,
+        "author": ", ".join(squash(a) for a in soup.select(".post-hero__author__name")),
+        "topics": [squash(a) for a in soup.select(".post-hero__topics a")],
+        "description": squash((og.get("content") if og else "") or ""),
+        "html": "\n".join(parts),
+        "text": " ".join(t for t in texts if t),
+    }
 
-        # Resolve relative image URLs to absolute.
-        for img in content.find_all("img"):
-            src = img.get("src", "")
-            if src and not src.startswith(("http://", "https://", "data:")):
-                img["src"] = f"{self.base_url}{src}" if src.startswith("/") else f"{self.base_url}/{src}"
 
-        body_html = str(content)
-        return meta, body_html
+# --------------------------------------------------------------------------- #
+# Connector
+# --------------------------------------------------------------------------- #
+
+class Blocked(Exception):
+    """The site refused the request (403, 429 or a challenge page)."""
+
+
+class MiddleEastInstituteConnector(ReportConnector):
+    """Mirrors MEI research and commentary into Reports (source parts only)."""
+
+    NAME = "Middle East Institute"
+    AUTHOR_DESCRIPTION = ("Nonpartisan policy research institute focused on the "
+                          "Middle East, based in Washington, D.C. Source "
+                          "organization for ingested reports.")
+    FILE_PREFIX = "mei"
+    RENDER_MODE = "html"
+    REFERENCE_DESCRIPTION = "Source article on mei.edu"
+    MAIN_FILE = __file__
+
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings (fail-closed on a bad promotion
+                 regex); prepare the HTTP session.
+        Output: None.
+        """
+        base = get_config_variable(
+            "MEI_BASE_URL", ["middle_east_institute", "base_url"], config,
+            default="https://mei.edu").rstrip("/")
+        raw = get_config_variable(
+            "MEI_LISTING_URLS", ["middle_east_institute", "listing_urls"], config,
+            default="/research-commentary-publications/")
+        self.listing_urls = [urljoin(base + "/", u.strip()) for u in raw.split(",") if u.strip()]
+        promo = (get_config_variable(
+            "MEI_PROMO_EXCLUDE", ["middle_east_institute", "promo_exclude"], config,
+            default=DEFAULT_PROMO_EXCLUDE) or "").strip() or DEFAULT_PROMO_EXCLUDE
+        try:
+            self.promo_re = (re.compile(promo, re.IGNORECASE)
+                             if promo.lower() != "off" else None)
+        except re.error as exc:
+            raise RuntimeError(f"MEI_PROMO_EXCLUDE is not a valid regex ({exc}): {promo!r}. "
+                               "Refusing to start.")
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": USER_AGENT})
+        self.page_cache = {}        # article URL -> parsed page, for the URLs of the last poll
+        self.last_stats = {}
 
     # ------------------------------------------------------------------ #
-    # PDF rendering (WeasyPrint)
+    # Fetch
     # ------------------------------------------------------------------ #
 
-    def _render_with_retry(self, title, byline, content_html, source_url):
-        """Retry PDF rendering with exponential backoff."""
-        delay = self.request_delay
-        for attempt in range(1, self.render_retries + 1):
+    def get_page(self, url):
+        """
+        Input:  a page URL.
+        Process: one plain GET.
+        Output: the response.
+        Raises: Blocked on 403/429 or a challenge page; requests errors otherwise.
+        """
+        resp = self.session.get(url, timeout=HTTP_TIMEOUT)
+        title = re.search(r"<title[^>]*>([^<]*)", resp.text[:20000], re.IGNORECASE)
+        head = (title.group(1) if title else "").lower()
+        if resp.status_code in (403, 429) or any(m in head for m in CHALLENGE_TITLES):
+            raise Blocked(f"{url}: HTTP {resp.status_code}, site refused the request")
+        resp.raise_for_status()
+        return resp
+
+    def walk_listing(self, listing_url, seen):
+        """
+        Input:  a listing URL and the set of URLs already found this poll.
+        Process: read page 1, then ?pg=2, 3, ... (on the URL page 1 redirected
+                 to) until a page has no new card in the window.
+        Output: (items in or possibly in the window, cards read). An undated
+                card is kept; its page may carry a date.
+        Raises: Blocked, or a requests error on page 1.
+        """
+        kept, cards_total, base = [], 0, listing_url
+        for page in range(1, MAX_LISTING_PAGES + 1):
+            if page == 1:
+                resp = self.get_page(listing_url)
+                base = resp.url.split("?", 1)[0]
+            else:
+                time.sleep(self.request_delay)
+                try:
+                    resp = self.get_page(f"{base}?pg={page}")
+                except requests.RequestException as exc:
+                    self.log("warning", f"Listing page {page} of {base} failed ({exc}); "
+                                        "using the items already read.")
+                    break
+            items, cards = parse_listing(resp.text, base)
+            cards_total += cards
+            new = [i for i in items if i["url"] not in seen]
+            seen.update(i["url"] for i in new)
+            kept.extend(i for i in new if i["card_date"] is None or is_fresh(i["card_date"])[0])
+            if not any(i["card_date"] and is_fresh(i["card_date"])[0] for i in new):
+                break
+        return kept, cards_total
+
+    def fetch_items(self):
+        """
+        Input:  none.
+        Process: walk every listing, then load the article pages found there,
+                 request_delay seconds apart (pages loaded on the last poll
+                 are reused). A refusal by the site ends the fetch.
+        Output: list of item dicts (with "page", or "error"), or None when no
+                listing gave a single article card.
+        """
+        items, seen, cards = [], set(), 0
+        blocked = ""
+        for listing in self.listing_urls:
             try:
-                return render_html_to_pdf(title, str(content_html), source_url, timeout=self.pdf_render_timeout)
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"PDF render attempt {attempt}/{self.render_retries} failed "
-                    f"for {source_url}: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay *= 2
-        return None
-
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _slug_from_url(url):
-        return urlparse(url).path.strip("/").rsplit("/", 1)[-1] or "article"
-
-    @staticmethod
-    def _parse_published(raw):
-        """Parse a date string into ISO-8601; return None if unparseable."""
-        if not raw:
-            return None
-        raw = raw.strip()
-        # ISO-8601 datetime
-        if re.match(r"\d{4}-\d{2}-\d{2}", raw):
-            try:
-                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                return dt.isoformat()
-            except (TypeError, ValueError):
-                pass
-        # Common US date formats
-        for fmt in ("%B %d, %Y", "%b %d, %Y", "%m/%d/%Y", "%B %Y"):
-            try:
-                dt = datetime.strptime(raw, fmt)
-                return dt.replace(tzinfo=timezone.utc).isoformat()
-            except ValueError:
+                found, count = self.walk_listing(listing, seen)
+            except Blocked as exc:
+                blocked = str(exc)
+                self.log("error", f"Site refused the listing: {blocked}")
+                break
+            except requests.RequestException as exc:
+                self.log("error", f"Listing {listing} failed: {exc}")
                 continue
-        return None
+            if not count:
+                self.log("error", f"Listing {listing} has no article cards (template changed?).")
+            items.extend(found)
+            cards += count
+        if not cards:
+            return None
+        cache = {}
+        for item in items:
+            url = item["url"]
+            if url in self.page_cache:
+                item["page"] = cache[url] = self.page_cache[url]
+                continue
+            if blocked:
+                item["error"] = "site refused an earlier request this poll"
+                continue
+            time.sleep(self.request_delay)
+            try:
+                item["page"] = cache[url] = parse_article(self.get_page(url).text)
+            except Blocked as exc:
+                blocked = item["error"] = str(exc)
+                self.log("error", f"Site refused an article page: {blocked}")
+            except requests.RequestException as exc:
+                item["error"] = f"{type(exc).__name__}: {exc}"
+                self.log("warning", f"Article page failed, retried next poll: {url} ({exc})")
+        self.page_cache = cache
+        self.last_stats = {"cards": cards, "loaded": len(cache)}
+        return items
 
-    def _create_report(self, url, meta, pdf_bytes):
-        """Create an OpenCTI Report with attached PDF."""
-        name = _strip_html(meta.get("title") or "")
-        # Clean trailing site name from title
-        name = re.sub(
-            r"\s*[-|]\s*Middle East Institute\s*$", "", name, flags=re.I
-        ).strip()
-        if not name:
-            name = self._slug_from_url(url)
+    # ------------------------------------------------------------------ #
+    # Kit hooks
+    # ------------------------------------------------------------------ #
 
-        description_parts = []
-        if meta.get("author"):
-            description_parts.append(f"By {_strip_html(meta['author'])}.")
-        if meta.get("topics"):
-            description_parts.append(f"Topics: {', '.join(meta['topics'])}.")
-        raw_desc = _strip_html(meta.get("description") or "")
-        if raw_desc:
-            description_parts.append(raw_desc)
-        description = " ".join(description_parts)
+    def item_url(self, item):
+        """Input: an item. Output: its canonical article URL."""
+        return item.get("url") or ""
 
-        published = self._parse_published(meta.get("published"))
-        if not published:
-            self.helper.log_warning(
-                f"Skipping {url}: no usable published date found."
-            )
+    def item_published(self, item):
+        """Input: an item. Output: the page's published time, else the card date, else None."""
+        return (item.get("page") or {}).get("published") or item.get("card_date")
+
+    def is_promotion(self, item):
+        """
+        Input:  an item.
+        Process: test the promotion regex on the title and on the URL slug
+                 with hyphens read as spaces.
+        Output: True for a publisher promotion post.
+        """
+        if self.promo_re is None:
             return False
+        title = (item.get("page") or {}).get("title") or item.get("card_title") or ""
+        slug = self.item_url(item).rsplit("/", 1)[-1].replace("-", " ")
+        return bool(self.promo_re.search(title) or self.promo_re.search(slug))
 
-        external_reference = self.helper.api.external_reference.create(
-            source_name=self.author_name,
-            url=url,
-            description="Source article on mei.edu",
+    def skip_reason(self, item):
+        """
+        Input:  an item.
+        Process: page not loaded, promotion post, the kit's checks, an article
+                 without any text; then, with OpenCTI connected, an article
+                 already held under another spelling of its URL.
+        Output: a reason string, or None when the item may be written.
+        """
+        if item.get("error"):
+            return f"article page unavailable ({item['error']})"
+        if self.is_promotion(item):
+            return "publisher promotion"
+        why = super().skip_reason(item)
+        if why:
+            return why
+        page = item.get("page") or {}
+        if not (page.get("text") or page.get("description") or item.get("abstract")):
+            return "no article text"
+        if self.helper is None:
+            return None
+        url = self.item_url(item)
+        try:
+            if self.helper.api.report.read(id=report_id(url)) is not None:
+                return None                     # the kit counts it as already present
+            ref = self.helper.api.external_reference.read(filters={
+                "mode": "and", "filterGroups": [],
+                "filters": [{"key": "url", "values": url_variants(url)}]})
+        except Exception as exc:  # noqa: BLE001 - retried next poll, never duplicated
+            return f"reference lookup failed ({exc})"
+        return "already ingested by an earlier version" if ref else None
+
+    def build_article(self, item):
+        """
+        Input:  an item with its parsed page.
+        Process: description = authors, topics and the abstract; the body HTML
+                 for the PDF and its text for the classifier.
+        Output: Article.
+        """
+        page = item.get("page") or {}
+        abstract = item.get("abstract") or page.get("description") or ""
+        bits = []
+        if page.get("author"):
+            bits.append(f"By {page['author']}.")
+        if page.get("topics"):
+            bits.append(f"Topics: {', '.join(page['topics'])}.")
+        if abstract:
+            bits.append(abstract)
+        return Article(
+            url=item["url"],
+            title=page.get("title") or item.get("card_title") or item["url"].rsplit("/", 1)[-1],
+            published=self.item_published(item),
+            summary=" ".join(bits),
+            html=page.get("html") or "",
+            text=page.get("text") or abstract,
+            byline={"author": page["author"]} if page.get("author") else None,
         )
 
-        _report_types = classify_report(
-            title=name, description=description, content=description or "",
-            source="Middle East Institute", source_url=url,
-            default_types=[self.report_type],
-        )
-
-        report = self.helper.api.report.create(
-            stix_id=self._report_id(url),
-            name=name,
-            description=description,
-            published=published,
-            report_types=_report_types,
-            confidence=self.confidence,
-            createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[external_reference["id"]],
-            update=True,
-        )
-
-        file_name = f"mei-{self._slug_from_url(url)}.pdf"
-        if len(pdf_bytes) > MAX_PDF_BYTES:
-            self.helper.log_warning(
-                f"Skipping oversized PDF for {url} ({len(pdf_bytes):,} bytes)."
-            )
-        else:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"],
-                file_name=file_name,
-                data=pdf_bytes,
-                mime_type="application/pdf",
-            )
-        self.helper.log_info(f"Created Report for {url} ({name[:80]})")
-        return True
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        from playwright.sync_api import sync_playwright
-
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "MEI enumeration run"
-        )
-
-        processed = 0
-        skipped = 0
-        failed = 0
-
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
-            renders_since_recycle = 0
+    def render(self, article):
+        """
+        Input:  an Article.
+        Process: normally the kit's HTML render. A body under MIN_BODY_CHARS
+                 is printed from the live page instead; if the renderer
+                 refuses that page, the kit's summary fallback is used.
+        Output: (PDF bytes, short).
+        Raises: RendererUnavailable, ContentUnavailable.
+        """
+        if len(article.get("text") or "") < MIN_BODY_CHARS:
+            self.RENDER_MODE = "url"
             try:
-                listing_ctx = browser.new_context(user_agent=BROWSER_UA)
-                listing_page = listing_ctx.new_page()
-
-                for listing_url in self.listing_urls:
-                    self.helper.log_info(
-                        f"Walking listing: {listing_url}"
-                    )
-
-                    for page_num in range(0, MAX_LISTING_PAGES):
-                        if self.max_reports and processed >= self.max_reports:
-                            self.helper.log_info(
-                                f"Reached MEI_MAX_REPORTS={self.max_reports}; stopping."
-                            )
-                            break
-
-                        article_urls = self._scrape_listing_page(
-                            listing_page, listing_url, page_num
-                        )
-                        if article_urls is None:
-                            self.helper.log_warning(
-                                f"Listing {listing_url} page {page_num}: "
-                                f"transient failure; skipping to next page."
-                            )
-                            time.sleep(self.request_delay)
-                            continue
-                        if not article_urls:
-                            self.helper.log_info(
-                                f"Listing {listing_url} page {page_num}: "
-                                f"no articles found; enumeration complete for this listing."
-                            )
-                            break
-
-                        self.helper.log_info(
-                            f"Listing {listing_url} page {page_num}: "
-                            f"{len(article_urls)} articles"
-                        )
-
-                        all_known = True
-                        for article_url in article_urls:
-                            if self.max_reports and processed >= self.max_reports:
-                                break
-
-                            # Apply URL filter (skip events, exhibitions, etc.)
-                            if _should_skip_url(article_url):
-                                all_known = False
-                                continue
-
-                            if self._already_ingested(article_url):
-                                skipped += 1
-                                continue
-
-                            all_known = False
-
-                            # Recycle browser if needed.
-                            if renders_since_recycle >= BROWSER_RECYCLE_EVERY:
-                                listing_page.close()
-                                listing_ctx.close()
-                                browser.close()
-                                browser = pw.chromium.launch(
-                                    args=["--no-sandbox", "--disable-dev-shm-usage"]
-                                )
-                                renders_since_recycle = 0
-                                listing_ctx = browser.new_context(user_agent=BROWSER_UA)
-                                listing_page = listing_ctx.new_page()
-
-                            # Extract article content via a separate context.
-                            article_ctx = browser.new_context(
-                                viewport={"width": 1280, "height": 1696},
-                                user_agent=BROWSER_UA,
-                            )
-                            article_page = article_ctx.new_page()
-                            try:
-                                meta, body_html = self._extract_article(
-                                    article_page, article_url
-                                )
-                            except Exception as exc:
-                                self.helper.log_warning(
-                                    f"Article extraction failed for {article_url}: {exc}"
-                                )
-                                failed += 1
-                                time.sleep(self.request_delay)
-                                continue
-                            finally:
-                                renders_since_recycle += 1
-                                article_page.close()
-                                article_ctx.close()
-
-                            if not body_html:
-                                self.helper.log_warning(
-                                    f"Skipping {article_url}: no article content found."
-                                )
-                                failed += 1
-                                time.sleep(self.request_delay)
-                                continue
-
-                            if not meta:
-                                meta = {}
-
-                            title = _strip_html(meta.get("title") or "")
-                            byline_parts = []
-                            if meta.get("author"):
-                                byline_parts.append(_strip_html(meta["author"]))
-                            if meta.get("topics"):
-                                byline_parts.append(", ".join(meta["topics"]))
-                            byline = "  |  ".join(byline_parts) if byline_parts else ""
-
-                            pdf_bytes = self._render_with_retry(
-                                title, byline, body_html, article_url
-                            )
-                            if pdf_bytes is None:
-                                failed += 1
-                                self.helper.log_warning(
-                                    f"Skipping {article_url}: PDF render failed after retries."
-                                )
-                                time.sleep(self.request_delay)
-                                continue
-
-                            if self._create_report(article_url, meta, pdf_bytes):
-                                processed += 1
-                            else:
-                                failed += 1
-                            time.sleep(self.request_delay)
-
-                        if all_known and article_urls:
-                            self.helper.log_info(
-                                f"All articles on page {page_num} of {listing_url} "
-                                f"already ingested; stopping walk for this listing."
-                            )
-                            break
-
-                        time.sleep(self.request_delay)
-
-                    if self.max_reports and processed >= self.max_reports:
-                        break
-
-                listing_page.close()
-                listing_ctx.close()
+                return super().render(article)
+            except ContentUnavailable as exc:
+                self.log("warning", f"Live page render refused for {article['url']} ({exc}); "
+                                    "using the summary.")
             finally:
-                browser.close()
+                del self.RENDER_MODE            # back to the class value
+        return super().render(article)
 
-        message = (
-            f"Run complete: {processed} created, {skipped} already present, "
-            f"{failed} failed (extraction or render)."
-        )
-        self.helper.api.work.to_processed(work_id, message)
-        self.helper.log_info(message)
-
-    def run(self):
-        self._resolve_graph_references()
-        self.helper.log_info(
-            f"MEI connector started. Listing URLs: {self.listing_urls}"
-        )
-        while True:
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(f"Unhandled error during run: {exc}")
-            time.sleep(self.poll_interval)
+    def describe_cycle(self, items):
+        """Input: the fetched items. Output: cards read and pages loaded, for the log."""
+        return "listing cards: %s, article pages: %s" % (
+            self.last_stats.get("cards", 0), self.last_stats.get("loaded", 0))
 
 
 if __name__ == "__main__":
     try:
-        MEIConnector().run()
-    except Exception as exc:
+        sys.exit(MiddleEastInstituteConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)
