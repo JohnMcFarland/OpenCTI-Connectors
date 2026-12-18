@@ -1,0 +1,42 @@
+# NSA The Next Wave OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+services:
+  nsa-tnw:
+    build: .
+    container_name: opencti-connector-nsa-tnw
+    volumes:
+      # Shared microservices/ package (classifier client), read-only, at
+      # /opt/microservices (two levels above /opt/connector/src). Required.
+      - ../microservices:/opt/microservices:ro
+      # State file of imported ids; survives restarts.
+      - ./state:/opt/connector/state
+    environment:
+      # --- OpenCTI platform connection ---
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
+      # --- Connector identity ---
+      - CONNECTOR_ID=                           # generate once: uuidgen
+      - CONNECTOR_TYPE=EXTERNAL_IMPORT
+      - CONNECTOR_NAME=NSA Published Reports
+      - CONNECTOR_SCOPE=report
+      - CONNECTOR_LOG_LEVEL=info
+      - CONNECTOR_RUN_INTERVAL=60               # MINUTES between cycles
+      # --- State ---
+      - NSA_STATE_PATH=/opt/connector/state/state.json
+      # --- Source (defaults shown) ---
+      - TNW_LISTING_URL=                        # page to scan for govinfo PDF links (required)
+      - TNW_PDF_TIMEOUT=30                      # request timeout, seconds
+      - TNW_USER_AGENT=Mozilla/5.0 (compatible; OpenCTI-NSA-TNW/1.0)
+      - TNW_MIN_SECONDS_BETWEEN_REQUESTS=10
+      - TNW_JITTER_SECONDS=5
+      - TNW_MAX_INGEST_PER_CYCLE=30
+      # --- Report fields ---
+      - TNW_REPORT_PREFIX=NSA TNW
+      - TNW_REPORT_TYPE=technical-report
+      - TNW_REPORT_AUTHOR=NSA/CSS
+      - TNW_CONFIDENCE_LEVEL=15
+      - TNW_REPORT_MARKING_DEFINITION_NAME=TLP:CLEAR
+      - CRUCIBLE_COLLECTOR_URL=                 # classifier service; blank = default type only
+      - CRUCIBLE_CLASSIFY_TIMEOUT=30
+    restart: always

@@ -1,0 +1,14 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values are supplied by docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
+# The TNW_* source settings are read from environment variables only; their
+# defaults are listed in docker-compose.yml.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'NSA Published Reports'
+  scope: 'report'
+  log_level: 'info'

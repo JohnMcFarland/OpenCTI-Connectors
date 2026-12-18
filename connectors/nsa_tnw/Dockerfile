@@ -12,7 +12,15 @@ RUN apt-get update \
 COPY requirements.txt /opt/connector/requirements.txt
 RUN pip install --no-cache-dir -r /opt/connector/requirements.txt
 
+COPY config.yml /opt/connector/config.yml
 COPY src/ /opt/connector/src/
+
+# State file folder (NSA_STATE_PATH); mount a volume here to keep it.
+RUN mkdir -p /opt/connector/state
+
+# The shared microservices/ package is volume-mounted read-only at
+# /opt/microservices, two levels above src/, where opencti_publish.py looks
+# for it. Required.
 
 ENV PYTHONPATH="/opt/connector/src"
 

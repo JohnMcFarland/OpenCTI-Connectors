@@ -1,12 +1,7 @@
 # NSA The Next Wave connector
 
-An unfinished connector that would import issues of NSA's research journal *The Next Wave*,
-published as PDFs on govinfo.gov, into OpenCTI. Each PDF link found on a listing page would
-become one Report that cites the PDF.
-
-**Status: not a working connector.** As published it stops at startup with a circular-import
-error (see Known limitations). It has no compose file, no `config.yml` and no tests. The
-description below is what the code would do once those problems are fixed.
+Imports issues of NSA's research journal *The Next Wave*, published as PDFs on govinfo.gov,
+into OpenCTI. Each PDF link found on a listing page becomes one Report that cites the PDF.
 
 - Source: a listing page set in `TNW_LISTING_URL` (no default), scanned for links to govinfo.gov
   PDFs.
@@ -33,8 +28,10 @@ description below is what the code would do once those problems are fixed.
 - **Gentle on the source.** The listing request waits 10 seconds plus up to 5 seconds of random
   jitter, sends browser-like headers, retries up to 4 times with exponential backoff, and tries a
   lowercase `/research/` variant of the URL when the first form fails.
-- **Local memory of what was imported.** A JSON state file lists the imported ids. It is written
-  after every successful Report, so a crash does not cause re-imports.
+- **Local memory of what was imported, graph backstop.** A JSON state file lists the imported
+  ids. It is written after every Report. Each Report also has a deterministic id derived from
+  the PDF URL, checked in OpenCTI before creating, so a lost or unwritable state file does not
+  cause re-imports.
 
 ## What it does
 
@@ -45,7 +42,9 @@ Every `CONNECTOR_RUN_INTERVAL` minutes the connector:
 3. Collects every link containing `govinfo.gov` and ending in `.pdf`, deduplicated by URL. The
    id is the govinfo package name from `/pkg/<id>/`, else the URL; the title is the link text.
 4. Drops ids already in the state file, and keeps at most `TNW_MAX_INGEST_PER_CYCLE` new ones.
-5. For each, creates a Report and records the id in the state file.
+5. For each, reads its deterministic Report id in OpenCTI. If the Report exists, it only records
+   the id; otherwise it creates the Report and records the id. The state file is saved after
+   each item (its folder is created if missing).
 6. Saves the state (last run time and a cycle counter), then sleeps.
 
 ## What it creates in OpenCTI
@@ -54,13 +53,14 @@ Every `CONNECTOR_RUN_INTERVAL` minutes the connector:
 |---|---|
 | Name | `<TNW_REPORT_PREFIX> \| <link text>`, for example `NSA TNW \| ...` |
 | Description | "Ingested by NSA Published Reports connector. Source PDF: <url>" |
-| Published, created, modified | The ingestion time, not the issue date |
+| Published | The issue year from the govinfo package id (for example `GPO-TNW-24-1-2023` gives 2023-01-01); the import time when the id carries no year |
+| Created, modified | The import time |
 | Author | Organization `TNW_REPORT_AUTHOR` (default "NSA/CSS"), created if missing |
 | Marking | `TNW_REPORT_MARKING_DEFINITION_NAME` (TLP:CLEAR); none if it is not found |
 | Confidence | `TNW_CONFIDENCE_LEVEL` (15) |
 | External reference | Source name `govinfo.gov`, the PDF URL, external id = the package id |
 | Report type | From the classifier service when `CRUCIBLE_COLLECTOR_URL` is set; otherwise `TNW_REPORT_TYPE` (`technical-report`) |
-| Id | Random (no deterministic id) |
+| Id | `uuid5(NAMESPACE_URL, PDF URL)`, written with `update=True` |
 
 ## Errors and retries
 
@@ -69,12 +69,14 @@ Every `CONNECTOR_RUN_INTERVAL` minutes the connector:
 | Listing request fails | Up to 4 tries per URL form with backoff; then the cycle fails, is logged, and the next cycle tries again. |
 | HTTP 403 from the listing | Extra backoff before the retry. |
 | A Report cannot be created | Logged; the id is not recorded, so it is tried again next cycle. |
-| State file unreadable | Treated as empty, so every listed PDF is imported again. |
+| State file unreadable | Treated as empty; listed PDFs whose Report already exists are recorded again, not re-created. |
+| State file cannot be written | Logged as an error; the cycle continues. The next cycle finds the Reports by their ids and does not re-create them. |
 | Marking not found | The Report is created with no marking. |
 
 ## Settings
 
-All settings are environment variables.
+The TNW settings are environment variables. `config.yml` holds the platform and connector
+defaults; environment variables override it.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -98,14 +100,14 @@ All settings are environment variables.
 
 ## Deploying
 
-Not deployable as published. Before it can run:
-
-1. Fix the circular import (see Known limitations).
-2. Add `lxml` to `requirements.txt`, or switch the parser to `html.parser`.
-3. Mount the shared `microservices/` folder at `/opt/microservices` (the code imports the
-   classifier helper from two levels above `src/`).
-4. Mount a volume at `/opt/connector/state`; the image does not create that folder.
-5. Set `TNW_LISTING_URL` and the OpenCTI variables, and add a compose file.
+1. The compose file mounts the shared `microservices/` folder read-only at
+   `/opt/microservices` (the code imports the classifier helper from two levels above `src/`),
+   and a `./state` volume at `/opt/connector/state` for the state file. Keep the connector
+   folder next to `microservices/`, as in the repository.
+2. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`,
+   `OPENCTI_TOKEN`, `CONNECTOR_ID`, `TNW_LISTING_URL` and, if used, `CRUCIBLE_COLLECTOR_URL`.
+3. Build and start: `docker compose up -d --build`. To test first, set
+   `TNW_MAX_INGEST_PER_CYCLE=3` and check the results.
 
 ## Expected volume
 
@@ -119,8 +121,6 @@ Not deployable as published. Before it can run:
 
 1. **Log.** Read the container log.
    - *Expect:* the settings echo, "TNW discovered=N new=M" and "Cycle complete".
-   - *Today:* the log shows an `ImportError` about a partially initialized module and the
-     container exits.
 
 ### The data is right
 
@@ -128,41 +128,49 @@ Not deployable as published. Before it can run:
    - *Expect:* one Report per linked issue, author "NSA/CSS", with a govinfo.gov External
      Reference whose external id is the package name.
 3. **Dates.**
-   - *Expect:* the published date is the import time, not the issue date (known limitation).
+   - *Expect:* the published date is January 1 of the issue year in the package id.
 
 ### Nothing is duplicated
 
 4. **Re-run.** Restart the container with the state volume kept.
    - *Expect:* no new Reports for issues already imported.
 5. **State loss.** With the state file removed:
-   - *Expect:* duplicates. The Reports have random ids, so OpenCTI cannot merge them.
+   - *Expect:* no duplicates; the log shows "Report already in OpenCTI" for each issue.
 
 ### What failure looks like
 
 | Symptom | Likely cause |
 |---|---|
-| `ImportError: cannot import name 'create_report_from_item'` at start | The circular import between `connector.py` and `opencti_publish.py` |
-| `FeatureNotFound: lxml` | `lxml` is not installed |
 | `ModuleNotFoundError: microservices` | The shared folder is not mounted at `/opt/microservices` |
-| "Failed to process item" after a Report was created, and the same Reports again next cycle | The state folder does not exist, so the state cannot be written |
+| "Could not write state file" every cycle | The state volume is read-only or not writable; Reports are not duplicated, but each cycle re-checks every listed issue in OpenCTI |
 | `discovered=0` | `TNW_LISTING_URL` is empty or wrong, or the page no longer links govinfo PDFs directly |
 
 ## Known limitations
 
-- **Cannot start.** `connector.py` imports `opencti_publish`, which imports `_utc_now_iso` back
-  from `connector`. Run as a script, this re-imports `connector` while `opencti_publish` is half
-  loaded, and Python raises `ImportError`.
-- `BeautifulSoup(..., "lxml")` is used, but `lxml` is not in `requirements.txt`.
-- The classifier import needs the shared `microservices/` folder, which nothing mounts.
-- If the state folder is missing, the state write fails after each Report is created. The id is
-  never recorded and the same Report is created again every cycle.
-- Report ids are random and duplicates are prevented only by the local state file.
-- The published date is the import time. The issue date is not read.
+- The shared `microservices/` folder is required at `/opt/microservices`; without it the
+  container stops at start.
+- The issue date is only the year from the package id (month and day are set to January 1);
+  PDFs whose id carries no year get the import time.
+- Only absolute govinfo links are recognised; a relative link on the listing page is ignored.
 - The title is the link text, which may be generic (for example "PDF").
 - A new OpenCTI helper is built every cycle, and no work items are opened, so runs do not show
   under the connector's works.
-- Log messages still carry a development label ("Step 4").
 
 ## Tests
 
-There are no tests for this connector.
+```
+python -m pytest -q test_connector.py      # offline; run from the connector folder with
+                                           # microservices/ next to it
+```
+
+The tests cover:
+
+- running `connector.py` as a script without an import cycle;
+- listing parsing with `lxml`, deduplication and package ids;
+- the deterministic Report id and the issue date from the package id;
+- Report fields, including the id, published date and `update=True`;
+- one cycle against a mocked OpenCTI and listing: Reports created, the state folder created and
+  the state written, a second cycle served from the state file, no duplicates after the state
+  file is lost or cannot be written, a failed create not recorded, the per-cycle cap, and no
+  development label in the log;
+- the helper configuration from `config.yml` and the environment.
