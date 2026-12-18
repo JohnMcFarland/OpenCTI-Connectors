@@ -1,0 +1,23 @@
+# Procedure Deconstruction OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+services:
+  procedure_deconstruction:
+    build: .
+    container_name: opencti-connector-procedure-deconstruction
+    environment:
+      # --- OpenCTI platform connection ---
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
+      # --- Connector identity ---
+      - CONNECTOR_ID=                           # generate once: uuidgen
+      - CONNECTOR_TYPE=INTERNAL_ENRICHMENT
+      - CONNECTOR_NAME=Procedure_Deconstruction # also the author identity's name
+      - CONNECTOR_SCOPE=Report
+      - CONNECTOR_AUTO=false                    # manual trigger from a Report
+      - CONNECTOR_CONFIDENCE_LEVEL=0
+      - CONNECTOR_LOG_LEVEL=info
+      - CONNECTOR_TLP=                          # optional override; empty = copy the source Report's markings
+      # --- Behaviour ---
+      - MAX_FIRST=500                           # Report objects read per run
+    restart: always
