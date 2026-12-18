@@ -4,6 +4,8 @@ Imports finished intelligence reports from Google Threat Intelligence (GTI) into
 GTI report collection becomes one Report container, with the official report PDF (when GTI
 provides one) and a Markdown copy of the report content attached.
 
+**Status:** Not deployed: it needs a vendor API account that is not currently available.
+
 - Source: the GTI API (`https://www.virustotal.com/api/v3/collections`), filtered to report
   collections. Needs a GTI API key (sent as `x-apikey`).
 - Connector type: `EXTERNAL_IMPORT`. Runs every 60 minutes by default.
@@ -115,13 +117,13 @@ The compose file also sets `CONNECTOR_CONFIDENCE_LEVEL`, `CONNECTOR_UPDATE_EXIST
 
 1. Get a GTI API key with access to the collections and `download_report` endpoints.
 2. Make sure the marking in `GTI_MARKING_DEFINITION` exists in OpenCTI.
-3. Build the image from this folder (the compose file refers to an image name,
-   `opencti/connector-gti-reports:latest`, rather than building) and set the variables in a
+3. Build the image from this folder (the compose file builds it and tags it
+   `opencti/connector-gti-reports:latest`) and set the variables in a
    `docker-compose.override.yml` that is never committed.
-4. Provide the shared `microservices/` package: `src/gti.py` imports
-   `microservices.classify_report` from two folders above `src/`, which is `/opt` inside the
-   image. The Dockerfile does not copy it and the compose file does not mount it, so without a
-   mount at `/opt/microservices` the connector stops at start with an import error.
+4. Provide the shared `microservices/` package: `gti.py` imports
+   `microservices.classify_report` from two folders above its own folder, which is `/` inside
+   the image. The compose file mounts `../microservices` read-only at `/microservices`; without
+   it the connector stops at start with an import error.
 5. Start with `GTI_IMPORT_LIMIT=3` and check the results, then raise it.
 
 ## Expected volume
@@ -168,7 +170,7 @@ The compose file also sets `CONNECTOR_CONFIDENCE_LEVEL`, `CONNECTOR_UPDATE_EXIST
 
 | Symptom | Likely cause |
 |---|---|
-| Container exits at start with "No module named 'microservices'" | The shared package is not mounted at `/opt/microservices` |
+| Container exits at start with "No module named 'microservices'" | The shared package is not mounted at `/microservices` |
 | Container exits at start mentioning a marking | `GTI_MARKING_DEFINITION` names a marking the platform does not have |
 | Works complete with 0 new reports every time | The relevance-ordered first page holds only reports already imported, or the filter matches nothing |
 | Reports with Markdown only | `download_report` not available for those reports or not allowed for the key |
@@ -176,8 +178,6 @@ The compose file also sets `CONNECTOR_CONFIDENCE_LEVEL`, `CONNECTOR_UPDATE_EXIST
 
 ## Known limitations
 
-- As published, the container cannot start without an extra mount of the shared
-  `microservices/` package (see Deploying).
 - The listing is ordered by relevance, not by date, and no date filter is used. New reports
   that are not among the top `GTI_IMPORT_LIMIT` by relevance are never imported.
 - Dedup checks only that an External Reference with the GTI URL exists, not that a Report
