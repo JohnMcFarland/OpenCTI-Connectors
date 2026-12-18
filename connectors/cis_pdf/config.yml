@@ -1,0 +1,23 @@
+# Defaults of the CIA Studies in Intelligence PDF connector, for reference.
+# The connector reads environment variables only; this file is not loaded.
+# The values below are the defaults used when a variable is not set. Real
+# credentials and instance values come from docker-compose.override.yml,
+# which is never committed.
+opencti:
+  url: ''                                          # OPENCTI_URL (required)
+  token: ''                                        # OPENCTI_TOKEN (required)
+connector:
+  id: ''                                           # CONNECTOR_ID (required)
+  type: 'EXTERNAL_IMPORT'                          # CONNECTOR_TYPE (required)
+  name: 'cis_pdf_connector'                        # CONNECTOR_NAME
+  run_interval: 60                                 # CONNECTOR_RUN_INTERVAL (minimum 5)
+cis:
+  seed_file: '/opt/connector/seeds_urls.txt'       # CIS_SEED_FILE
+  state_dir: '/opt/connector/state'                # CIS_STATE_DIR
+  download_dir: '/opt/connector/downloads'         # CIS_DOWNLOAD_DIR
+  download_timeout_seconds: 60                     # CIS_DOWNLOAD_TIMEOUT_SECONDS (minimum 10)
+  author_name: 'CIA Center for Intelligence Studies'   # CIS_AUTHOR_NAME
+  report_type: 'open-source-reporting'             # CIS_REPORT_TYPE
+  listing_url: 'https://www.cia.gov/resources/csi/studies-in-intelligence/?page=1&pageSize=-1'  # CIS_LISTING_URL
+  monthly_check_days: 30                           # CIS_MONTHLY_CHECK_DAYS
+  max_ingest_per_cycle: 10                         # CIS_MAX_INGEST_PER_CYCLE (0 = no cap)

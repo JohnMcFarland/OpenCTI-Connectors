@@ -15,8 +15,15 @@ Behavior:
 
 2) Monthly check:
    - Once per CIS_MONTHLY_CHECK_DAYS (default 30), fetch CIA listing page
-   - Extract PDF URLs, choose "most recent" = first PDF URL found
-   - If not already in OpenCTI (dedupe by External Reference URL), ingest as above.
+   - Extract all PDF URLs; every listing or seed URL not yet in OpenCTI is
+     queued (state "pending") and ingested in later loops, at most
+     CIS_MAX_INGEST_PER_CYCLE per loop. A seed item that fails is queued too.
+
+An item counts as ingested when a Report carries an External Reference with
+its URL; a reference alone (left by a failed Report write) does not count.
+The Report's published date is the issue date read from the file name (month
+and year, or volume and number), else the PDF's creation date; its title is
+built from the volume, number and issue date.
 """
 
 import hashlib
@@ -35,6 +42,135 @@ from pycti import OpenCTIConnectorHelper
 
 
 CIA_LISTING_URL_DEFAULT = "https://www.cia.gov/resources/csi/studies-in-intelligence/?page=1&pageSize=-1"
+
+# Seed file shipped in the image (the Dockerfile copies it here).
+SEED_FILE_DEFAULT = "/opt/connector/seeds_urls.txt"
+
+# Report type default: the journal is open-source professional literature,
+# not threat reporting.
+REPORT_TYPE_DEFAULT = "open-source-reporting"
+
+# Attempts for one queued URL before it is dropped from the queue; the next
+# monthly check queues it again while it is still missing.
+PENDING_MAX_ATTEMPTS = 3
+
+# Month tokens as they appear in the journal's file names.
+_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_MONTH_NAMES = [
+    "", "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December",
+]
+# Quarterly issues: number 1 to 4 appear in March, June, September, December.
+_ISSUE_MONTH = {1: 3, 2: 6, 3: 9, 4: 12}
+# Volume 1 of the journal is 1957, so volume N is year 1956 + N.
+_VOLUME_YEAR_OFFSET = 1956
+
+_VOL_NO_RE = re.compile(r"(\d{2})[-_ ]?(?:no)?[-_ ]?(\d{1,2})(?!\d)")
+_YEAR_RE = re.compile(r"(?<!\d)(19[5-9]\d|20\d\d)(?!\d)")
+_MONTH_YY_RE = re.compile(
+    r"(?<![a-z])(jan|feb|mar|apr|may|jun|jul|aug|sept|sep|oct|nov|dec)(\d{2})(?!\d)"
+)
+_PDF_CREATION_RE = re.compile(rb"/CreationDate\s*\(D:(\d{4})(\d{2})?(\d{2})?")
+
+
+def volume_number_from_name(name: str) -> Optional[Tuple[int, int]]:
+    """
+    Input:   name -- PDF file name, without or with ".pdf".
+    Process: finds the first "<volume><sep><number>" pair, e.g. "59-2",
+             "Vol66No2", "v51no4", "studies49_04", with a plausible volume
+             (45 to 80) and number (1 to 5).
+    Output:  (volume, number), or None.
+    """
+    for m in _VOL_NO_RE.finditer(name.lower()):
+        vol, num = int(m.group(1)), int(m.group(2))
+        if 45 <= vol <= 80 and 1 <= num <= 5:
+            return vol, num
+    return None
+
+
+def issue_date_from_name(name: str) -> Optional[datetime]:
+    """
+    Input:   name -- PDF file name.
+    Process: in order: a month word and a year in the name ("June2015",
+             "Sep-2022", "5Dec2024", "Sep08", "2007-5Jun"); else volume and
+             number (year = 1956 + volume, month March/June/September/
+             December for numbers 1 to 4); else a year alone (1 January).
+             The day is always the 1st.
+    Output:  UTC datetime, or None when the name carries no date.
+    """
+    low = name.lower()
+    tokens = re.findall(r"[a-z]+", low)
+    month = next((_MONTHS[t] for t in tokens if t in _MONTHS), None)
+    year_m = _YEAR_RE.search(low)
+    year = int(year_m.group(1)) if year_m else None
+    if month and not year:
+        yy = _MONTH_YY_RE.search(low)
+        if yy:
+            year = 2000 + int(yy.group(2))
+    if month and year:
+        return datetime(year, month, 1, tzinfo=timezone.utc)
+
+    vol_no = volume_number_from_name(low)
+    if vol_no:
+        vol, num = vol_no
+        vol_year = _VOLUME_YEAR_OFFSET + vol
+        return datetime(vol_year, month or _ISSUE_MONTH.get(num, 12), 1, tzinfo=timezone.utc)
+
+    if year:
+        return datetime(year, month or 1, 1, tzinfo=timezone.utc)
+    return None
+
+
+def pdf_creation_date(data: bytes) -> Optional[datetime]:
+    """
+    Input:   data -- the PDF bytes.
+    Process: reads the document information CreationDate (D:YYYYMMDD...).
+    Output:  UTC datetime (day precision), or None when absent or invalid.
+    """
+    m = _PDF_CREATION_RE.search(data or b"")
+    if not m:
+        return None
+    try:
+        return datetime(
+            int(m.group(1)), int(m.group(2) or 1), int(m.group(3) or 1),
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return None
+
+
+def readable_title(name: str, issue_date: Optional[datetime]) -> str:
+    """
+    Input:   name -- PDF file name; issue_date -- resolved issue date or None.
+    Process: with a volume and number: "Studies in Intelligence Vol. V,
+             No. N (Month YYYY)", plus ", Unclassified Extracts" when the
+             name says extracts. Otherwise the file name with separators
+             turned into spaces, prefixed "Studies in Intelligence: " when
+             it does not name the journal.
+    Output:  the title string.
+    """
+    base = name[:-4] if name.lower().endswith(".pdf") else name
+    low = base.lower()
+    vol_no = volume_number_from_name(low)
+    if vol_no:
+        title = f"Studies in Intelligence Vol. {vol_no[0]}, No. {vol_no[1]}"
+        if issue_date:
+            title += f" ({_MONTH_NAMES[issue_date.month]} {issue_date.year})"
+        if "extract" in low:
+            title += ", Unclassified Extracts"
+        return title
+    cleaned = " ".join(re.sub(r"[-_]+", " ", base).split())
+    if not cleaned:
+        return "CIA CSI Study"
+    if "studies" not in low:
+        cleaned = "Studies in Intelligence: " + cleaned
+    return cleaned
 
 
 # -----------------------
@@ -69,7 +205,7 @@ class Config:
         if interval < 5:
             interval = 5
 
-        seed_file = os.getenv("CIS_SEED_FILE", "/opt/connector/seeds_urls.txt").strip() or "/opt/connector/seeds_urls.txt"
+        seed_file = os.getenv("CIS_SEED_FILE", SEED_FILE_DEFAULT).strip() or SEED_FILE_DEFAULT
         state_dir = os.getenv("CIS_STATE_DIR", "/opt/connector/state").strip() or "/opt/connector/state"
 
         download_dir = os.getenv("CIS_DOWNLOAD_DIR", "/opt/connector/downloads").strip() or "/opt/connector/downloads"
@@ -78,7 +214,7 @@ class Config:
             timeout = 10
 
         author_name = os.getenv("CIS_AUTHOR_NAME", "CIA Center for Intelligence Studies").strip() or "CIA Center for Intelligence Studies"
-        report_type = os.getenv("CIS_REPORT_TYPE", "threat-report").strip() or "threat-report"
+        report_type = os.getenv("CIS_REPORT_TYPE", REPORT_TYPE_DEFAULT).strip() or REPORT_TYPE_DEFAULT
 
         listing_url = os.getenv("CIS_LISTING_URL", CIA_LISTING_URL_DEFAULT).strip() or CIA_LISTING_URL_DEFAULT
         monthly_days = int(os.getenv("CIS_MONTHLY_CHECK_DAYS", "30"))
@@ -119,6 +255,8 @@ class StateStore:
             "seed_complete": False,
             "seed_cursor": 0,
             "last_monthly_check_ts": 0,
+            # URLs waiting for ingestion: {url: failed attempts so far}
+            "pending": {},
         }
         self._load()
 
@@ -167,6 +305,20 @@ class StateStore:
     @last_monthly_check_ts.setter
     def last_monthly_check_ts(self, val: int) -> None:
         self.data["last_monthly_check_ts"] = int(val)
+
+    @property
+    def pending(self) -> Dict[str, int]:
+        """
+        Input:   none.
+        Process: returns the pending queue held in the state, replacing a
+                 malformed value with an empty queue.
+        Output:  dict {url: failed attempts}, ordered by insertion.
+        """
+        val = self.data.get("pending")
+        if not isinstance(val, dict):
+            val = {}
+            self.data["pending"] = val
+        return val
 
 
 # -----------------------
@@ -480,13 +632,57 @@ class CISPdfConnector:
 
     def url_already_ingested(self, url: str) -> bool:
         """
-        Primary platform dedupe: if an External Reference with this URL exists, we treat as ingested.
+        Input:   url -- the PDF URL.
+        Process: finds the External Reference with this URL, then checks that
+                 a Report carries it. A reference with no Report (left when
+                 the Report step failed) does not count, so the URL is
+                 retried. When the Report lookup itself fails the reference
+                 counts, so a platform error cannot create duplicates.
+        Output:  True when a Report with this URL as External Reference exists.
         """
-        return self.get_external_reference_id_by_url(url) is not None
+        ref_id = self.get_external_reference_id_by_url(url)
+        if ref_id is None:
+            return False
+        try:
+            report = self.helper.api.report.read(
+                filters={
+                    "mode": "and",
+                    "filters": [{"key": "externalReferences", "values": [ref_id]}],
+                    "filterGroups": [],
+                }
+            )
+        except Exception as e:
+            self.log.warning(
+                "Report lookup failed; URL treated as ingested.", {"url": url, "error": str(e)}
+            )
+            return True
+        return report is not None
+
+    def resolve_published(self, pdf_path: Path) -> Tuple[str, Optional[datetime]]:
+        """
+        Input:   pdf_path -- the downloaded PDF.
+        Process: issue date from the file name (issue_date_from_name), else
+                 the PDF's CreationDate, else the import time (logged).
+        Output:  (published ISO string ending in "Z", issue date or None).
+        """
+        issue = issue_date_from_name(pdf_path.name)
+        if issue is None:
+            try:
+                issue = pdf_creation_date(pdf_path.read_bytes())
+            except Exception:
+                issue = None
+        if issue is None:
+            self.log.warning("No issue date found; using the import time.", {"file": pdf_path.name})
+            return self._utc_now_iso(), None
+        return issue.strftime("%Y-%m-%dT%H:%M:%SZ"), issue
 
     def ingest_one_url(self, url: str, author_id: str, marking_id: Optional[str] = None) -> Tuple[bool, str]:
         """
-        Returns (success, reason).
+        Input:   url, author_id, marking_id.
+        Process: skips a URL already carried by a Report; downloads the PDF,
+                 reuses or creates the External Reference, creates the Report
+                 (published = issue date, readable title) and attaches the PDF.
+        Output:  (success, reason).
         """
         if self.url_already_ingested(url):
             return (True, "already_ingested")
@@ -503,9 +699,9 @@ class CISPdfConnector:
         if not ref_id:
             return (False, "external_reference_failed")
 
-        title = self._report_title_from_pdf_path(pdf_path)
+        published, issue_date = self.resolve_published(pdf_path)
+        title = readable_title(pdf_path.name, issue_date)
         description = f"Imported from CIA CSI Studies in Intelligence. Source URL: {url}"
-        published = self._utc_now_iso()  # stable for schema; can be improved later
 
         report_id = self.create_report(
             author_id=author_id,
@@ -545,7 +741,12 @@ class CISPdfConnector:
 
     def fetch_listing_pdf_urls(self) -> List[str]:
         """
-        Scrape CIA listing page for PDF URLs. We pick the first as "most recent".
+        Scrape CIA listing page for PDF URLs.
+
+        Input:   none (CIS_LISTING_URL).
+        Process: collects every href ending in .pdf, made absolute, de-duplicated
+                 in page order.
+        Output:  list of PDF URLs; empty on error.
         """
         req = urllib.request.Request(
             self.cfg.listing_url,
@@ -586,6 +787,15 @@ class CISPdfConnector:
             return []
 
     def run_monthly_check(self, author_id: str, marking_id: Optional[str] = None) -> None:
+        """
+        Input:   author_id, marking_id (unused here; kept for the call sites).
+        Process: fetches the listing and queues every listing PDF URL and
+                 every seed URL that no Report carries yet (state "pending",
+                 attempts reset), so new issues and earlier failures are
+                 ingested by drain_pending in this and later loops. The check
+                 time is saved even when the listing is unreachable.
+        Output:  None.
+        """
         self.log.info("Running monthly check", {"listing_url": self.cfg.listing_url})
         pdf_urls = self.fetch_listing_pdf_urls()
         self.state.last_monthly_check_ts = int(time.time())
@@ -593,24 +803,71 @@ class CISPdfConnector:
 
         if not pdf_urls:
             self.log.warning("Monthly check: no PDF URLs found.")
-            return
 
-        most_recent = pdf_urls[0]
-        if self.url_already_ingested(most_recent):
-            self.log.info("Monthly check: most recent already ingested.", {"url": most_recent})
-            return
+        candidates: List[str] = []
+        for u in pdf_urls + (self.load_seed_urls() if self.state.seed_complete else []):
+            if u not in candidates:
+                candidates.append(u)
 
-        ok, reason = self.ingest_one_url(most_recent, author_id, marking_id=marking_id)
-        if ok:
-            self.log.info("Monthly check: ingested most recent.", {"url": most_recent, "reason": reason})
-        else:
-            self.log.error("Monthly check: failed ingest.", {"url": most_recent, "reason": reason})
+        queued = 0
+        for u in candidates:
+            if self.url_already_ingested(u):
+                continue
+            self.state.pending[u] = 0
+            queued += 1
+        self.state.save()
+        self.log.info(
+            "Monthly check: URLs queued.",
+            {"checked": len(candidates), "queued": queued, "pending_total": len(self.state.pending)},
+        )
+
+    def drain_pending(self, author_id: str, marking_id: Optional[str] = None) -> None:
+        """
+        Input:   author_id, marking_id.
+        Process: ingests queued URLs in queue order, at most
+                 CIS_MAX_INGEST_PER_CYCLE per call (0 = all). A URL leaves the
+                 queue on success, or after PENDING_MAX_ATTEMPTS failures (the
+                 next monthly check queues it again while it is missing).
+        Output:  None; the state is saved after each URL.
+        """
+        pending = self.state.pending
+        if not pending:
+            return
+        urls = list(pending.keys())
+        if self.cfg.max_ingest_per_cycle:
+            urls = urls[: self.cfg.max_ingest_per_cycle]
+        for u in urls:
+            ok, reason = self.ingest_one_url(u, author_id, marking_id=marking_id)
+            if ok:
+                pending.pop(u, None)
+                if reason != "already_ingested":
+                    self.log.info("Queued item ingested", {"url": u, "reason": reason})
+            else:
+                attempts = int(pending.get(u, 0)) + 1
+                if attempts >= PENDING_MAX_ATTEMPTS:
+                    pending.pop(u, None)
+                    self.log.error("Queued item failed; dropped until the next monthly check",
+                                   {"url": u, "reason": reason, "attempts": attempts})
+                else:
+                    # Move to the back of the queue with its new attempt count.
+                    pending.pop(u, None)
+                    pending[u] = attempts
+                    self.log.error("Queued item failed; will retry",
+                                   {"url": u, "reason": reason, "attempts": attempts})
+            self.state.save()
 
     # -----------------------
     # Seed ingestion
     # -----------------------
 
     def run_seed_ingestion(self, author_id: str, marking_id: Optional[str] = None) -> None:
+        """
+        Input:   author_id, marking_id.
+        Process: ingests the next CIS_MAX_INGEST_PER_CYCLE seed URLs after the
+                 saved cursor and moves the cursor on. A failed item is put in
+                 the pending queue, so later loops retry it (drain_pending).
+        Output:  None; marks the seed complete when the cursor reaches the end.
+        """
         if self.state.seed_complete:
             return
 
@@ -649,7 +906,9 @@ class CISPdfConnector:
 
             # If a single ingest fails, continue; seed list is large and we want progress.
             if not ok:
-                self.log.error("Seed ingest item failed", {"url": u, "reason": reason})
+                self.state.pending.setdefault(u, 1)
+                self.state.save()
+                self.log.error("Seed ingest item failed; queued for retry", {"url": u, "reason": reason})
             else:
                 # reduce log spam for "already_ingested"
                 if reason != "already_ingested":
@@ -667,6 +926,14 @@ class CISPdfConnector:
     # -----------------------
 
     def run(self) -> None:
+        """
+        Input:   none.
+        Process: resolves the author and marking, then every
+                 CONNECTOR_RUN_INTERVAL seconds: one seed batch (until the seed
+                 is complete), the monthly check when due, and one batch of
+                 the pending queue.
+        Output:  None; runs until stopped.
+        """
         self.log.info("cis_pdf_connector started (full scope).")
 
         author_id = self.ensure_author_identity()
@@ -687,6 +954,7 @@ class CISPdfConnector:
         # Perform monthly check if due
         if self.should_run_monthly_check():
             self.run_monthly_check(author_id, marking_id=marking_id)
+        self.drain_pending(author_id, marking_id=marking_id)
 
         # Standard heartbeat loop
         n = 0
@@ -697,6 +965,7 @@ class CISPdfConnector:
                 self.run_seed_ingestion(author_id, marking_id=marking_id)
             if self.should_run_monthly_check():
                 self.run_monthly_check(author_id, marking_id=marking_id)
+            self.drain_pending(author_id, marking_id=marking_id)
 
             self.log.info("Heartbeat", {"iteration": n, "seed_complete": self.state.seed_complete, "seed_cursor": self.state.seed_cursor})
             time.sleep(self.cfg.interval_seconds)

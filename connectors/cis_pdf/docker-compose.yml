@@ -1,0 +1,33 @@
+# CIA Studies in Intelligence PDF connector (runs as "CIA CSI Studies PDFs") -
+# template compose file. Contains no credentials, tokens, UUIDs or
+# instance-specific values; a local docker-compose.override.yml supplies them
+# and is never committed.
+services:
+  cis_pdf:
+    build: .
+    container_name: opencti-connector-cis-pdf
+    volumes:
+      # Seed progress and the pending queue; survives restarts.
+      - ./state:/opt/connector/state
+      # Downloaded PDFs (cache).
+      - ./downloads:/opt/connector/downloads
+    environment:
+      # --- OpenCTI platform connection ---
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
+      # --- Connector identity ---
+      - CONNECTOR_ID=                           # generate once: uuidgen
+      - CONNECTOR_TYPE=EXTERNAL_IMPORT
+      - CONNECTOR_NAME=CIA CSI Studies PDFs
+      - CONNECTOR_LOG_LEVEL=info
+      - CONNECTOR_RUN_INTERVAL=60               # seconds between loops (minimum 5)
+      # --- Source ---
+      - CIS_SEED_FILE=/opt/connector/seeds_urls.txt
+      - CIS_STATE_DIR=/opt/connector/state
+      - CIS_DOWNLOAD_DIR=/opt/connector/downloads
+      - CIS_DOWNLOAD_TIMEOUT_SECONDS=60
+      - CIS_AUTHOR_NAME=CIA Center for Intelligence Studies
+      - CIS_REPORT_TYPE=open-source-reporting
+      - CIS_MONTHLY_CHECK_DAYS=30
+      - CIS_MAX_INGEST_PER_CYCLE=10             # seed and queued URLs per loop; 0 = no cap
+    restart: always
