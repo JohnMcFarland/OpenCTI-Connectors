@@ -5,6 +5,8 @@ that republishes research press releases from universities, institutes and journ
 OpenCTI. Each article becomes one Report with a PDF of the article page attached. It walks the
 whole archive, oldest year first, and then keeps up with new releases.
 
+**Status:** Due for a rebuild; not deployed.
+
 - Source: the ScienceDaily XML sitemaps (`/sitemap-index.xml` and the gzipped yearly
   `sitemap-releases-YYYY.xml.gz` files), public, no account needed.
 - Connector type: `EXTERNAL_IMPORT`. Runs once a day by default.
@@ -135,11 +137,9 @@ Environment variables override `config.yml`.
 
 ## Deploying
 
-1. The connector imports the shared `microservices/` package at start, but neither the
-   `Dockerfile` nor `docker-compose.yml` provides it. Mount the shared folder read-only at
-   `/microservices` in your `docker-compose.override.yml` (as the other connectors do with
-   `../microservices:/microservices:ro`), or the container exits at start with an import
-   error.
+1. The connector imports the shared `microservices/` package at start. `docker-compose.yml`
+   mounts it read-only at `/microservices` from `../microservices`; without it the container
+   exits at start with an import error.
 2. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`,
    `OPENCTI_TOKEN`, `CONNECTOR_ID` and, if used, `CRUCIBLE_COLLECTOR_URL`.
 3. Build with `docker compose up -d --build`. The image is the Playwright Python image, which
@@ -210,8 +210,6 @@ Environment variables override `config.yml`.
 
 ## Known limitations
 
-- The published `docker-compose.yml` does not mount `microservices/`, so the container does
-  not start as shipped (see Deploying).
 - A render that fails all retries is skipped for good: the cursor does not go back.
 - An article added to an earlier year's sitemap after the cursor has passed that year is never
   picked up.
