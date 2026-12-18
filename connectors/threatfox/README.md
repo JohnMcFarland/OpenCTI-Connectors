@@ -132,7 +132,8 @@ Not created: Indicators, Infrastructure, Attack Patterns, Sightings.
 3. Set the variables (env or `.env`, never committed), then run
    `docker compose up -d --build`.
 4. The folder needs the shared `microservices/` folder next to it, for the report-type
-   classifier client.
+   classifier client. The compose file mounts it read-only at `/opt/microservices`, which is
+   where `src/connector.py` looks for it in the image.
 
 ## Expected volume
 

@@ -2,6 +2,10 @@ services:
   connector-threatfox:
     build: .
     restart: unless-stopped
+    volumes:
+      # Shared microservices/ package, read-only. Required. src/connector.py looks for
+      # it two folders above src/, which is /opt in this image.
+      - ../microservices:/opt/microservices:ro
     environment:
       - OPENCTI_URL=${OPENCTI_URL:-http://opencti:8080}
       - OPENCTI_TOKEN=${OPENCTI_TOKEN}
