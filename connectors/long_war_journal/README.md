@@ -153,7 +153,6 @@ page parts to hide are constants in `main.py`, not settings.
 4. Start with `LONG_WAR_JOURNAL_MAX_REPORTS=3` and check the results (see Analyst checks). Then set
    it to `0`.
 5. Memory: no limit is set in `docker-compose.yml`; the container is a small Python process.
-6. Check `config.yml` first (see Known limitations): as published it does not parse.
 
 ## Expected volume
 
@@ -216,7 +215,6 @@ page parts to hide are constants in `main.py`, not settings.
 
 ## Known limitations
 
-- **`config.yml` as published is not valid YAML.** The value `author_name: 'FDD's Long War Journal'` has an unescaped quote. The connector reads `config.yml` at start, so it stops with a parse error until the value is written in double quotes. The tests do not read `config.yml`, so they still pass.
 - Only the main feed is read. Articles that never appear in it are missed.
 - No archive backfill: items older than 30 days, or no longer in the feed, at first run are never imported.
 - In-memory bookkeeping (permanent skips, transient failure counts) is lost on restart, so a
@@ -251,6 +249,7 @@ The tests (about 150) cover:
   items never stamped with the import time;
 - classification: full text preferred, standalone mode, the article text never stored on the
   Report;
+- the shipped `config.yml`: it parses as YAML;
 - the poll loop: idle polls, feed failures, the cap, one bad item not stopping the poll,
   the transient retry cap, renderer outages, the scrolled-off warning, a moving feed across
   several polls.

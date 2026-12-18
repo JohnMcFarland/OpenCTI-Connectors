@@ -7,7 +7,7 @@ opencti:
 connector:
   id: ''
   type: 'EXTERNAL_IMPORT'
-  name: 'FDD's Long War Journal'
+  name: "FDD's Long War Journal"
   scope: 'long_war_journal'
   log_level: 'info'
 long_war_journal:
@@ -21,4 +21,4 @@ long_war_journal:
   confidence: 50
   report_type: 'open-source-reporting'
   tlp: 'TLP:CLEAR'
-  author_name: 'FDD's Long War Journal'
+  author_name: "FDD's Long War Journal"

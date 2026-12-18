@@ -1321,3 +1321,20 @@ class TestProcess:
         connector.helper.api.report.create.side_effect = connector.graph.report_create
         connector._process()                     # retried, now created
         assert connector.graph.created() == {_report_id(_link(1))}
+
+
+class TestConfigFile:
+    def test_config_yml_parses(self):
+        """
+        Input: the config.yml shipped in this folder.
+        Process: load it with yaml.safe_load, as the connector does at start.
+        Output: passes when it parses and the quoted names keep their apostrophe.
+        """
+        import yaml
+
+        path = Path(__file__).parent / "config.yml"
+        with open(path, encoding="utf-8") as fh:
+            config = yaml.safe_load(fh)
+        assert config["connector"]["name"] == "FDD's Long War Journal"
+        assert config["long_war_journal"]["author_name"] == "FDD's Long War Journal"
+        assert config["long_war_journal"]["report_type"] == "open-source-reporting"
