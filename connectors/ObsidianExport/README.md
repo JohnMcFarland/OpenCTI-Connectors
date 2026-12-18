@@ -38,9 +38,12 @@ note is attached to the container's Data tab as an export file.
   not break the export.
 - **A partial note beats no note.** A failed read of one entity is logged and skipped. Only a
   container that cannot be read fails the job.
-- **Fail-safe marking text.** When the container has no TLP marking, the note's frontmatter says
-  `TLP:AMBER+STRICT` rather than nothing. The file itself carries the markings chosen in the
-  export dialog.
+- **The marking text states only what is there.** The note's `tlp` is the container's own TLP
+  marking. When the container has none, it says `none` rather than inventing a level, so the
+  note never claims a handling decision nobody made. The file itself carries the markings
+  chosen in the export dialog.
+- **An incomplete note says so.** When objects are left out at `EXPORT_MAX_OBJECTS`, the note
+  carries `truncated: true` and a warning callout, not only a log line.
 
 ## What it does
 
@@ -50,7 +53,7 @@ When an export job arrives, the connector:
 2. Reads the container: Report, Case-Incident, Case-Rfi, Case-Rft or Grouping (any other type is
    read generically).
 3. Takes its contained objects, capped at `EXPORT_MAX_OBJECTS` (500); the rest are left out with
-   a warning in the log.
+   a warning in the log and in the note (see step 6).
 4. Reads each contained object in full. Indicators are skipped. Observables are skipped when
    `EXPORT_INCLUDE_OBSERVABLES` is `false`.
 5. Reads the relationships of those objects (two queries, by source and by target), and keeps
@@ -58,9 +61,12 @@ When an export job arrives, the connector:
 6. Builds the note:
    - frontmatter: `opencti_id`, `title`, `container_type`, `report_type`, `author`,
      `published`, `ingested` (the export date), `tlp`, `confidence`, `status`, `labels`,
-     `external_ref`, and `folder` (`Reports` for a Report, `Cases` otherwise);
+     `external_ref`, and `folder` (`Reports` for a Report, `Cases` otherwise); `tlp` is the
+     container's TLP marking or `none`; `truncated: true` is added when objects were left out;
    - an `[!info]` callout with author, published date, TLP, confidence, type, status and source
      link;
+   - when objects were left out, a `[!warning] Incomplete export` callout giving the
+     container's object count and the cap;
    - the description;
    - one section per entity type, in a fixed order (threat actors, intrusion sets, campaigns,
      malware, tools, attack patterns, infrastructure, vulnerabilities, channels, narratives,
@@ -91,7 +97,7 @@ Nothing else is created or changed.
 | One contained object cannot be read | Logged as a warning; it is left out of the note. |
 | A type-specific read is missing in this pycti version | Falls back to the generic read. |
 | Relationship queries fail | Logged as an error; the note is built without relationship sentences. |
-| More objects than `EXPORT_MAX_OBJECTS` | The extra objects are left out; a warning is logged. The note itself does not say so. |
+| More objects than `EXPORT_MAX_OBJECTS` | The extra objects are left out; a warning is logged, and the note carries `truncated: true` and an "Incomplete export" callout. |
 | Upload fails | The job fails and the work item is closed in error. |
 
 There are no automatic retries. Run the export again.
@@ -142,7 +148,7 @@ The connector type is fixed in the code as `INTERNAL_EXPORT_FILE`.
    - *Expect:* a `.md` file in the Report's Data tab and a completed work item.
 4. **Frontmatter.** Open the file.
    - *Expect:* `opencti_id` matches the Report, `title`, `author`, `published` and `tlp` match
-     the Report's fields, and `folder: Reports`.
+     the Report's fields (`tlp: none` for a Report with no TLP marking), and `folder: Reports`.
 5. **Entities and relationships.** Compare with the Report's graph.
    - *Expect:* every contained entity under its type heading, and one sentence per relationship
      between contained entities, for example `[[APT X]] uses [[Malware Y]].`
@@ -172,7 +178,6 @@ The connector type is fixed in the code as `INTERNAL_EXPORT_FILE`.
 
 ## Known limitations
 
-- Truncation at `EXPORT_MAX_OBJECTS` is only logged. The note does not say it is incomplete.
 - The relationship queries fetch every relationship of every contained object across the
   platform, then keep the internal ones. A container holding widely linked entities (a country,
   a sector) makes these queries large and slow.
@@ -180,10 +185,16 @@ The connector type is fixed in the code as `INTERNAL_EXPORT_FILE`.
   and characters Obsidian forbids in links are removed.
 - The order of observable types in the table can differ between exports.
 - Groupings are filed under `folder: Cases` like the Case types.
-- The `tlp` frontmatter shows `TLP:AMBER+STRICT` when the container has no TLP marking, even if
-  it carries another marking.
-- There are no automated tests.
+- The `tlp` frontmatter shows only the first TLP marking; other markings (for example PAP) are
+  not listed in the note.
 
 ## Tests
 
-There are no tests in this folder. Check an export by hand as described under Analyst checks.
+Offline unit tests (mocked OpenCTI, no network) are in `tests/`:
+
+```
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider tests
+```
+
+They cover the `tlp` value with and without a TLP marking and the truncation notice. Check an
+export by hand as described under Analyst checks.

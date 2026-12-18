@@ -159,6 +159,12 @@ class NoteBuilder:
 
         Returns:
             Complete Obsidian-compatible Markdown note as a string.
+
+        Input:  the container graph dict.
+        Process: render frontmatter, the metadata callout, a warning callout
+                 when the object list was truncated, the description, the
+                 entity sections and the observables table.
+        Output: the note text.
         """
         container = container_data["container"]
         entity_type = container_data["entity_type"]
@@ -178,9 +184,16 @@ class NoteBuilder:
         container_name = container.get("name") or "Untitled"
         parts: list[str] = []
 
-        parts.append(self._build_frontmatter(container, entity_type))
+        parts.append(
+            self._build_frontmatter(
+                container, entity_type, bool(container_data.get("truncated"))
+            )
+        )
         parts.append(f"# {self._escape_md_block(container_name)}\n")
         parts.append(self._build_metadata_callout(container, entity_type))
+        truncation_notice = self._build_truncation_notice(container_data)
+        if truncation_notice:
+            parts.append(truncation_notice)
 
         description = (container.get("description") or "").strip()
         if description:
@@ -237,12 +250,20 @@ class NoteBuilder:
 
         return "\n".join(parts)
 
-    def _build_frontmatter(self, container: dict, entity_type: str) -> str:
+    def _build_frontmatter(
+        self, container: dict, entity_type: str, truncated: bool = False
+    ) -> str:
         """
         Build the YAML frontmatter block.
 
         Published date uses the source publication date, never ingestion date.
-        TLP defaults to TLP:AMBER+STRICT if no marking is present.
+        TLP is the container's own TLP marking, or "none" when it has none.
+
+        Input:  the container dict; its entity type; whether the object list
+                was truncated.
+        Process: collect the metadata fields and write them as YAML.
+        Output: the frontmatter block; it holds "truncated: true" when objects
+                were left out.
         """
         published_raw = (
             container.get("published")
@@ -290,6 +311,8 @@ class NoteBuilder:
         if external_ref:
             lines.append(f'external_ref: "{self._yaml_escape(external_ref)}"')
         lines.append(f"folder: {folder}")
+        if truncated:
+            lines.append("truncated: true")
         lines.append("---")
 
         return "\n".join(lines) + "\n"
@@ -324,6 +347,24 @@ class NoteBuilder:
             lines.append(f"> **Source:** [{external_ref}]({external_ref})  ")
 
         return "\n".join(lines) + "\n"
+
+    def _build_truncation_notice(self, container_data: dict) -> str:
+        """
+        Input:  the container graph dict.
+        Process: when GraphFetcher left objects out at the EXPORT_MAX_OBJECTS
+                 cap, write an Obsidian [!warning] callout saying how many.
+        Output: the callout text, or an empty string when nothing was left out.
+        """
+        if not container_data.get("truncated"):
+            return ""
+        total = container_data.get("total_objects") or 0
+        cap = container_data.get("max_objects") or 0
+        return (
+            "> [!warning] Incomplete export\n"
+            f"> This container holds {total} objects; only the first {cap} were "
+            "exported (EXPORT_MAX_OBJECTS). Entities and relationships beyond "
+            "that limit are missing from this note.\n"
+        )
 
     def _build_sdo_section(
         self,
@@ -563,7 +604,16 @@ class NoteBuilder:
         return index
 
     def _extract_tlp(self, container: dict) -> str:
-        """Extract TLP marking. Defaults to TLP:AMBER+STRICT if absent."""
+        """
+        Extract the container's TLP marking.
+
+        Input:  the container dict.
+        Process: return the definition of the first marking whose definition
+                 starts with "TLP".
+        Output: that definition, or "none" when the container carries no TLP
+                marking. No level is invented: the note states only what the
+                container is marked with.
+        """
         markings = container.get("objectMarking") or []
         for m in markings:
             defn = (
@@ -574,7 +624,7 @@ class NoteBuilder:
             )
             if defn.upper().startswith("TLP"):
                 return defn
-        return "TLP:AMBER+STRICT"
+        return "none"
 
     def _extract_external_ref(self, container: dict) -> str:
         """Extract the first valid http(s) external reference URL."""

@@ -134,6 +134,15 @@ class GraphFetcher:
               relationships   — list of relationship dicts (both endpoints in container)
               object_id_set   — set of all contained object IDs (used by NoteBuilder
                                for relationship endpoint validation)
+              total_objects   - number of objects the container holds
+              max_objects     - the EXPORT_MAX_OBJECTS cap in force
+              truncated       - True when objects beyond the cap were left out
+
+        Input:  the container id and type; whether to include observables.
+        Process: read the container, cap its objects at max_objects, read
+                 each object and the relationships between them.
+        Output: the dict above; truncated, total_objects and max_objects let
+                the note say that it is incomplete.
 
         Raises:
             ValueError: If the container entity cannot be fetched (not found or
@@ -167,7 +176,9 @@ class GraphFetcher:
             elif isinstance(item, dict) and "id" in item:
                 object_refs.append(item)
 
-        if len(object_refs) > self.max_objects:
+        total_objects = len(object_refs)
+        truncated = total_objects > self.max_objects
+        if truncated:
             self.helper.log_warning(
                 f"Container has {len(object_refs)} objects — "
                 f"capping at {self.max_objects}. "
@@ -235,6 +246,9 @@ class GraphFetcher:
             "objects_by_type": dict(objects_by_type),
             "relationships": relationships,
             "object_id_set": object_id_set,
+            "total_objects": total_objects,
+            "max_objects": self.max_objects,
+            "truncated": truncated,
         }
 
     # ---------------------------------------------------------------------------
