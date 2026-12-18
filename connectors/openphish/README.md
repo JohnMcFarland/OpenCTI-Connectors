@@ -126,11 +126,12 @@ all three empty, nothing is marked.
 1. Get an access key pair from OpenPhish for a premium feed.
 2. Make sure the two Attack Patterns (T1566.002, T1598.003) and every marking you configure
    exist in OpenCTI.
-3. Build the image from this folder (`docker build -t connector-openphish .`); the compose
-   file only references the image.
+3. Build the image from this folder (`docker compose build`, or
+   `docker build -t connector-openphish .`).
 4. Provide the shared `microservices/` package where `main.py` looks for it (two folders above
-   `src/`, which is `/home/microservices` in the image). The Dockerfile does not copy it and
-   the compose file does not mount it; without it the connector stops at import.
+   `src/`, which is `/home/microservices` in the image). The Dockerfile does not copy it; the
+   compose file mounts `../microservices` read-only there. Without it the connector stops at
+   import.
 5. Set the variables (never commit the key pair) and start the container.
 
 The folder also holds Cloud Build and Kubernetes deployment files for one hosted deployment.
@@ -189,8 +190,6 @@ stand.
 
 ## Known limitations
 
-- The shared `microservices/` package is imported unconditionally, but the image neither
-  copies nor mounts it, so the container as built does not start.
 - In `docker-compose.yml`, `OPENPHISH_FEED_NAME="premium/gov/feed.json"` and the empty marking
   values `""` are written in list syntax, so the quote marks become part of the value. The
   feed name is then wrong, and `""` is read as a marking definition that does not exist.

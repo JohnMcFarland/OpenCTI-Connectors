@@ -1,7 +1,12 @@
 version: '3'
 services:
   connector-openphish:
+    build: .
     image: connector-openphish
+    volumes:
+      # Shared microservices/ package, read-only. Required. src/main.py looks for it
+      # two folders above src/, which is /home in this image.
+      - ../microservices:/home/microservices:ro
     environment:
       - OPENCTI_URL=ChangeMe
       - OPENCTI_TOKEN=ChangeMe
