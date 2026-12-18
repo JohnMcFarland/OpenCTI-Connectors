@@ -1,115 +1,266 @@
 # GreyNoise connector
 
-External-import connector that creates one container-only OpenCTI **Report**
-per GreyNoise article, with the live article attached as one rendered PDF.
-Replaces GreyNoise coverage from the deprecated Feedly connector.
+Imports new posts from the [GreyNoise](https://www.greynoise.io/blog) blog into OpenCTI.
+GreyNoise runs a global sensor network that observes mass internet scanning and exploitation.
+Each post becomes one Report with a PDF of the live post attached.
 
-| | |
-|---|---|
-| Source | `https://www.greynoise.io/blog/rss.xml` |
-| Collection | Feed only, new posts only. No backfill. |
-| Default poll | every 60 minutes |
-| Dedup | Graph-driven by External Reference URL (cited by a Report). No state file. |
-| PDF | One per Report, live article via the house `pdf-renderer` client (`microservices/make_pdf.py`, `PDF_RENDERER_URL`); content `.article-body` |
-| Author | `GreyNoise` Organization |
-| Marking / confidence | TLP:CLEAR / 50 |
-| report_type | From the Crucible Collector (`CRUCIBLE_COLLECTOR_URL`); `open-source-reporting` when unset or on error |
-| Graph objects | Report + External Reference + attached PDF only. No Labels, entities, Observables or Relationships. |
+- Source: the GreyNoise blog RSS feed (`/blog/rss.xml`), public, no account needed.
+- Connector type: `EXTERNAL_IMPORT`. Polls every hour by default.
+- Output: Report containers only (no entities, observables, labels or relationships).
+- A single-file connector. It uses two shared modules from `microservices/`: the `pdf-renderer`
+  client (`make_pdf.py`, required) and the report-type classifier client (`classify_report.py`,
+  optional).
 
-Webflow site. The feed holds 100 posts (about 2 years, roughly weekly) with
-summary only, no author and no categories; pubDate is date only. The body is
-.article-body; the community CTA at the end of each post is hidden.
+## Expected utility
 
-Scope (user decision 2026-11-11): the "Global Event: ... Live Activity Report"
-posts (about 40-word stubs pointing at a live dashboard) are skipped. Product
-announcements cannot be told apart in the feed and are kept.
+- **Coverage:** research on what GreyNoise sensors observe: surges in scanning and exploitation
+  of specific vulnerabilities, newly exploited CVEs, scanner and botnet behavior, and emerging
+  internet-wide attack trends.
+- **Analyst use:** early warning that a vulnerability is being exploited at scale, background
+  for patch prioritization, and citable sources for exploitation claims.
+- **Why a PDF:** web pages change, move or disappear. The attached PDF is the live article as it
+  stood when imported, so a citation can still be checked later.
+- **What it is not:** no indicators. Sensor data and IP lists stay on the GreyNoise platform;
+  this connector imports only the written posts.
 
-## Scope
+## Design philosophy
 
-Checked before dedup, so out-of-scope items cost no graph queries or renders.
-
-- Skipped titles matching `Live Activity Report|^(Introducing|Now Available|New in )|GreyNoise (Welcomes|Introduces|Integrates|Launches|\+ )|GreyNoise Intel(ligence)? (Is |Now )*Available|^A New Way to Navigate|^\d+ (Things|Ways)\b|^Project Swarm`.
-- Items published more than 30 days ago are skipped (`max_age_days`, `GREYNOISE_MAX_AGE_DAYS`; 0 = no limit).
-
-## Data model
-
-- A Report is an external assertion ("what the world says"). No Incident
-  Response containers or Sightings are created.
-- `published` is the article's own date from the feed. Items without a
-  parseable date are skipped, never stamped with ingestion time.
-- Feed categories are not collection requirements, so they are never applied as
-  Labels.
-
-## Report type (Crucible Collector)
-
-When `CRUCIBLE_COLLECTOR_URL` is set, each new article is POSTed through the
-shared `microservices/classify_report.py` helper to
-`$CRUCIBLE_COLLECTOR_URL/classify` with its title, feed summary, URL and the
-full article text (the feed's full text where the feed has it, otherwise the
-text of the article page's content element, fetched with one plain GET only
-when the Collector is configured). The returned type becomes
-`report_types`. The article text is sent only to the Collector; it is not
-stored on the Report.
-
-- The Collector's `collection_requirements` are ignored: Labels are reserved
+- **One article, one Report.** The Report is a container for the source document. It does not
+  interpret the article. Feed categories are never applied as labels, because labels are kept
   for collection requirements.
-- On Collector error or timeout (`CRUCIBLE_CLASSIFY_TIMEOUT`, default 30s) the
-  Report gets `open-source-reporting` and a WARNING is logged with the source,
-  the report title and the error.
-- With the variable unset, or the shared helper not mounted, no call is made
-  (standalone mode).
+- **Read the feed.** The feed holds about 100 posts (roughly two years, about weekly), with a
+  summary only: no author, no categories, and a date without a time. An hourly poll is ample.
+- **Research, not marketing.** Recurring "Live Activity Report" stubs (about 40 words pointing
+  at a live dashboard) carry no research and are skipped. Titles that read as product or company
+  announcements ("Introducing", "Now Available", "GreyNoise Launches" and similar) are skipped
+  by the same title rule. Other product posts cannot be told apart in the feed and are kept.
+- **Recent only.** A 30-day age limit keeps the first run from importing two years of posts.
+- **The article's own date.** `published` is the publication date from the source. An item with
+  no usable date is skipped, never stamped with the ingestion time.
+- **Graph-driven dedup, no state file.** An article counts as imported when an External
+  Reference with its URL exists and some Report cites it. So an article another connector
+  already imported under the same URL is not duplicated, and a reference left behind by a failed
+  create does not block a retry. New Reports also get a deterministic id from the URL.
+- **Light on Elasticsearch.** Dedup is at most two batched exact-match queries per poll,
+  returning only ids and URLs. A work record is opened only when there is something new, so idle
+  polls write nothing. Each new article is one create call with the PDF attached inline and
+  `update=False`. Full text lives only in the PDF, never in the indexed description. Author,
+  marking and vocabulary are resolved once at startup.
+- **Renderer outages never cost an article.** If the `pdf-renderer` service is down, the poll
+  stops and everything waits for the next poll. Site-side failures are retried on later polls,
+  up to a cap, so one broken page cannot block the feed forever.
+- **Safe links only.** Only `https` article links on the site's own hosts are accepted, so a
+  malformed or hijacked feed item cannot make the renderer fetch an arbitrary URL. Tracking
+  parameters (`utm_*`) and fragments are removed; every other byte of the URL is kept, so it
+  still matches references stored earlier.
+- **Fail closed on marking.** The connector refuses to start if the TLP marking cannot be
+  resolved, rather than write unmarked Reports.
 
-## Elasticsearch footprint
+## What it does
 
-- Dedup takes at most two exact-match batched queries per poll (External
-  References by URL, then the Reports citing them), id/url fields only, no
-  full-text search queries.
-- Idle polls write nothing (no work record unless there is something new).
-- One `report.create` per new article with the PDF attached inline (the file
-  marked TLP:CLEAR via `filesMarkings`) and `update=False`, so there are no
-  follow-up file uploads or upsert rewrites.
-- Report descriptions are plain text, capped at 2,000 characters: the feed
-  summary (minus any WordPress "The post ... appeared first on ..." line), or,
-  when the feed has none, the article page's own meta description from one
-  plain GET (the same GET the classifier text uses). Full text stays in the
-  attached PDF. PDFs over 25 MB are not attached.
+On every poll the connector:
 
-## Deduplication
+1. Fetches the feed and repairs common XML faults.
+2. Keeps only `https` links on `www.greynoise.io`. Skips titles matching the built-in exclusion
+   rule (`EXCLUDE_TITLE_RE` in `main.py`) and posts older than `GREYNOISE_MAX_AGE_DAYS`.
+3. Drops items already imported (graph lookup by URL) and items skipped earlier in this process.
+   If nothing is new, the poll ends here and writes nothing.
+4. Sends each new article URL to the shared `pdf-renderer` service, which loads the live page,
+   keeps the article container, removes the site's page furniture and adds the title and a
+   byline. The end-of-post community call-to-action, share row, Labs callout box and hidden
+   Webflow elements are removed.
+5. When `CRUCIBLE_COLLECTOR_URL` is set, asks the classifier service for the report type,
+   sending the full article text (the article page's text from one plain GET, since the feed has
+   no full text).
+6. Creates the Report with the PDF attached, then waits `GREYNOISE_REQUEST_DELAY` seconds.
+7. Sleeps `GREYNOISE_POLL_INTERVAL` seconds.
 
-An article counts as ingested when an External Reference with its URL exists
-and some Report cites it. Articles the deprecated Feedly connector already
-ingested under the same URL are therefore not duplicated, and a reference left
-behind by a failed Report create does not block a retry.
+## What it creates in OpenCTI
 
-## Failures
+| Field | Value |
+|---|---|
+| Name | The feed title |
+| Published | The article's publication date (UTC) |
+| Description | The feed summary as plain text; when empty, the page's meta description. At most 2,000 characters, plain text. |
+| Author | Organization "GreyNoise" |
+| Marking | TLP:CLEAR, on the Report and on the file |
+| Confidence | 50 |
+| External reference | The article URL (source name "GreyNoise", description "Source article on GreyNoise") |
+| File | `greynoise-rendered-<slug>.pdf`, where the slug is the last non-numeric URL path segment |
+| Report type | The classifier's answer when `CRUCIBLE_COLLECTOR_URL` is set, asked once at creation time; otherwise `open-source-reporting` |
+| Id | `uuid5(NAMESPACE_URL, canonical article URL)` |
 
-- Permanent (no date): skipped for the life of the process.
-- Renderer unavailable (pdf-renderer down, busy, timed out, 5xx) or API error:
-  transient. Nothing is written; retried on later polls while the item is in
-  the feed, up to 5 polls.
-- No usable article (pdf-renderer 422 or 403) or a PDF over 25 MB: the Report
-  is created without a PDF and a WARNING is logged (house policy).
-- If the dedup lookup fails, the whole poll is skipped (nothing written).
-- If no item in a poll was already ingested, the connector warns that posts may
-  have scrolled off the feed between polls.
+No labels, entities, observables, relationships or sightings are created.
 
-## Running
+## Errors and retries
 
-Self-contained build; the shared `microservices/` package (pdf-renderer
-client and Crucible classifier) is volume-mounted at `/microservices` (see
-`docker-compose.yml`). The `pdf-renderer` service must be on the same Docker
-network (`PDF_RENDERER_URL`, default `http://pdf-renderer:8000`):
+| Situation | What happens |
+|---|---|
+| Every configured source URL unreachable or unparseable | The poll is skipped and nothing is written. |
+| One of several source URLs fails | The others are used. Per-item retry bookkeeping is kept, not pruned. |
+| The dedup lookup for External References fails | The whole poll is skipped, to avoid duplicates. |
+| The citing-Report lookup fails | Every matching reference counts as imported (never duplicate). |
+| `pdf-renderer` down, busy, timing out, 5xx, or a non-PDF answer | Retried `GREYNOISE_RENDER_RETRIES` times with a doubling backoff that starts at the request delay (capped at 30 s). Then the poll stops; the remaining items wait for the next poll. This is not counted against the items. The work is marked in error. |
+| The site fails for that article (navigation failure, 408/425/429/5xx, bot challenge) | Transient: retried on later polls while the item is still listed, up to 5 polls, then given up. |
+| The renderer finds no usable article (HTTP 403/422), or the PDF is over 25 MB | The Report is created without a PDF and a warning is logged. |
+| No usable date from the source or the article page | Skipped for the life of the process. |
+| Classifier error or timeout | The Report gets `open-source-reporting` and a warning is logged. |
+| A poll in which no item was already imported | A warning that posts may have scrolled off between polls (consider a shorter poll interval). |
+| TLP marking not found at startup | The connector refuses to start. |
+| The report-type vocabulary entry cannot be registered | A warning only. |
 
-```bash
-docker compose -f greynoise/docker-compose.yml build
-```
+## Settings
 
-Supply `OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID` and
-`CRUCIBLE_COLLECTOR_URL` through your uncommitted `docker-compose.override.yml`.
-Set `GREYNOISE_MAX_REPORTS=3` for a bounded first run and check the PDFs.
+Environment variables override `config.yml` (section `greynoise`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | - | Platform address and the connector account's token |
+| `CONNECTOR_ID` | - | A UUID, generated once |
+| `CONNECTOR_NAME` | `GreyNoise` |  |
+| `CONNECTOR_SCOPE` | `greynoise` |  |
+| `CONNECTOR_LOG_LEVEL` | `info` |  |
+| `GREYNOISE_FEED_URL` | `https://www.greynoise.io/blog/rss.xml` | One or more feed URLs, comma-separated |
+| `GREYNOISE_POLL_INTERVAL` | `3600` | Seconds between polls |
+| `GREYNOISE_REQUEST_DELAY` | `3` | Seconds between articles; also the first render-retry backoff |
+| `GREYNOISE_MAX_REPORTS` | `0` | New Reports per poll; 0 = no limit, 3 for a first test |
+| `GREYNOISE_MAX_AGE_DAYS` | `30` | Skip items published longer ago than this; 0 = no limit |
+| `GREYNOISE_RENDER_RETRIES` | `3` | Render attempts while the renderer is unavailable |
+| `GREYNOISE_PDF_RENDER_TIMEOUT` | `120` | Seconds per render |
+| `GREYNOISE_CONFIDENCE` | `50` |  |
+| `GREYNOISE_REPORT_TYPE` | `open-source-reporting` | Default report type |
+| `GREYNOISE_TLP` | `TLP:CLEAR` | Marking on the Report and on the file |
+| `GREYNOISE_AUTHOR_NAME` | `GreyNoise` | Author Organization |
+| `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service (read by the shared client) |
+| `CRUCIBLE_COLLECTOR_URL` | empty | Base URL of a report-type classifier service; empty = default type only |
+| `CRUCIBLE_CLASSIFY_TIMEOUT` | `30` | Seconds per classifier call |
+
+Built-in site rules (allowed hosts, content selectors, hidden blocks, scope filters) are
+constants at the top of `main.py`, not settings.
+
+## Deploying
+
+1. Put the folder next to the shared `microservices/` folder in the same compose project. The
+   compose file mounts it read-only at `/microservices`; it is required. The `pdf-renderer`
+   service must be on the same Docker network.
+2. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`, `OPENCTI_TOKEN`,
+   `CONNECTOR_ID` and, if used, `CRUCIBLE_COLLECTOR_URL`.
+3. Start with `GREYNOISE_MAX_REPORTS=3`, run `docker compose up -d --build`, and check the
+   results (see Analyst checks). Then set it to `0`.
+4. The compose file sets no memory limit. The container only parses feeds and calls the
+   renderer, so it is small.
+
+## Expected volume
+
+- **Per week:** roughly one or two posts, the blog's own pace.
+- **First run:** posts from the last 30 days only.
+- **Load on the site:** one feed request per hour and one renderer page load per new post, plus
+  one plain GET per new post when the classifier is configured.
+
+## Analyst checks
+
+### It runs
+
+1. **Registered.** Data > Ingestion > Connectors > GreyNoise.
+   - *Expect:* active, with "last seen" within the poll interval.
+2. **Works.** Open the connector's works.
+   - *Expect:* a "GreyNoise feed poll" work only for polls with new items, completed with 0
+     errors. Idle polls leave no work, by design.
+3. **Log.** Read `docker logs <container>`.
+   - *Expect:* "Feed returned N items, M new: ... created" lines and "Created Report for ...
+     report_types=[...]".
+   - *Problems:* "Failed to fetch feed", "Dedup lookup failed", "pdf-renderer unavailable", or
+     the scrolled-off warning on every poll.
+
+### The data is right
+
+4. **Fresh articles arrive.** Open the newest GreyNoise blog post that is not a Live Activity
+   Report and search its title under Analyses > Reports.
+   - *Expect:* exactly one Report.
+5. **Report fields.**
+   - *Expect:* the title matches, the published date is the article's date, the author is
+     "GreyNoise", the marking is TLP:CLEAR and the external reference is the article URL.
+6. **PDF.** Open the attached file.
+   - *Expect:* the post body without the community sign-up box at the end.
+   - A Report with no file means the renderer refused the page; the log says why.
+7. **Exclusions.** Find a recent "Live Activity Report" post on the blog.
+   - *Expect:* no Report for it.
+8. **Report type.** With a classifier configured, check a Report from the last day.
+   - *Expect:* a specific type rather than only `open-source-reporting`.
+
+### Nothing is duplicated
+
+9. **Re-run.** Restart the container.
+   - *Expect:* the next poll writes no Reports for articles already imported.
+   - Searching one article title still returns exactly one Report.
+10. **Shared URL.** If another connector imported the same article URL, search it.
+   - *Expect:* one Report, not two.
+
+### What failure looks like
+
+| Symptom | Likely cause |
+|---|---|
+| No new Reports for longer than the site's usual gap | Container stopped, feed URL changed, or every item is out of scope |
+| Works keep ending in error | `pdf-renderer` unreachable, or the site is blocking requests |
+| Reports without a PDF | The page layout changed, so the content selector no longer matches (`CONTENT_SELECTORS`) |
+| PDFs with ads, share bars or a second article | New page furniture not in `HIDE_SELECTORS` |
+| Every Report stays `open-source-reporting` | Classifier URL empty or unreachable |
+| "posts may have scrolled off" on every poll | The poll interval is longer than the time the source keeps an item listed |
+| A research post missing | Its title matched the exclusion rule, or it is older than 30 days |
+
+## Known limitations
+
+- The feed date has no time of day, so `published` is midnight UTC of the post date.
+- The PDF byline has no author, because the feed does not carry one.
+- The title rule is a fixed pattern in code. A product post with a new title style is imported;
+  a research post whose title happens to match is skipped.
+- No archive backfill. Only what the source currently lists can be imported.
+- Permanent skips and transient-failure counts are kept in memory only. After a restart, skipped
+  items are looked at again (harmless, but it repeats the work).
+- An item that fails on 5 polls in a row is given up until the next restart.
+- A Report created without a PDF is never retried, because dedup then sees it as imported.
+- Classification runs inline. A slow classifier slows the poll by up to
+  `CRUCIBLE_CLASSIFY_TIMEOUT` seconds per new article, and there is no later re-try.
+- When another connector already imported the same URL, this connector never writes its own
+  Report for it.
+- The file is a shared single-file template. It also holds sitemap, listing and JSON discovery
+  code that this site does not use.
 
 ## Tests
 
-```bash
-python -m pytest -q test_main.py
 ```
+python -m pytest -q test_main.py      # offline; no network
+```
+
+There is no dry-run mode. Use `GREYNOISE_MAX_REPORTS=3` for a bounded first run.
+
+The tests cover:
+
+- feed formats: RSS and Atom entries, Atom XHTML content, date parsing, several feeds merged and
+  deduplicated, one failed feed, all feeds failed;
+- scope: `utm_*` stripping, other query strings kept byte for byte, XML repair (CDATA links,
+  HTML entities, bare ampersands, control characters), category allow, deny and keep rules, URL
+  and title exclusions, the age limit, and out-of-scope items never reaching dedup;
+- this site's settings: the configured switches, real titles against the scope rules, and the
+  saved feed sample in `tests/`;
+- the per-site switches: PDF name from a numeric id, author on the byline, "no content" as a
+  transient failure;
+- helpers: the Report id, RFC 2822 dates, HTML to text, the canonical link, the file slug and
+  the allowed hosts;
+- dates, titles and discovery: written and relative dates, invalid UTF-8, page date and title
+  sources, undated or untitled items read from the article page, the cap on page probes, the
+  sitemap, listing and JSON discovery modes, and redirect links;
+- dedup by External Reference URL: two batched queries, orphan references retried, references
+  cited by another connector, and both query failures;
+- rendering: the client call with selectors and byline, retries, refused content and a non-PDF
+  answer;
+- the description: the WordPress trailer and the meta-description fallback;
+- writing one item: one create call with the PDF inline, undated items skipped, renderer down,
+  site failures kept transient, a renderer validation error, Reports without a PDF, an oversized
+  PDF, an empty title;
+- startup: a missing marking is fatal, a vocabulary failure is only a warning;
+- classification: the order of text sources, standalone mode, and article text never stored on
+  the Report;
+- the poll loop: idle polls write nothing, feed failure, the cap, one bad item, the give-up cap
+  for transient failures, a renderer outage never giving up on items, the gap warning, a feed
+  moving across polls, and no duplicate of an article another connector already imported.
