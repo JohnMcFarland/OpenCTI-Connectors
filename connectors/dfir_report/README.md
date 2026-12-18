@@ -4,6 +4,9 @@ Imports every incident report published by [The DFIR Report](https://thedfirrepo
 threat intelligence team that publishes detailed analyses of real-world intrusions, into
 OpenCTI. Each post becomes one Report with a full-page PDF of the article attached.
 
+**Status:** Deprecated: this source is collected by the Waypoint connector; this connector is
+kept for reference and is not deployed.
+
 - Source: the site's public WordPress REST API (`/wp-json/wp/v2/posts`), no account needed.
 - Connector type: `EXTERNAL_IMPORT`. Runs once a day by default.
 - Output: Report containers only (no entities, observables or relationships).
@@ -125,11 +128,10 @@ Environment variables override `config.yml`.
 
 1. Build from the folder. The image is the Playwright Python image (Chromium included);
    keep the `playwright` pip version equal to the image tag.
-2. Mount the shared `microservices/` folder read-only at `/microservices` (see Known
-   limitations: the published `docker-compose.yml` does not do this, and the connector does
-   not start without it).
+2. Keep the shared `microservices/` folder next to this one: `docker-compose.yml` mounts it
+   read-only at `/microservices`, and the connector does not start without it.
 3. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`,
-   `OPENCTI_TOKEN`, `CONNECTOR_ID`, the `microservices/` mount and, if used,
+   `OPENCTI_TOKEN`, `CONNECTOR_ID` and, if used,
    `CRUCIBLE_COLLECTOR_URL`.
 4. Start with `DFIR_REPORT_MAX_REPORTS=3` and check the results (see Analyst checks). Then set
    it to `0` for the full backfill.
@@ -194,10 +196,6 @@ Environment variables override `config.yml`.
 
 ## Known limitations
 
-- **The published `docker-compose.yml` does not mount `microservices/`,** and the Dockerfile
-  copies only this folder. `main.py` imports the shared classifier and PDF helpers without a
-  fallback, so the connector stops at start until the mount is added (for example in the
-  override file).
 - Dedup counts any External Reference with the post URL, even one with no Report. A run
   that dies between creating the reference and the Report leaves that post skipped forever;
   delete the orphan reference to retry it. An External Reference with the same URL created by
