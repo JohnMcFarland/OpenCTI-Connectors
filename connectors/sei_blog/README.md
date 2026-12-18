@@ -1,113 +1,201 @@
 # SEI Blog connector
 
-External-import connector that creates one container-only OpenCTI **Report**
-per SEI Blog article, with the live article attached as one rendered PDF.
-Added from the Crucible proposed-sources list.
+Imports new blog posts from [SEI Blog](https://www.sei.cmu.edu/blog/), the blog of the Carnegie Mellon University Software Engineering Institute, a federally funded research and development center, into OpenCTI. Each article becomes one Report with a PDF of the live article page attached.
 
-| | |
+- Source: the whole-blog RSS feed (`/blog/feeds/latest/rss/`). Public, no account needed.
+- Connector type: `EXTERNAL_IMPORT`. Polls every hour by default.
+- Output: Report containers only (no entities, observables, labels or relationships).
+- A self-contained connector, not built on the shared connector kit. It uses the shared `microservices/` package for the PDF client and the report-type classifier.
+
+## Expected utility
+
+- **Coverage:**
+  - cybersecurity research from the CERT Division, including insider threat;
+  - AI engineering and software assurance;
+  - software engineering practice and acquisition.
+- **Analyst use:** keeps a searchable, dated record of what this source published and when. This is useful for:
+  - background on actors, programs and policy debates;
+  - timelines ("when was this first reported?");
+  - sourcing finished products with a citable article URL and a preserved copy of the text.
+- **Why a PDF:** pages change, move or disappear. The attached PDF is the article as it stood when imported, so a citation can still be checked later.
+- **What it is not:** No structured data. It is research commentary for reading and citation.
+
+## Design philosophy
+
+- **One article, one Report.** The Report is a container for the source document. It does not interpret the article or add labels, entities or relationships. Feed categories are not collection requirements, so they are never turned into labels.
+- **Feed for discovery, live page for the PDF.** The feed has a summary only, so the live page is rendered for the PDF. Feed links carry `utm_*` tracking parameters, which are removed before the URL is used.
+- **New posts only.** There is no archive backfill. A 30-day age limit keeps it to recent reporting, so a first run never floods the platform.
+- **The graph is the state.** An article counts as imported when an External Reference with its URL exists and some Report cites it. There is no state file, so nothing is lost when the container is rebuilt. An article already imported by another connector under the same URL is not duplicated, and a reference left behind by a failed Report create does not block a retry. New Reports also get a deterministic id from the article URL.
+- **Light on the platform.** Dedup costs at most two batched exact-match queries per poll, not one read per item. A poll with nothing new opens no work and writes nothing. Each new article is one create call with the PDF attached inline and `update=False`, so existing Reports are never rewritten. The full text lives only in the PDF; the description is capped at 2,000 characters.
+- **Only the publisher's links.** Only links on `www.sei.cmu.edu` are accepted from the feed, so a malformed or hijacked item cannot make the renderer fetch an arbitrary URL. Links are upgraded to https and stripped of fragments and `utm_*` parameters.
+- **A dated Report or none.** The published date is the article's own date. An item with no usable date is skipped, never stamped with the import time.
+- **Failures by kind.** A renderer outage is not the article's fault: the poll stops and every remaining item waits for the next poll, with no count against it. A failure of the site itself is transient and retried for up to 5 polls. A page that loads but has no usable article still gets a Report, without a PDF.
+- **Polite.** The connector waits 3 seconds between articles.
+- **Byline.** The feed names the real authors, so the PDF byline shows the author, the publisher and the date.
+- **Whole-blog feed.** The blog also has topic feeds, including one for insider threat, but that feed had gone quiet. Insider-threat posts appear in the whole-blog feed too, so it is the one read.
+- **Shared template.** The code is the same template used by several feed connectors, with a block of per-site settings at the top of `main.py`. It also holds sitemap, listing-page and JSON discovery modes; this connector uses the feed mode only.
+
+## What it does
+
+On every poll the connector:
+
+1. Fetches the feed (`https://www.sei.cmu.edu/blog/feeds/latest/rss/`; several feeds may be given, comma-separated) and parses it as RSS 2.0 or Atom. Malformed XML (bare `&`, HTML entities, control characters, invalid UTF-8) is repaired before parsing.
+2. Keeps only links on the allowed hosts, normalized as described above, without duplicates.
+3. Skips the following:
+   - items published more than `SEI_BLOG_MAX_AGE_DAYS` days ago (30 by default);
+   - items already imported (by the External Reference check), and items given up on earlier in this process.
+4. Stops here when nothing is new: no work is opened. Otherwise it opens one work for the poll.
+5. For an item without a date or title in the feed, loads the article page to read them (at most 50 such pages per poll) and checks the scope again. An item with no usable date is skipped for the life of the process.
+6. Sends the article URL to the shared `pdf-renderer` service (`POST /render/url`). The renderer extracts `.blog-post-body`, with `article.article_blog` as a fallback, removes nothing beyond the renderer's default strip, defangs links, and adds the feed title and a byline.
+7. Makes at most one plain request for the article page, and only when needed: the feed has no summary (the page's meta description is used), or a classifier is configured and the feed has no full text (the page's article text is sent to it).
+8. Asks the classifier for the report type when `CRUCIBLE_COLLECTOR_URL` is set, creates the External Reference and the Report with the PDF attached, then waits `SEI_BLOG_REQUEST_DELAY` seconds (3 by default).
+9. Closes the work with the counts, then sleeps `SEI_BLOG_POLL_INTERVAL` seconds (3600 by default).
+
+## What it creates in OpenCTI
+
+| Field | Value |
 |---|---|
-| Source | `https://www.sei.cmu.edu/blog/feeds/latest/rss/` |
-| Collection | Feed only, new posts only. No backfill. |
-| Default poll | every 60 minutes |
-| Dedup | Graph-driven by External Reference URL (cited by a Report). No state file. |
-| PDF | One per Report, live article via the house `pdf-renderer` client (`microservices/make_pdf.py`, `PDF_RENDERER_URL`); content `.blog-post-body` |
-| Author | `Software Engineering Institute` Organization |
-| Marking / confidence | TLP:CLEAR / 50 |
-| report_type | From the Crucible Collector (`CRUCIBLE_COLLECTOR_URL`); `open-source-reporting` when unset or on error |
-| Graph objects | Report + External Reference + attached PDF only. No Labels, entities, Observables or Relationships. |
+| Name | The feed title (the URL when the feed has none) |
+| Published | The article's date from the feed (UTC), or from the article page when the feed has none |
+| Description | The feed summary as plain text, without a trailing "[...]" and without the WordPress "The post ... appeared first on ..." line. The page's meta description stands in when the feed has no summary. At most 2,000 characters. |
+| Author | Organization "Software Engineering Institute" |
+| Marking | TLP:CLEAR, on the Report and on the file |
+| Confidence | 50 |
+| External reference | The article URL (source name "Software Engineering Institute") |
+| File | `sei_blog-rendered-<slug>.pdf`, at most 25 MB. Absent when the renderer found no usable article. |
+| Report type | The classifier's answer when `CRUCIBLE_COLLECTOR_URL` is set, else `open-source-reporting` |
+| Id | `uuid5(NAMESPACE_URL, article URL)` |
 
-Whole-blog RSS feed of the Carnegie Mellon Software Engineering Institute
-(www.sei.cmu.edu/blog/, formerly insights.sei.cmu.edu): about 20 posts over 7
-months, summary only, real bylines. Chosen over the insider-threat topic feed,
-which has had no post since 2025-02-03; insider-threat posts appear in this
-feed too. Body is .blog-post-body (fallback article.article_blog). Feed links
-carry utm_* parameters, which are stripped.
+No labels, entities, observables or relationships are created.
 
-## Scope
+## Errors and retries
 
-Checked before dedup, so out-of-scope items cost no graph queries or renders.
+| Situation | What happens |
+|---|---|
+| Every feed unreachable or unparseable | The poll is skipped; the next poll tries again. |
+| One of several feeds fails | The others are used. In-memory retry counts are not pruned for that poll. |
+| External Reference lookup fails | The whole poll is skipped, so nothing can be duplicated. |
+| Citing-Report lookup fails | Every matching reference counts as imported (conservative: never duplicate). |
+| PDF renderer down, busy, timed out or 5xx | Retried `SEI_BLOG_RENDER_RETRIES` times with doubling backoff. Then the poll stops; remaining items wait for the next poll and are not counted as failures. |
+| Renderer rejects the request itself (validation error) | Treated as a renderer outage, as above. |
+| The site fails for the renderer (navigation failure, HTTP 408/425/429/5xx, bot challenge) | Transient for that item: retried on later polls while it stays in the feed, up to 5 polls in a row, then given up for the life of the process. |
+| Page reached but no usable article (HTTP 422), URL blocked (403), or PDF over 25 MB | The Report is created without a PDF and a warning is logged. |
+| No usable date | Skipped for the life of the process. |
+| Classifier down, slow or no answer | The Report gets `open-source-reporting`; a warning names the article. |
+| Any other error on one item | Counted as transient for that item; the rest of the poll goes on. |
+| TLP marking not found at start | The connector refuses to start. |
 
-- Items published more than 30 days ago are skipped (`max_age_days`, `SEI_BLOG_MAX_AGE_DAYS`; 0 = no limit).
+A work with failed items, or one stopped by a renderer outage, is closed in error.
 
-## Data model
+## Settings
 
-- A Report is an external assertion ("what the world says"). No Incident
-  Response containers or Sightings are created.
-- `published` is the article's own date from the feed. Items without a
-  parseable date are skipped, never stamped with ingestion time.
-- Feed categories are not collection requirements, so they are never applied as
-  Labels.
+Environment variables override `config.yml`.
 
-## Report type (Crucible Collector)
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | - | Platform address and the connector account's token |
+| `CONNECTOR_ID` | - | A UUID, generated once |
+| `CONNECTOR_NAME` | `SEI Blog` | |
+| `CONNECTOR_SCOPE` | `sei_blog` | |
+| `CONNECTOR_LOG_LEVEL` | `info` | |
+| `SEI_BLOG_FEED_URL` | `https://www.sei.cmu.edu/blog/feeds/latest/rss/` | Feed URL(s), comma-separated |
+| `SEI_BLOG_POLL_INTERVAL` | `3600` | Seconds between polls |
+| `SEI_BLOG_REQUEST_DELAY` | `3` | Seconds after each new Report, between page probes, and the base of the render backoff (capped at 30) |
+| `SEI_BLOG_MAX_REPORTS` | `0` | New Reports per poll; 0 = no limit, 3 for a first test |
+| `SEI_BLOG_MAX_AGE_DAYS` | `30` | Skip items older than this; 0 = no limit |
+| `SEI_BLOG_RENDER_RETRIES` | `3` | Render attempts during a renderer outage |
+| `SEI_BLOG_PDF_RENDER_TIMEOUT` | `120` | Seconds per render, enforced by the renderer |
+| `SEI_BLOG_CONFIDENCE` | `50` | |
+| `SEI_BLOG_REPORT_TYPE` | `open-source-reporting` | Type used without a classifier answer |
+| `SEI_BLOG_TLP` | `TLP:CLEAR` | |
+| `SEI_BLOG_AUTHOR_NAME` | `Software Engineering Institute` | |
+| `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service |
+| `CRUCIBLE_COLLECTOR_URL` | empty | Base URL of a report-type classifier service; empty = default type only |
+| `CRUCIBLE_CLASSIFY_TIMEOUT` | `30` | Seconds per classifier call |
 
-When `CRUCIBLE_COLLECTOR_URL` is set, each new article is POSTed through the
-shared `microservices/classify_report.py` helper to
-`$CRUCIBLE_COLLECTOR_URL/classify` with its title, feed summary, URL and the
-full article text (the feed's full text where the feed has it, otherwise the
-text of the article page's content element, fetched with one plain GET only
-when the Collector is configured). The returned type becomes
-`report_types`. The article text is sent only to the Collector; it is not
-stored on the Report.
+There is no dry-run setting.
 
-- The Collector's `collection_requirements` are ignored: Labels are reserved
-  for collection requirements.
-- On Collector error or timeout (`CRUCIBLE_CLASSIFY_TIMEOUT`, default 30s) the
-  Report gets `open-source-reporting` and a WARNING is logged with the source,
-  the report title and the error.
-- With the variable unset, or the shared helper not mounted, no call is made
-  (standalone mode).
+## Deploying
 
-## Elasticsearch footprint
+1. Put the folder next to the shared `microservices/` folder in the same compose project. `docker-compose.yml` mounts it read-only at `/microservices`. The mount is required: the connector does not start without the PDF client. The `pdf-renderer` service must be on the same Docker network.
+2. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID` and, if used, `CRUCIBLE_COLLECTOR_URL`.
+3. Start with `SEI_BLOG_MAX_REPORTS=3` and check the results (see Analyst checks). Then set it to `0`.
+4. Build and start: `docker compose up -d --build`.
 
-- Dedup takes at most two exact-match batched queries per poll (External
-  References by URL, then the Reports citing them), id/url fields only, no
-  full-text search queries.
-- Idle polls write nothing (no work record unless there is something new).
-- One `report.create` per new article with the PDF attached inline (the file
-  marked TLP:CLEAR via `filesMarkings`) and `update=False`, so there are no
-  follow-up file uploads or upsert rewrites.
-- Report descriptions are plain text, capped at 2,000 characters: the feed
-  summary (minus any WordPress "The post ... appeared first on ..." line), or,
-  when the feed has none, the article page's own meta description from one
-  plain GET (the same GET the classifier text uses). Full text stays in the
-  attached PDF. PDFs over 25 MB are not attached.
+## Expected volume
 
-## Deduplication
+- **Feed size:** when the connector was built the feed held about 20 posts covering 7 months, which is about 3 new Reports a month.
+- **First run:** only posts from the last 30 days.
+- **Load on the site:** one feed request per poll and one PDF render per new post.
 
-An article counts as ingested when an External Reference with its URL exists
-and some Report cites it. An article already ingested by any connector under
-the same URL is therefore not duplicated, and a reference left
-behind by a failed Report create does not block a retry.
+## Analyst checks
 
-## Failures
+### It runs
 
-- Permanent (no date): skipped for the life of the process.
-- Renderer unavailable (pdf-renderer down, busy, timed out, 5xx) or API error:
-  transient. Nothing is written; retried on later polls while the item is in
-  the feed, up to 5 polls.
-- No usable article (pdf-renderer 422 or 403) or a PDF over 25 MB: the Report
-  is created without a PDF and a WARNING is logged (house policy).
-- If the dedup lookup fails, the whole poll is skipped (nothing written).
-- If no item in a poll was already ingested, the connector warns that posts may
-  have scrolled off the feed between polls.
+1. **Registered.** Data > Ingestion > Connectors > SEI Blog.
+   - *Expect:* active, with "last seen" within the poll interval.
+2. **Runs complete.** Open the connector's works.
+   - *Expect:* a work only for polls that found something new, completed with 0 errors. Idle polls open no work, so gaps between works are normal.
+3. **Log.** Read `docker logs <container>`.
+   - *Expect:* "Feed returned N items, M new: X created, ..." after each poll with new items.
+   - *Problems:* "Failed to fetch feed", "pdf-renderer unavailable", or "None of the N feed items were already ingested" (posts may have scrolled off the feed between polls).
 
-## Running
+### The data is right
 
-Self-contained build; the shared `microservices/` package (pdf-renderer
-client and Crucible classifier) is volume-mounted at `/microservices` (see
-`docker-compose.yml`). The `pdf-renderer` service must be on the same Docker
-network (`PDF_RENDERER_URL`, default `http://pdf-renderer:8000`):
+4. **Fresh articles arrive.** Open a recent article on the site that is at least one poll interval old. Search its title under Analyses > Reports.
+   - *Expect:* exactly one Report.
+5. **Report fields.**
+   - *Expect:* the title matches, the published date is the article's date, the author is "Software Engineering Institute", the marking is TLP:CLEAR and the external reference is the article URL.
+6. **PDF.** Open the attached file.
+   - *Expect:* the article text, readable, without share bars, ads or related-story blocks.
+   - A Report without a PDF means the renderer found no usable article; check the log for "No PDF for".
+7. **Report type.** With a classifier configured, check a recent Report.
+   - *Expect:* a specific type rather than only `open-source-reporting`.
 
-```bash
-docker compose -f sei_blog/docker-compose.yml build
-```
+### Nothing is duplicated
 
-Supply `OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID` and
-`CRUCIBLE_COLLECTOR_URL` through your uncommitted `docker-compose.override.yml`.
-Set `SEI_BLOG_MAX_REPORTS=3` for a bounded first run and check the PDFs.
+8. **Re-run.** Restart the container.
+   - *Expect:* the next poll writes no Reports for articles already imported.
+   - Searching one article title still returns exactly one Report.
+9. **Same URL from another connector.** If another connector imported the same article URL, check that article.
+   - *Expect:* only the existing Report; this connector adds none.
+
+### What failure looks like
+
+| Symptom | Likely cause |
+|---|---|
+| No works for a long time while the site has new posts | Container stopped or crashing at start (missing `microservices/` mount, marking not found), or the feed fails |
+| Works closed in error | Renderer outage or site failures; read the log |
+| Reports without a PDF | The site layout changed (content selectors) or the renderer cannot reach the site |
+| Every Report stays `open-source-reporting` | Classifier URL empty or unreachable |
+| "posts may have scrolled off the feed" warnings | The feed turns over faster than the poll interval; shorten it |
+
+## Known limitations
+
+- No archive backfill: items older than 30 days at first run are never imported.
+- Only the configured feed is read. Articles that never appear in it are missed.
+- Items given up on (no date, or 5 failed polls) are remembered only in memory. A restart forgets them, so they are tried again.
+- A Report created without a PDF counts as imported. The PDF is not added later, even when the renderer works again.
+- The classifier is asked once, at write time. If it fails, the Report keeps the default type; there is no retry queue.
+- When the citing-Report lookup fails, an article whose earlier Report create failed can be skipped for that poll.
+- The content selectors and hide list match the site's current markup. A redesign can produce Reports without a PDF, or PDFs with page chrome.
+- There is no dry-run mode.
 
 ## Tests
 
-```bash
-python -m pytest -q test_main.py
 ```
+python -m pytest -q test_main.py      # offline; run with microservices/ next to the folder
+```
+
+The tests use a saved copy of the real feed (`tests/feed_sample.xml`) and fake OpenCTI and renderer clients. They cover:
+
+- RSS and Atom parsing, several feeds merged, and one or all feeds failing;
+- XML repair (bare ampersands, HTML entities, control characters, invalid UTF-8);
+- link normalization: https upgrade, fragment and `utm_*` removal, the host allow-list;
+- the scope rules, the per-site settings, and the real feed sample;
+- date parsing (RFC 2822, ISO 8601, written and relative dates) and the page date and title fallback, with its per-poll cap;
+- the sitemap, listing, JSON and redirect helpers of the shared template;
+- the two-query dedup, orphan references and lookup failures;
+- rendering: selectors and byline sent, retries, non-PDF payloads, site failures, oversized PDFs;
+- the description and the classifier text, including that the article text is never stored on the Report;
+- the poll loop: idle polls, the cap, giving up after 5 failed polls, renderer outages, the scrolled-off warning, and a moving feed over several polls.
