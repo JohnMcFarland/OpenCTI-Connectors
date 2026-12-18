@@ -16,6 +16,7 @@ regional_cybersecurity:
   report_type: 'industry-alert'
   tlp: 'TLP:CLEAR'
   max_per_source: 20            # max new reports per source per run (0 = unlimited)
+  pdf_render_timeout: 120       # seconds, passed to the pdf-renderer
   # Comma-separated source keys to enable (blank = all).
   # Phase 1 feeds: cisa, ncsc_uk, cccs, acsc, cert_eu, jpcert, ncsc_fi
   # Phase 2 feeds: cert_pl, cert_at, govcert_ch, cert_be, cert_lv, govcert_hk

@@ -273,13 +273,11 @@ class TestParsePublished:
         e.updated_parsed = (2026, 6, 1, 12, 0, 0, 0, 0, 0)
         assert parse_published(e) == datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
 
-    def test_no_date_returns_utc_now(self):
+    def test_no_date_returns_none(self):
         e = MagicMock()
         e.published_parsed = None
         e.updated_parsed = None
-        result = parse_published(e)
-        assert result.tzinfo == timezone.utc
-        assert (datetime.now(tz=timezone.utc) - result).total_seconds() < 5
+        assert parse_published(e) is None
 
 
 # ── truncate_summary ────────────────────────────────────────────────

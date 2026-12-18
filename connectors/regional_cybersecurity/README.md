@@ -45,8 +45,12 @@ rendered PDF of the live advisory page attached.
   different sites. A native PDF offered by the agency is not attached.
 - **Render before writing.** The PDF is rendered before anything is written. If the renderer
   is unavailable, nothing is created and the advisory is tried again next run.
-- **Dedup by URL.** An advisory counts as imported when an External Reference with its URL
-  exists. A URL seen earlier in the same run is also skipped.
+- **Dedup by URL.** An advisory counts as imported when a Report carries an External Reference
+  with its URL. A reference with no Report (for example left by a failed Report write) does
+  not count, so the advisory is tried again. A URL seen earlier in the same run is also
+  skipped.
+- **Dated or skipped.** An item with no date in the feed, the listing or the page is skipped,
+  not stamped with the import time.
 - **Bounded runs.** At most `REGIONAL_CYBERSECURITY_MAX_PER_SOURCE` new Reports per source per
   run, so one agency's large feed cannot crowd out the others. Scraped sources also stop after
   5 already-imported items in a row, so their long archives are not walked every run.
@@ -63,15 +67,18 @@ On every run the connector:
 1. Opens a work record.
 2. For each enabled source, in the order of `sources.py`:
    - **Feed sources:** fetches each feed and, for each entry with a link, skips it if its URL
-     was seen this run or already has an External Reference in OpenCTI. Otherwise it takes the
-     entry title, date and summary (cut to 500 characters).
+     was seen this run or a Report already carries its URL as External Reference. An entry
+     with no published or updated date is skipped. Otherwise it takes the entry title, date
+     and summary (cut to 500 characters).
    - **Scraped sources:** lists candidate URLs (ENISA: sitemap, newest lastmod first; CERT-In:
      listing pages for three years), skips already-imported URLs and stops after 5 in a row.
-     For each new URL it fetches the page to fill in a missing title, summary and date.
-   - Renders the live page through `pdf-renderer`, with the agency name and date in the byline.
+     For each new URL it fetches the page to fill in a missing title, summary and date; a URL
+     still without a date is skipped.
+   - Renders the live page through `pdf-renderer`, with the agency name and date in the byline
+     and `REGIONAL_CYBERSECURITY_PDF_RENDER_TIMEOUT` as the render timeout.
    - Asks the classifier service for a report type (see Settings).
-   - Creates the External Reference and the Report, then attaches the PDF as
-     `<slug>-live.pdf`.
+   - Creates the External Reference and the Report (with an explicit id from its name and
+     date), then attaches the PDF as `<slug>-live.pdf`.
    - Waits `REGIONAL_CYBERSECURITY_REQUEST_DELAY` seconds, and stops the source at
      `REGIONAL_CYBERSECURITY_MAX_PER_SOURCE` new Reports.
 3. Closes the work with totals, writes the per-source summary to the connector state, then
@@ -82,18 +89,19 @@ On every run the connector:
 | Field | Value |
 |---|---|
 | Name | The feed or listing title; for scraped items without one, the page `h1` or `<title>`; else "Untitled Advisory" |
-| Published | The feed's published or updated date; for ENISA the sitemap lastmod or the page's publish date; for CERT-In the listing date. If none is found, the import time. |
+| Published | The feed's published or updated date; for ENISA the sitemap lastmod or the page's publish date; for CERT-In the listing date. An item with none is skipped. |
 | Description | The feed summary, or for scraped items the page description, cut to 500 characters |
 | Author | One Organization per agency (for example "Cybersecurity and Infrastructure Security Agency", "CERT-EU") |
-| Marking | `REGIONAL_CYBERSECURITY_TLP` (TLP:CLEAR), on the Report and on the file |
+| Marking | The source's own `tlp` in `sources.py` when set, else `REGIONAL_CYBERSECURITY_TLP` (TLP:CLEAR), on the Report and on the file |
 | Confidence | 85 |
 | External reference | The advisory URL, source = the agency name |
 | File | `<url slug>-live.pdf` |
 | Report type | From the classifier service when `CRUCIBLE_COLLECTOR_URL` is set; otherwise, or on error, `industry-alert` |
 
 No labels, entities, observables or relationships are created. Reports are written with
-`update=True` and no explicit id, so OpenCTI derives the id from the name and the published
-date.
+`update=True` and an explicit id, `Report.generate_id(name, published)`: the same name-and-date
+id OpenCTI derives, so Reports written before keep their ids and a retried write updates the
+same Report.
 
 ## Errors and retries
 
@@ -102,7 +110,8 @@ date.
 | A feed or listing page cannot be fetched | Logged; that feed gives no entries this run; the next run tries again. |
 | PDF renderer unavailable | That advisory fails before any write and is counted as an error; the run goes on; the next run retries it. |
 | Renderer reached but no usable content | The Report is created without a PDF and a warning is logged. |
-| Report or reference write fails | Counted as an error for the source. If the External Reference was already written, later runs treat the advisory as imported and do not retry it. |
+| Report or reference write fails | Counted as an error for the source. A reference written without its Report does not count as imported, so the next run retries the advisory. |
+| No date for an item | Logged as a warning and counted as skipped; nothing is written. |
 | Classifier error or timeout | The Report gets the default type. |
 | Unknown scraper name in `sources.py` | Logged; that source is counted as one error. |
 | TLP marking not found at start | The connector refuses to start. |
@@ -126,7 +135,7 @@ Environment variables override `config.yml`. An empty variable falls back to the
 | `REGIONAL_CYBERSECURITY_REPORT_TYPE` | `industry-alert` | Default report type |
 | `REGIONAL_CYBERSECURITY_TLP` | `TLP:CLEAR` | |
 | `REGIONAL_CYBERSECURITY_MAX_PER_SOURCE` | `20` | New Reports per source per run; 0 = no limit |
-| `REGIONAL_CYBERSECURITY_PDF_RENDER_TIMEOUT` | `120` | Read from config, but not passed to the renderer (see Known limitations) |
+| `REGIONAL_CYBERSECURITY_PDF_RENDER_TIMEOUT` | `120` | Seconds per render, passed to the renderer |
 | `REGIONAL_CYBERSECURITY_ENABLED_SOURCES` | empty = all | Comma-separated source keys, for example `cisa,ncsc_uk,cert_eu` |
 | `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service |
 | `CRUCIBLE_COLLECTOR_URL` | empty | Base URL of a report-type classifier service; empty = default type only, no call made |
@@ -139,11 +148,9 @@ Source keys: `cisa`, `ncsc_uk`, `cccs`, `acsc`, `cert_eu`, `jpcert`, `ncsc_fi`, 
 
 ## Deploying
 
-1. Put the folder next to the shared `microservices/` folder and make it available in the
-   container at `/microservices`. The connector does not start without it. The shipped
-   `docker-compose.yml` does not mount it, so add the mount (for example
-   `../microservices:/microservices:ro`) in your override. The `pdf-renderer` service must be on
-   the same Docker network.
+1. Put the folder next to the shared `microservices/` folder. The shipped
+   `docker-compose.yml` mounts it read-only at `/microservices`; the connector does not start
+   without it. The `pdf-renderer` service must be on the same Docker network.
 2. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`,
    `OPENCTI_TOKEN`, `CONNECTOR_ID` and, if used, `CRUCIBLE_COLLECTOR_URL`.
 3. For a first test, set `REGIONAL_CYBERSECURITY_ENABLED_SOURCES` to two or three keys and
@@ -159,7 +166,8 @@ Source keys: `cisa`, `ncsc_uk`, `cccs`, `acsc`, `cert_eu`, `jpcert`, `ncsc_fi`, 
   publications, three years of CERT-In) 20 at a time until 5 already-imported items in a row
   are met.
 - **Load on the sites and platform:** every feed is fetched each run, and every feed entry
-  costs one External Reference lookup. CERT-In costs several listing-page requests per run.
+  costs one External Reference lookup, plus one Report lookup when the reference exists.
+  CERT-In costs several listing-page requests per run.
 
 ## Analyst checks
 
@@ -212,32 +220,33 @@ Source keys: `cisa`, `ncsc_uk`, `cccs`, `acsc`, `cert_eu`, `jpcert`, `ncsc_fi`, 
 
 ## Known limitations
 
-- There is no freshness gate. First runs backfill whatever each feed and scraper exposes, and
-  items with no date are stamped with the import time.
+- There is no freshness gate. First runs backfill whatever each feed and scraper exposes.
+  Items with no date are skipped, so an agency that never dates its items is never imported.
 - ENISA dates come from the sitemap `lastmod` (an edit date) unless the page shows a publish
   date, so some ENISA Reports carry a later date than the real publication.
-- Dedup checks only that an External Reference with the URL exists. A reference left by a
-  failed Report write blocks that advisory for good, and an advisory URL imported earlier by
-  any other connector is never imported here.
-- Reports have no explicit id. Two advisories with the same title and published date would be
-  merged into one Report by OpenCTI.
+- An advisory URL already carried by a Report of any other connector is never imported here.
+  If the Report lookup itself fails, an existing External Reference counts as imported.
+- The Report id comes from the title and published date. Two advisories with the same title
+  and published date are merged into one Report.
 - The classifier is sent only the summary (at most 500 characters), not the advisory text.
-- `REGIONAL_CYBERSECURITY_PDF_RENDER_TIMEOUT` is read but not passed to the renderer, which
-  uses its own default timeout. The per-source `tlp` field in `sources.py` is not used.
 - A renderer outage does not stop the run: every new advisory is tried and counted as an
   error.
 - For scraped sources, the page is fetched once for metadata and loaded again by the renderer.
-- The shipped compose file has no `microservices/` mount and no renderer setting.
 - Dependencies other than `pycti` are not pinned in `requirements.txt`.
 - No dry-run mode.
 
 ## Tests
 
 ```
-python -m pytest -q test_unit.py      # offline; no network
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -q test_unit.py test_main.py
 ```
 
-The tests cover the helper functions only, not the connector run:
+Both files are offline (no network). `test_main.py` covers the run logic with OpenCTI and the
+renderer mocked: dedup needs a Report carrying the reference (a lone reference is retried, a
+failed lookup counts as imported), the explicit Report id, the render timeout passed, the
+per-source marking, and undated feed and scraped items skipped.
+
+`test_unit.py` covers the helper functions:
 
 - the source registry (unique snake_case keys, every source has a feed or a known scraper,
   no empty feed URLs);
@@ -247,6 +256,6 @@ The tests cover the helper functions only, not the connector run:
 - page enrichment (title, summary, ENISA date, PDF link);
 - the CERT-In listing date pattern;
 - PDF file names from URLs;
-- published-date parsing, including the fallback to the current time;
+- published-date parsing, including no date (None);
 - summary truncation;
 - the per-source limit (0 = no limit).

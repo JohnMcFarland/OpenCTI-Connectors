@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import feedparser
 import requests
 import yaml
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import OpenCTIConnectorHelper, Report, get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from microservices.classify_report import classify_report
@@ -121,23 +121,44 @@ class RegionalCybersecurity:
         )
 
         self.marking_id: str | None = None
+        # Marking ids of sources whose own tlp differs from the global one.
+        self.source_marking_ids: dict[str, str] = {}
         self.author_ids: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Graph reference setup
     # ------------------------------------------------------------------
 
-    def _resolve_graph_references(self):
+    def _read_marking_id(self, tlp_name: str) -> str:
+        """
+        Input:   tlp_name -- marking definition name, e.g. "TLP:CLEAR".
+        Process: reads the marking definition by name.
+        Output:  its internal id; raises RuntimeError when it does not exist.
+        """
         marking = self.helper.api.marking_definition.read(
             filters={
                 "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
+                "filters": [{"key": "definition", "values": [tlp_name]}],
                 "filterGroups": [],
             }
         )
         if not marking:
-            raise RuntimeError(f"Marking '{self.tlp_name}' not found on platform")
-        self.marking_id = marking["id"]
+            raise RuntimeError(f"Marking '{tlp_name}' not found on platform")
+        return marking["id"]
+
+    def _resolve_graph_references(self):
+        """
+        Input:   none.
+        Process: resolves the global marking, the marking of every enabled
+                 source that sets its own tlp, registers the report type and
+                 creates or reuses each enabled source's author Organization.
+        Output:  None; fills marking_id, source_marking_ids and author_ids.
+                 Raises RuntimeError when a marking does not exist.
+        """
+        self.marking_id = self._read_marking_id(self.tlp_name)
+        for source in SOURCES:
+            if source.key in self.enabled_keys and source.tlp and source.tlp != self.tlp_name:
+                self.source_marking_ids[source.key] = self._read_marking_id(source.tlp)
 
         try:
             self.helper.api.vocabulary.create(
@@ -163,14 +184,40 @@ class RegionalCybersecurity:
     # ------------------------------------------------------------------
 
     def _already_ingested(self, url: str) -> bool:
-        ref = self.helper.api.external_reference.read(
+        """
+        Input:   url -- the advisory URL.
+        Process: lists the External References with this URL, then checks
+                 that a Report carries one of them. A reference with no Report
+                 (left by a failed Report write, or attached only to another
+                 kind of object) does not count, so the advisory is retried.
+        Output:  True when a Report with this URL as External Reference exists,
+                 or when the Report lookup itself fails (the reference alone
+                 then counts, so a platform error cannot create duplicates).
+        """
+        refs = self.helper.api.external_reference.list(
             filters={
                 "mode": "and",
                 "filters": [{"key": "url", "values": [url]}],
                 "filterGroups": [],
             }
         )
-        return ref is not None
+        ref_ids = [r["id"] for r in (refs or []) if r.get("id")]
+        if not ref_ids:
+            return False
+        try:
+            report = self.helper.api.report.read(
+                filters={
+                    "mode": "and",
+                    "filters": [{"key": "externalReferences", "values": ref_ids}],
+                    "filterGroups": [],
+                }
+            )
+        except Exception as exc:
+            self.helper.log_warning(
+                f"Report lookup for {url} failed ({exc}); treated as ingested"
+            )
+            return True
+        return report is not None
 
     # ------------------------------------------------------------------
     # HTTP helpers
@@ -207,7 +254,10 @@ class RegionalCybersecurity:
         Title is the feed/listing title; the byline carries the agency name and
         publication date. Extraction is the service's generic (readability) mode.
 
-        Returns:
+        Input: source, url, title, published.
+        Process: POSTs to the renderer with REGIONAL_CYBERSECURITY_PDF_RENDER_TIMEOUT
+            as the render timeout.
+        Output / Returns:
             bytes: PDF, or None when the service reports no usable content
             (ContentUnavailable): the Report is then created without a PDF.
         Raises:
@@ -216,7 +266,8 @@ class RegionalCybersecurity:
         """
         byline = {"publisher": source.name, "published": published.strftime("%Y-%m-%d")}
         try:
-            return render_live_pdf(url, title or url, connector="Regional Cybersecurity", byline=byline)
+            return render_live_pdf(url, title or url, connector="Regional Cybersecurity",
+                                   byline=byline, timeout=self.pdf_render_timeout)
         except ContentUnavailable as exc:
             self.helper.log_warning(f"[{source.key}] No usable live content for {url}: {exc}; Report kept without PDF")
             return None
@@ -249,8 +300,22 @@ class RegionalCybersecurity:
         the advisory is retried next poll. pdf_bytes/pdf_url are accepted for
         call-site compatibility; a CERT's native PDF no longer replaces the
         rendered one and is not attached.
+
+        Input:   source, url, title, published (UTC datetime), summary.
+        Process: renders the PDF, creates the External Reference, then the
+                 Report with an explicit id from Report.generate_id(title,
+                 published) -- the same name-and-date id the platform derives,
+                 so existing Reports keep their ids and a retried write
+                 updates the same Report. The marking is the source's own tlp
+                 when it sets one, else the global one.
+        Output:  the Report dict returned by the platform.
         """
         live_pdf = self._render_live(source, url, title, published)
+        marking_id = self.source_marking_ids.get(source.key, self.marking_id)
+        published = published.astimezone(timezone.utc)
+        report_stix_id = Report.generate_id(
+            title, published.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        )
 
         ext_ref = self.helper.api.external_reference.create(
             source_name=source.name,
@@ -268,13 +333,14 @@ class RegionalCybersecurity:
         )
 
         report = self.helper.api.report.create(
+            stix_id=report_stix_id,
             name=title,
             description=summary,
             published=published.strftime("%Y-%m-%dT%H:%M:%SZ"),
             report_types=_report_types,
             confidence=confidence,
             createdBy=self.author_ids[source.key],
-            objectMarking=[self.marking_id],
+            objectMarking=[marking_id],
             externalReferences=[ext_ref["id"]],
             update=True,
         )
@@ -282,7 +348,7 @@ class RegionalCybersecurity:
         if live_pdf:
             base = make_pdf_filename(url)
             file_name = (base[:-4] if base.endswith(".pdf") else base) + "-live.pdf"
-            attach_pdf(self.helper, report["id"], file_name, live_pdf, self.marking_id)
+            attach_pdf(self.helper, report["id"], file_name, live_pdf, marking_id)
         else:
             self.helper.log_info(f"[{source.key}] Report created without PDF: {url}")
 
@@ -295,6 +361,12 @@ class RegionalCybersecurity:
     def _process_feed_source(
         self, source: AgencySource, seen: set[str]
     ) -> tuple[int, int, int]:
+        """
+        Input:   source -- a feed-based source; seen -- URLs handled this run.
+        Process: for each feed entry not yet ingested, up to max_per_source:
+                 skips it when the entry carries no date, else ingests it.
+        Output:  (ingested, skipped, errors).
+        """
         ingested = 0
         skipped = 0
         errors = 0
@@ -325,6 +397,12 @@ class RegionalCybersecurity:
                 try:
                     title = entry.get("title", "Untitled Advisory")
                     published = parse_published(entry)
+                    if published is None:
+                        skipped += 1
+                        self.helper.log_warning(
+                            f"[{source.key}] No date in the feed entry, skipped: {entry.link}"
+                        )
+                        continue
                     summary = truncate_summary(entry.get("summary", "") or "")
 
                     self._ingest_report(source, entry.link, title, published, summary)
@@ -347,6 +425,15 @@ class RegionalCybersecurity:
     def _process_scraper_source(
         self, source: AgencySource, seen: set[str]
     ) -> tuple[int, int, int]:
+        """
+        Input:   source -- a scraper-based source; seen -- URLs handled this run.
+        Process: for each listed item not yet ingested (early stop after
+                 EARLY_STOP_THRESHOLD known items in a row), up to
+                 max_per_source: fetches the page for metadata, skips the
+                 item when neither the listing nor the page gives a date,
+                 else ingests it.
+        Output:  (ingested, skipped, errors).
+        """
         scraper_fn = SCRAPER_REGISTRY.get(source.scraper)
         if not scraper_fn:
             self.helper.log_error(
@@ -393,7 +480,15 @@ class RegionalCybersecurity:
                 if html:
                     pdf_url = enrich_from_page(entry, html)
 
-                published = entry.published or datetime.now(tz=timezone.utc)
+                published = entry.published
+                if published is None:
+                    skipped += 1
+                    self.helper.log_warning(
+                        f"[{source.key}] No date on the listing or the page, skipped: {entry.url}"
+                    )
+                    continue
+                if published.tzinfo is None:
+                    published = published.replace(tzinfo=timezone.utc)
                 title = entry.title or "Untitled Advisory"
                 summary = truncate_summary(entry.summary or "")
 

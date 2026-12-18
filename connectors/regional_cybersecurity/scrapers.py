@@ -89,7 +89,14 @@ def enrich_from_page(entry: DiscoveredEntry, html: str) -> str | None:
 _FILENAME_UNSAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
-def parse_published(entry) -> datetime:
+def parse_published(entry) -> datetime | None:
+    """
+    Input:   entry -- a feedparser entry.
+    Process: takes published_parsed, else updated_parsed, as a UTC datetime.
+    Output:  the datetime, or None when the entry carries no usable date
+             (the caller skips the item; it is never stamped with the
+             import time).
+    """
     for attr in ("published_parsed", "updated_parsed"):
         val = getattr(entry, attr, None)
         if val:
@@ -97,7 +104,7 @@ def parse_published(entry) -> datetime:
                 return datetime(*val[:6], tzinfo=timezone.utc)
             except (TypeError, ValueError):
                 pass
-    return datetime.now(tz=timezone.utc)
+    return None
 
 
 def make_pdf_filename(url: str) -> str:

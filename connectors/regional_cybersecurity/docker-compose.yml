@@ -2,6 +2,11 @@ services:
   regional-cybersecurity:
     build: .
     restart: always
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required:
+      # main.py imports microservices.classify_report and microservices.make_pdf
+      # from the parent of /app.
+      - ../microservices:/microservices:ro
     environment:
       - OPENCTI_URL=
       - OPENCTI_TOKEN=
@@ -16,6 +21,8 @@ services:
       - REGIONAL_CYBERSECURITY_REPORT_TYPE=industry-alert
       - REGIONAL_CYBERSECURITY_TLP=TLP:CLEAR
       - REGIONAL_CYBERSECURITY_MAX_PER_SOURCE=20
+      - REGIONAL_CYBERSECURITY_PDF_RENDER_TIMEOUT=120   # seconds, enforced by pdf-renderer
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
       # Comma-separated source keys (blank = all):
       # Phase 1: cisa, ncsc_uk, cccs, acsc, cert_eu, jpcert, ncsc_fi
       # Phase 2: cert_pl, cert_at, govcert_ch, cert_be, cert_lv, govcert_hk, enisa, cert_in
