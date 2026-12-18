@@ -54,11 +54,13 @@ class YourSourcePlugin(BasePlugin):
             urls = self.get_config("report_urls", [])
             for url in urls: ...
 
-        Always check is_seen() before adding to the return list.
+        Return every item found. The connector skips items already in
+        OpenCTI and then applies max_per_run, so do not cap here. With
+        several feeds, interleave them so the cap is shared fairly.
         """
         raw_reports = []
         # ... your discovery logic ...
-        return [r for r in raw_reports if not self.is_seen(r)][:self.max_per_run]
+        return raw_reports
 
     def enrich_report(self, raw: RawReport) -> Optional[EnrichedReport]:
         """
@@ -149,5 +151,8 @@ plugins:
 ## 7. Rate limiting
 
 All plugins share `http_client.safe_get()` which enforces a per-request delay.
-Set `rate_limit_delay` in config (seconds). Minimum 1.0 for .gov sites.
+Set `rate_limit_delay` in config (seconds) and pass it on every call:
+`safe_get(self.session, url, rate_limit_delay=self.rate_limit_delay)` and
+`fetch_pdf(self.session, url, rate_limit_delay=self.rate_limit_delay)`.
+Minimum 1.0 for .gov sites.
 Never hammer .mil or .gov domains — they may block the connector IP.

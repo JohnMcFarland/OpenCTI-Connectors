@@ -42,8 +42,8 @@ becomes one Report, with the advisory's own PDF attached when the page links one
 - **Only the advisory's own PDF.** Only PDFs hosted on `cisa.gov` are downloaded, and PDFs under
   CISA's generic publication and resource libraries are ignored, because those are background
   documents linked from many pages, not the advisory itself.
-- **Polite HTTP.** Every request waits 1 to 3 seconds (a fixed second plus random jitter) and
-  uses a retrying session (3 tries with backoff on 429 and 5xx).
+- **Polite HTTP.** Every request waits `rate_limit_delay` seconds (1 by default) plus up to 2
+  seconds of random jitter, and uses a retrying session (3 tries with backoff on 429 and 5xx).
 - **Markings by name.** TLP markings are looked up by name at start, never hard-coded, because
   marking ids differ between platforms.
 
@@ -52,20 +52,27 @@ becomes one Report, with the advisory's own PDF attached when the page links one
 Every `CONNECTOR_RUN_INTERVAL` seconds the connector:
 
 1. Loads the enabled plugins from `config.yml` (only `cisa` exists).
-2. CISA plugin, discovery: reads each configured feed and keeps the first `max_per_run` items
-   (20 by default) of the combined list, in feed order.
-3. For each item, enrichment:
+2. CISA plugin, discovery: reads each configured feed and interleaves them (first item of each
+   feed, then the second of each, and so on), dropping a URL already taken from an earlier
+   feed. No cap is applied here.
+3. For each item, skips it at once when any External Reference with its URL exists. The new
+   items that remain are taken, in that interleaved order, up to `max_per_run` (20 by default);
+   the rest wait for the next run. For each item taken, enrichment:
    - fetches the advisory page;
    - looks for the first linked PDF on a `cisa.gov` host outside the excluded library paths,
      and downloads it;
    - takes the date from the page's first `<time datetime>` element, else the first date-like
      text on the page, else the feed date;
+   - takes the summary from the page body (whitespace collapsed, at most 1,000 characters),
+     else the page's meta description, else the feed summary;
    - builds labels from the URL and the feed tags.
 4. For each enriched item, ingestion:
    - resolves the author Organization by name, creating it if missing;
    - skips the item if any External Reference with its URL exists;
-   - asks the report-type classifier (when configured) with the title and feed summary;
-   - creates the Report, then the External Reference, then uploads the PDF.
+   - skips the item when neither the page nor the feed gives a date;
+   - asks the report-type classifier (when configured) with the title and summary;
+   - creates the Report with a deterministic id, then the External Reference, then uploads the
+     PDF.
 5. Logs the counts (ingested, skipped, errors) and sleeps.
 
 ## What it creates in OpenCTI
@@ -73,17 +80,17 @@ Every `CONNECTOR_RUN_INTERVAL` seconds the connector:
 | Field | Value |
 |---|---|
 | Name | The feed title |
-| Published | The page date, else the feed date, else the time of import |
-| Description | The feed summary, tags stripped, at most 500 characters |
+| Published | The page date, else the feed date; an item with neither is skipped |
+| Description | The page summary (at most 1,000 characters), else the feed summary (tags stripped, at most 500 characters) |
 | Author | Organization "Cybersecurity and Infrastructure Security Agency" |
 | Marking | TLP:CLEAR on the Report; the attached file gets no marking of its own |
 | Confidence | 85 |
-| Labels | `CISA`, plus `ICS`, `Alert` or `Advisory` when the URL contains that word, plus up to 3 feed tags |
+| Labels | `CISA`; `ICS` when a URL path segment is `ics`, `icsa` or `icsma`, alone or followed by `-` (for example `/ics-advisories/`, `/icsa-26-050-01`); `Alert` or `Advisory` when the URL contains that word; plus up to 3 feed tags |
 | Workflow status | `Draft` is passed on create |
 | External reference | The advisory URL, attached after the Report is created |
 | File | The advisory PDF under its own file name, when one was found; uploaded with file import triggered |
 | Report type | `industry-alert`. When a classifier service is configured (`CRUCIBLE_COLLECTOR_URL`), the type it returns is written instead, at creation time. |
-| Id | Assigned by OpenCTI (not derived from the URL) |
+| Id | `Report.generate_id(name, published)`: the same name-and-date id the platform derives, so creating the same advisory again resolves to the same Report |
 
 ## Errors and retries
 
@@ -93,6 +100,7 @@ Every `CONNECTOR_RUN_INTERVAL` seconds the connector:
 | Shared `microservices/` package not mounted | The import fails and the connector exits at start. |
 | A feed unreachable or unparseable | That feed is skipped; the others are still read. |
 | Advisory page unreachable | That item is skipped for this run; it is tried again next run while it is in the feed. |
+| No date on the page or in the feed | The item is skipped (not stamped with the import time); it is tried again next run while it is in the feed. |
 | No suitable PDF on the page | The Report is created without a file. |
 | Dedup lookup fails | The item is treated as already present (not written). |
 | Author lookup or create fails | The item is skipped. |
@@ -110,7 +118,7 @@ These environment variables override it:
 |---|---|---|
 | `OPENCTI_URL` | `http://opencti:8080` | Platform address |
 | `OPENCTI_TOKEN` | - | The connector account's token |
-| `CONNECTOR_ID` | from `config.yml` | A UUID, unique per connector instance |
+| `CONNECTOR_ID` | from `config.yml` (empty in the repository) | A UUID, unique per connector instance; set it in the override file |
 | `CONNECTOR_TYPE` | `EXTERNAL_IMPORT` | |
 | `CONNECTOR_NAME` | `IC Reports` | |
 | `CONNECTOR_SCOPE` | `application/pdf` | |
@@ -126,26 +134,28 @@ Plugin settings live only in `config.yml`, under `plugins.cisa`:
 |---|---|---|
 | `enabled` | `true` | |
 | `feeds` | the two CISA feeds | Feed URLs to read |
-| `max_per_run` | `20` | Items taken from the combined feed list per run |
-| `rate_limit_delay` | `1.0` | Present in the config, but not read by the code (the delay is fixed) |
+| `max_per_run` | `20` | New items (not yet in OpenCTI) enriched and imported per run, shared across the interleaved feeds; `0` = no cap |
+| `rate_limit_delay` | `1.0` | Seconds waited before each feed, page and PDF request, plus up to 2 seconds of jitter |
 
 ## Deploying
 
 1. Copy `config.yml.template` to `config.yml` and set the plugin block. Keep the platform token
    out of the file: pass `OPENCTI_TOKEN` and `CONNECTOR_ID` as environment variables.
-2. The folder has no compose file. Add a service that builds this folder, mounts `config.yml`
-   at `/opt/opencti-connector/config.yml` and mounts the shared `microservices/` folder at
-   `/microservices` (read-only). Without that mount the connector does not start.
+2. Use the template `docker-compose.yml`: it builds this folder, mounts `config.yml` at
+   `/opt/opencti-connector/config.yml` and mounts the shared `microservices/` folder at
+   `/microservices` (read-only). Without that mount the connector does not start. Put
+   `OPENCTI_URL`, `OPENCTI_TOKEN` and `CONNECTOR_ID` in a `docker-compose.override.yml` that is
+   never committed.
 3. The connector needs outbound access to `www.cisa.gov`.
 4. Watch the first cycle's log before leaving it unattended.
 
 ## Expected volume
 
-- **Each cycle:** one request per feed, then for each of up to `max_per_run` (20) items one page
-  request and at most one PDF download, each 1 to 3 seconds apart. This happens every cycle, for
-  items already imported too, because enrichment runs before the dedup check.
-- **Reports per cycle:** only the items among those 20 that are not yet in OpenCTI.
-- **First run:** up to 20 Reports.
+- **Each cycle:** one request per feed and one dedup lookup per feed item, then for each of up
+  to `max_per_run` (20) new items one page request and at most one PDF download, each 1 to 3
+  seconds apart. Items already imported cost no page request.
+- **Reports per cycle:** up to 20 new items, shared between the feeds.
+- **First run:** up to 20 Reports; the backlog of the feeds arrives over the following runs.
 
 ## Analyst checks
 
@@ -178,8 +188,7 @@ Plugin settings live only in `config.yml`, under `plugins.cisa`:
 7. **Re-run.** Restart the container.
    - *Expect:* the cycle reports the known advisories as skipped and ingests none again.
 8. **One title, one Report.** Search a few advisory titles.
-   - *Expect:* one Report each. Two Reports for one advisory mean an earlier External Reference
-     attach failed.
+   - *Expect:* one Report each.
 
 ### What failure looks like
 
@@ -187,32 +196,32 @@ Plugin settings live only in `config.yml`, under `plugins.cisa`:
 |---|---|
 | Container exits at start | `config.yml` not mounted, or the `microservices/` folder not mounted |
 | "No plugins loaded" | The `plugins.cisa` block is missing or disabled |
-| No new Reports while CISA has new advisories | New items are outside the first 20 of the combined feed list (see limitations) |
-| ICS advisories never arrive | The first feed fills the 20-item cap before the ICS feed is reached |
+| No new Reports while CISA has new advisories | A backlog larger than `max_per_run`; it drains over the next runs ("New reports left for the next run" in the log) |
+| An advisory never arrives | Neither its page nor the feed gives a date ("No publication date" in the log) |
 | Reports without a marking | The TLP:CLEAR marking could not be resolved at start |
 
 ## Known limitations
 
 - Only the CISA plugin exists. ODNI, CIA, NSA, DIA, State Department and NASA have config
   blocks in `config.yml.template` but no plugin code, so they do nothing.
-- `max_per_run` is applied before dedup, to the combined feed list in order. Every cycle takes
-  the same first 20 items, so items lower in the list, and the whole second feed when the first
-  has 20 or more items, may never be imported.
-- Every cycle fetches all 20 advisory pages and their PDFs again, even when nothing is new.
-- The page summary the plugin extracts is not used; the description is the feed summary only.
-- Report ids are random. If the External Reference attach fails after the Report is created,
-  the next cycle creates a second Report.
-- An item with no date anywhere is stamped with the import time.
+- A Report whose External Reference attach failed is not found by the URL dedup; the next
+  cycle resolves the same Report by its id and attaches the reference then.
+- An item with no date anywhere is never imported.
 - The date fallback takes the first date-like text on the page, which may not be the release
   date.
-- Labels are derived from words in the URL and from feed tags, not from a curated list; the
-  `ICS` rule matches any URL containing "ics".
-- The classifier receives the title and feed summary only, not the advisory text.
+- Labels are derived from the URL and from feed tags, not from a curated list.
+- The classifier receives the title and summary only, not the advisory text.
 - The attached PDF has no marking of its own.
 - Whether OpenCTI applies the `Draft` workflow status passed on create is not verified.
-- `rate_limit_delay` in `config.yml` is not read.
 - The config path is fixed at `/opt/opencti-connector/config.yml`.
 
 ## Tests
 
-There are no tests in this folder.
+`tests/test_cisa.py` holds offline unit tests (OpenCTI and HTTP mocked): feed interleaving
+and URL dedup, `max_per_run` applied after dedup, `rate_limit_delay` passed to the feed and PDF
+requests, the `ICS` label rule, the page summary kept, undated items skipped, and the
+deterministic Report id.
+
+```
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider tests
+```

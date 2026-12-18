@@ -54,6 +54,8 @@ class EnrichedReport:
     marking: Optional[str] = None              # Overrides plugin default if set
     report_type: Optional[str] = None          # Overrides plugin default if set
     labels: list[str] = field(default_factory=list)
+    # Summary taken from the source page; the feed summary is used when None
+    summary: Optional[str] = None
     # Final published date, resolved with fallback logic in the plugin
     resolved_published: Optional[datetime] = None
 
@@ -106,10 +108,14 @@ class BasePlugin(ABC):
         Implementations must:
         - Return RawReport objects for all reports found in this run
         - Not raise on transient network errors — log and return empty list
-        - Honour max_per_run config to avoid flooding on first run
+        - Not apply max_per_run themselves: the connector applies it after
+          dedup, so already-imported items never take a slot. When a plugin
+          reads several feeds it should interleave them, so the cap is
+          shared fairly between feeds.
 
-        Deduplication is NOT the plugin's responsibility — report_builder
-        handles it via External Reference URL lookup against the live graph.
+        Deduplication is NOT the plugin's responsibility -- the connector
+        checks each item against the live graph (External Reference URL)
+        before enrichment, and report_builder checks again before writing.
 
         Discovery mechanism is plugin-defined:
             - RSS/Atom parsing

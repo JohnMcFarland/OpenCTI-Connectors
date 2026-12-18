@@ -38,9 +38,10 @@ plugins:
     feeds:
       - "https://www.cisa.gov/cybersecurity-advisories/all.xml"
       - "https://www.cisa.gov/cybersecurity-advisories/ics-advisories.xml"
-    # Maximum reports to process per run cycle
+    # Maximum new reports to process per run cycle, counted after dedup;
+    # the feeds are interleaved so each gets a fair share. 0 = no cap.
     max_per_run: 20
-    # Rate limit: seconds between HTTP requests
+    # Rate limit: seconds before each HTTP request (plus up to 2 s jitter)
     rate_limit_delay: 1.0
 
   # ---------------------------------------------------------------------------

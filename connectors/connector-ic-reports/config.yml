@@ -7,7 +7,7 @@ opencti:
   token: "${IC_OPENCTI_CONNECTOR_TOKEN}"
 
 connector:
-  id: "7f3a9c2e-4b81-4d7e-9f3a-2c5e8b1d6f4a"
+  id: ""                      # set CONNECTOR_ID in docker-compose.override.yml
   type: "EXTERNAL_IMPORT"
   name: "CISA"
   scope: "application/pdf"

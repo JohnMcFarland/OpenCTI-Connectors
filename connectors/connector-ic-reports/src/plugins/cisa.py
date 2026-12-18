@@ -42,6 +42,10 @@ DEFAULT_FEEDS = [
 
 CISA_BASE = "https://www.cisa.gov"
 
+# A URL path segment that marks an ICS advisory: "ics", "icsa" or "icsma",
+# alone or followed by "-" (e.g. /ics-advisories/, /icsa-26-050-01).
+ICS_PATH_RE = re.compile(r"(?:^|/)(?:ics|icsa|icsma)(?:-|/|$)")
+
 # PDF paths that indicate generic reference/background documents rather than
 # primary advisory content. These appear as supplementary links on many pages.
 EXCLUDED_PDF_PATHS = [
@@ -61,20 +65,30 @@ class CISAPlugin(BasePlugin):
         super().__init__(config, logger)
         self.session = build_session()
         self.feeds = self.get_config("feeds", DEFAULT_FEEDS)
-        self.max_per_run = self.get_config("max_per_run", 20)
+        # Cap on new items per run, applied by the connector after dedup.
+        self.max_per_run = int(self.get_config("max_per_run", 20) or 0)
+        # Seconds waited before every request (plus random jitter).
+        self.rate_limit_delay = float(self.get_config("rate_limit_delay", 1.0))
 
     def fetch_new_reports(self) -> list[RawReport]:
         """
-        Parse RSS feeds and return reports up to max_per_run.
-        Deduplication is handled by report_builder via graph lookup —
-        all discovered reports are returned regardless of prior runs.
+        Input:   none (feeds from config).
+        Process: parses every configured feed, then interleaves the feeds
+                 round-robin (first item of each feed, then the second of
+                 each, and so on), dropping URLs already seen in this run.
+                 No cap is applied here: the connector skips items already
+                 in the graph and then applies max_per_run, so the cap is
+                 shared fairly between feeds and old items never use it up.
+        Output:  list of RawReport, all discovered items, interleaved.
         """
-        discovered = []
+        per_feed: list[list[RawReport]] = []
 
         for feed_url in self.feeds:
             self.log.info("Polling CISA feed: %s", feed_url)
             try:
-                resp = safe_get(self.session, feed_url)
+                resp = safe_get(
+                    self.session, feed_url, rate_limit_delay=self.rate_limit_delay
+                )
                 if resp is None:
                     continue
                 feed = feedparser.parse(resp.text)
@@ -82,21 +96,39 @@ class CISAPlugin(BasePlugin):
                 self.log.warning("Failed to parse CISA feed %s: %s", feed_url, e)
                 continue
 
+            items = []
             for entry in feed.entries:
                 raw = self._entry_to_raw(entry)
                 if raw is None:
                     continue
-                discovered.append(raw)
+                raw.meta["feed"] = feed_url
+                items.append(raw)
+            per_feed.append(items)
 
-        return discovered[: self.max_per_run]
+        discovered: list[RawReport] = []
+        seen_urls: set[str] = set()
+        longest = max((len(items) for items in per_feed), default=0)
+        for i in range(longest):
+            for items in per_feed:
+                if i < len(items) and items[i].url not in seen_urls:
+                    seen_urls.add(items[i].url)
+                    discovered.append(items[i])
+        return discovered
 
     def enrich_report(self, raw: RawReport) -> Optional[EnrichedReport]:
         """
         Fetch the advisory page, attempt PDF download from cisa.gov only,
         applying path exclusions to avoid attaching generic reference docs.
         Falls back gracefully if no suitable PDF is found.
+
+        Input:   raw -- a RawReport from fetch_new_reports.
+        Process: fetches the page, downloads the advisory PDF, extracts the
+                 page summary (feed summary when the page has none), the date
+                 (page, else feed) and the labels.
+        Output:  EnrichedReport carrying the page summary, or None when the
+                 page cannot be fetched.
         """
-        resp = safe_get(self.session, raw.url)
+        resp = safe_get(self.session, raw.url, rate_limit_delay=self.rate_limit_delay)
         if resp is None:
             self.log.warning("Could not fetch CISA advisory: %s", raw.url)
             return None
@@ -116,6 +148,7 @@ class CISAPlugin(BasePlugin):
             marking=self.default_marking,
             report_type=self.report_type,
             labels=labels,
+            summary=summary,
             resolved_published=published,
         )
 
@@ -188,7 +221,9 @@ class CISAPlugin(BasePlugin):
 
             # This looks like a primary advisory PDF — attempt download
             self.log.debug("Found advisory PDF link: %s", pdf_url)
-            pdf_bytes = fetch_pdf(self.session, pdf_url)
+            pdf_bytes = fetch_pdf(
+                self.session, pdf_url, rate_limit_delay=self.rate_limit_delay
+            )
             if pdf_bytes:
                 filename = unquote(urlparse(pdf_url).path.rstrip("/").split("/")[-1]).strip()
                 return pdf_bytes, filename
@@ -196,13 +231,23 @@ class CISAPlugin(BasePlugin):
         return None, None
 
     def _extract_summary(self, soup: BeautifulSoup) -> Optional[str]:
-        """Extract a clean text summary from the advisory page body."""
+        """
+        Extract a clean text summary from the advisory page body.
+
+        Input:   soup -- the parsed advisory page.
+        Process: takes the text of the page body block with runs of
+                 whitespace collapsed to one space, cut at 1000 characters;
+                 else the meta description.
+        Output:  the summary string, or None when neither is present.
+        """
         content_div = soup.find(
             "div",
             class_=re.compile(r"(field--body|advisory-body|views-field-body)", re.I)
         )
         if content_div:
-            return content_div.get_text(separator=" ").strip()[:1000]
+            text = " ".join(content_div.get_text(separator=" ").split())
+            if text:
+                return text[:1000]
         # Fallback to meta description tag
         meta = soup.find("meta", {"name": "description"})
         if meta and meta.get("content"):
@@ -249,10 +294,18 @@ class CISAPlugin(BasePlugin):
         """
         Derive OpenCTI labels from URL structure and RSS tags.
         Labels help analysts filter by advisory type in the UI.
+
+        Input:   raw -- the RawReport.
+        Process: "ICS" is added when a URL path segment is or starts with
+                 "ics-", "icsa-" or "icsma-" (for example /ics-advisories/ or
+                 /icsa-26-050-01), not for any URL that merely contains the
+                 letters "ics"; "Alert" and "Advisory" by word in the URL;
+                 plus up to 3 feed tags.
+        Output:  de-duplicated list of label strings.
         """
         labels = ["CISA"]
         url_lower = raw.url.lower()
-        if "ics" in url_lower:
+        if ICS_PATH_RE.search(urlparse(url_lower).path):
             labels.append("ICS")
         if "alert" in url_lower:
             labels.append("Alert")

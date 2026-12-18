@@ -86,12 +86,21 @@ def safe_get(
     return None
 
 
-def fetch_pdf(session: requests.Session, url: str) -> Optional[bytes]:
+def fetch_pdf(
+    session: requests.Session,
+    url: str,
+    rate_limit_delay: float = 1.0,
+) -> Optional[bytes]:
     """
     Attempt to download a PDF from the given URL.
-    Returns raw bytes or None if unavailable or not a PDF.
+
+    Input:   session, the PDF url, and rate_limit_delay (seconds waited before
+             the request, plus jitter, as in safe_get).
+    Process: GET through safe_get; the response is kept when its Content-Type
+             or the URL says PDF.
+    Output:  raw bytes, or None if unavailable or not a PDF.
     """
-    resp = safe_get(session, url)
+    resp = safe_get(session, url, rate_limit_delay=rate_limit_delay)
     if resp is None:
         return None
     content_type = resp.headers.get("Content-Type", "")

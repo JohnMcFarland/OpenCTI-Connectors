@@ -177,8 +177,13 @@ class ICReportsConnector:
         Errors in fetch or individual report processing are isolated so one
         bad report doesn't abort the rest of the plugin's run.
 
-        Returns:
-            Tuple of (ingested_count, skipped_count, error_count)
+        Input:   plugin -- a loaded plugin instance.
+        Process: discovers all items, skips those already in the graph
+                 (External Reference URL) before any page is fetched, then
+                 enriches and ingests new items until plugin.max_per_run new
+                 items have been processed (0 or unset = no cap). The cap is
+                 applied after dedup, so imported items never use it up.
+        Output:  Tuple of (ingested_count, skipped_count, error_count)
         """
         self.log.info("Running plugin.", {"plugin": plugin.name})
         ingested = 0
@@ -201,9 +206,25 @@ class ICReportsConnector:
             {"plugin": plugin.name, "count": len(raw_reports)},
         )
 
+        max_new = int(getattr(plugin, "max_per_run", 0) or 0)
+        attempted = 0
+        deferred = 0
+
         # --- Enrich and ingest phase ---------------------------------------
         for raw in raw_reports:
             try:
+                # Dedup before enrichment: an item already in the graph costs
+                # one lookup and never uses a max_per_run slot.
+                if self.builder.report_exists_for_url(raw.url):
+                    skipped += 1
+                    continue
+
+                # Cap on new items per run, applied after dedup.
+                if max_new and attempted >= max_new:
+                    deferred += 1
+                    continue
+                attempted += 1
+
                 # Enrich: fetch full content, resolve dates, download PDF
                 enriched = plugin.enrich_report(raw)
                 if enriched is None:
@@ -238,5 +259,11 @@ class ICReportsConnector:
                     },
                 )
                 errors += 1
+
+        if deferred:
+            self.log.info(
+                "New reports left for the next run (max_per_run reached).",
+                {"plugin": plugin.name, "deferred": deferred, "max_per_run": max_new},
+            )
 
         return ingested, skipped, errors

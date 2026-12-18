@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
+from pycti import Report
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 from microservices.classify_report import classify_report
 
@@ -93,14 +95,20 @@ class ReportBuilder:
         """
         Full ingestion pipeline for one EnrichedReport.
 
-        Steps:
+        Input:   enriched -- EnrichedReport; plugin -- its plugin.
+        Process:
           1. Resolve or create the author Identity
           2. Check for existing report with this External Reference (dedup)
-          3. Create the Report container
-          4. Attach External Reference to the Report container
-          5. Attach PDF if available
+          3. Skip the item when it has no date (page or feed): an undated
+             item is never stamped with the import time
+          4. Create the Report container with a deterministic id from its
+             name and published date (Report.generate_id), the same id the
+             platform derives, so a re-create resolves to the same Report
+          5. Attach External Reference to the Report container
+          6. Attach PDF if available
+          The description is the page summary, else the feed summary.
 
-        Returns the OpenCTI report ID on success, None on skip or failure.
+        Output:  the OpenCTI report ID on success, None on skip or failure.
         """
         raw = enriched.raw
 
@@ -114,7 +122,7 @@ class ReportBuilder:
             return None
 
         # --- 2. Deduplication check ----------------------------------------
-        if self._report_exists_for_url(raw.url):
+        if self.report_exists_for_url(raw.url):
             self.log.info("Report already exists for URL, skipping: %s", raw.url)
             return None
 
@@ -123,11 +131,24 @@ class ReportBuilder:
         marking_id = self._marking_ids.get(marking_name, self._default_marking_id)
         report_type = enriched.report_type or plugin.report_type
         confidence = plugin.confidence
-        published = enriched.resolved_published or raw.published or datetime.now(timezone.utc)
+        published = enriched.resolved_published or raw.published
+        if published is None:
+            self.log.warning(
+                "No publication date on the page or in the feed, skipping: %s", raw.url
+            )
+            return None
+        if published.tzinfo is None:
+            published = published.replace(tzinfo=timezone.utc)
+        published = published.astimezone(timezone.utc)
         published_str = published.strftime("%Y-%m-%dT%H:%M:%SZ")
+        description = enriched.summary or raw.summary or ""
+        report_stix_id = Report.generate_id(
+            raw.title,
+            published.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        )
 
         _report_types = classify_report(
-            title=raw.title, description=raw.summary or "",
+            title=raw.title, description=description,
             content="", source=author_name,
             source_url=raw.url or "",
             default_types=[report_type],
@@ -137,8 +158,9 @@ class ReportBuilder:
         self.log.info("Creating report: %s", raw.title)
         try:
             report = self.api.report.create(
+                stix_id=report_stix_id,
                 name=raw.title,
-                description=raw.summary or "",
+                description=description,
                 published=published_str,
                 report_types=_report_types,
                 createdBy=author_id,
@@ -221,10 +243,15 @@ class ReportBuilder:
             self.log.error("Identity resolution failed for '%s': %s", name, e)
             return None
 
-    def _report_exists_for_url(self, url: str) -> bool:
+    def report_exists_for_url(self, url: str) -> bool:
         """
         Check whether any report already has an External Reference pointing
         to this URL. Primary deduplication mechanism.
+
+        Input:   url -- the advisory URL.
+        Process: lists External References with this URL.
+        Output:  True when one exists, or when the lookup fails (so a platform
+                 error cannot create duplicates); False otherwise.
         """
         try:
             refs = self.api.external_reference.list(filters={
