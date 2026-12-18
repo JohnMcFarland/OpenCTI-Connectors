@@ -126,12 +126,12 @@ Environment variables override `config.yml` (section `unit42`).
 ## Deploying
 
 1. Put the folder next to the shared `microservices/` folder. The connector imports it at
-   start and does not run without it. The committed `docker-compose.yml` does not mount it, so
-   the override must mount `../microservices` read-only at `/microservices`.
+   start and does not run without it. The committed `docker-compose.yml` mounts
+   `../microservices` read-only at `/microservices`.
 2. The `pdf-renderer` service must be on the same Docker network.
 3. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`,
-   `OPENCTI_TOKEN`, `CONNECTOR_ID`, the `microservices/` mount and, if used,
-   `CRUCIBLE_COLLECTOR_URL` and `PDF_RENDERER_URL`.
+   `OPENCTI_TOKEN`, `CONNECTOR_ID` and, if used, `CRUCIBLE_COLLECTOR_URL` (the template lists it empty) and
+   `PDF_RENDERER_URL`.
 4. Start with `UNIT42_MAX_REPORTS=3`, check three Reports and their PDFs, then set it to `0`
    for the full backfill. The backfill is resumable: dedup skips what is already in.
 5. Memory limit: 2 GB in the template. No browser runs in this container any more, so it can
@@ -204,8 +204,6 @@ Environment variables override `config.yml` (section `unit42`).
   logged. The type is chosen once; there is no background retry.
 - **Reports are written with `update=True`,** so a repeated write of the same id updates the
   Report rather than being refused.
-- **The compose template is incomplete.** It does not mount `microservices/` and does not list
-  `PDF_RENDERER_URL` or `CRUCIBLE_COLLECTOR_URL`.
 - **IOCs stay inside the PDF.** About 40% of posts carry an inline IOC section, but nothing is
   extracted.
 - **Notes for a downstream extractor**, from a review of posts from 2014 to 2026:

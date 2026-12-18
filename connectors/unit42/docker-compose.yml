@@ -7,6 +7,9 @@ services:
   unit42:
     build: .
     container_name: opencti-connector-unit42
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
     environment:
       # --- OpenCTI platform connection ---
       # OPENCTI_URL is the canonical platform pointer (pycti opencti.url).
@@ -33,6 +36,9 @@ services:
       - UNIT42_REPORT_TYPE=open-source-reporting
       - UNIT42_TLP=TLP:CLEAR
       - UNIT42_AUTHOR_NAME=Unit 42
+      # --- Shared services ---
+      - PDF_RENDERER_URL=http://pdf-renderer:8000   # pdf-renderer service; an empty value breaks rendering
+      - CRUCIBLE_COLLECTOR_URL=                 # classifier service; blank = default type only
     restart: always
     # Caps Chromium memory to protect Elasticsearch co-located on the OpenCTI
     # host. Tune to verified RAM headroom on the target VM.
