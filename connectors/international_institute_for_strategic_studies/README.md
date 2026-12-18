@@ -1,50 +1,81 @@
 # IISS OpenCTI Connector
 
 External-import connector that ingests articles from the
-[International Institute for Strategic Studies](https://www.iiss.org) —
-defense, geopolitics, and strategic affairs analysis — into OpenCTI as Report
-containers with full-fidelity PDF attachments.
+[International Institute for Strategic Studies](https://www.iiss.org) into
+OpenCTI as Reports, one per article, each with a PDF attached.
 
-## Collection model
+## How it works
 
-IISS runs on Episerver/Optimizely CMS with an XML sitemap. The connector
-parses the sitemap to discover article URLs, then uses Playwright to render
-each article to PDF (the site requires a browser for content loading).
+Built on the shared connector kit (`microservices/report_connector.py`): the
+kit writes the Reports, makes and attaches the PDF, sets the report type in the
+background, applies the freshness gate and the cap, and runs the poll loop.
+`main.py` holds only the site-specific parts.
 
-- **~70 in-scope articles** out of ~200 total sitemap URLs.
-- **No cursor/state**: small corpus means full re-walk each poll cycle with
-  graph-driven deduplication via deterministic Report STIX ID.
-- Sitemap recursion capped at depth 3.
-- Page-fetch retry with exponential backoff.
-- Cloudflare challenge detection with automatic retry.
-- **Container-only**: creates Reports and nothing else.
+- **Discovery.** `/sitemap.xml`, read with a plain HTTP client. In scope:
+  `/online-analysis/`, `/publications/` and `/research/`. Paywalled pages are skipped.
+- **Article pages need a browser.** They are opened in headless Chromium, in a
+  child process with a hard time limit (`browser_fetch.py`), so a stuck browser
+  cannot stop the poll loop. The browser only fetches; the shared
+  `pdf-renderer` makes the PDF from the article body (`POST /render/html`).
+- **Only recent pages are opened:** those whose sitemap `lastmod` and URL year and month
+  can be inside `CONNECTOR_MAX_AGE_DAYS` (default 7), at most 50 per run.
+- **Freshness gate.** The date comes from the page. An article with no date is
+  skipped, never stamped with the run time.
+- **Promotion filter.** The publisher's own event, recruitment and sales posts
+  are skipped by title (`IISS_PROMO_EXCLUDE`).
+
+## Report shape
+
+- **ID:** `uuid5(NAMESPACE_URL, article URL)`, the same as the earlier version
+  of this connector, so articles already in OpenCTI are recognised and skipped.
+- **Author:** "International Institute for Strategic Studies". **Marking:** TLP:CLEAR on the Report and its files.
+  **Confidence:** 50.
+- **External Reference:** the article URL ("Source article on iiss.org").
+- **File:** `iiss-<slug>.pdf`.
+- **Report type:** written as `open-source-reporting`, then set by the kit's
+  background worker when `CRUCIBLE_COLLECTOR_URL` is set. The connector's
+  account needs the right to update Reports.
+- **No labels, entities, observables or relationships.**
+
+## Failure handling
+
+- **Bot protection refuses the sitemap or every page:** nothing tries to get
+  past it. The run is recorded in OpenCTI as a work item **in error** with the
+  reason; the next poll tries again. The site has answered with a bot-protection
+  challenge, so check that work item first when no Reports arrive.
+- **One page unreadable:** logged and skipped; the next poll retries it.
+- **pdf-renderer unavailable or busy:** the run stops at that item and writes
+  nothing for it; the next poll retries it.
+- **Renderer refuses the content (HTTP 403/422):** the item is logged and skipped.
 
 ## Configuration
 
-| Environment variable | Default | Description |
+Environment variables (in `docker-compose.override.yml`) take precedence over
+`config.yml`. The connector-kit settings (`CONNECTOR_*`, `PDF_*`, `REPORT_*`,
+`CLASSIFY_*`, `CRUCIBLE_COLLECTOR_URL`) have the same names in every kit
+connector and are listed with their defaults in `docker-compose.yml`. Earlier
+versions used `IISS_*` names for poll interval, delay, cap, confidence, type,
+TLP and author; those names are no longer read.
+
+| Variable | Default | Description |
 |---|---|---|
-| `IISS_BASE_URL` | `https://www.iiss.org` | Site root |
-| `IISS_POLL_INTERVAL` | `86400` | Seconds between runs (24 h) |
-| `IISS_REQUEST_DELAY` | `3` | Seconds between requests |
-| `IISS_MAX_REPORTS` | `0` | Per-run cap; 0 = unlimited |
-| `IISS_PLAYWRIGHT_NAV_TIMEOUT` | `60000` | Navigation timeout (ms) |
-| `IISS_RENDER_RETRIES` | `3` | Render attempts per article |
-| `IISS_CONFIDENCE` | `50` | OpenCTI confidence (0-100) |
-| `IISS_REPORT_TYPE` | `open-source-reporting` | Report type vocabulary |
-| `IISS_TLP` | `TLP:CLEAR` | Traffic-light marking |
-| `IISS_AUTHOR_NAME` | `International Institute for Strategic Studies` | Organization identity name |
+| `IISS_BASE_URL` | `https://www.iiss.org` | Site root. |
+| `IISS_RENDER_RETRIES` | `3` | Navigation tries per page. |
+| `IISS_PLAYWRIGHT_NAV_TIMEOUT` | `60000` | Browser navigation timeout in milliseconds. |
+| `IISS_PROMO_EXCLUDE` | see `docker-compose.yml` | Title regex of promotion posts; `off` = rule off. |
 
-## Quick start
+## Running and tests
 
-```bash
-# 1. Copy the template compose file
-cp docker-compose.yml docker-compose.override.yml
-
-# 2. Fill in OPENCTI_URL, OPENCTI_TOKEN, and CONNECTOR_ID in the override
-
-# 3. Bounded test (3 articles)
-#    Set IISS_MAX_REPORTS=3 in the override
-
-# 4. Run
-docker compose up --build
 ```
+python -m pytest -q test_main.py      # offline
+python main.py --dry-run              # reads the site, writes nothing
+```
+
+## Deployment
+
+- The connector folder sits next to the shared `microservices/` folder in the
+  compose project of the OpenCTI host; the `pdf-renderer` service must be on the
+  same Docker network.
+- A local `docker-compose.override.yml` (never committed) supplies `OPENCTI_URL`,
+  `OPENCTI_TOKEN`, `CONNECTOR_ID` and `CRUCIBLE_COLLECTOR_URL`.
+- Start with `CONNECTOR_MAX_REPORTS=3`, check the Reports and PDFs, then set it to `0`.

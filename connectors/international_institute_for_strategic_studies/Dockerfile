@@ -1,16 +1,23 @@
+# IISS connector.
+#
+# Playwright base image: ships a version-matched Chromium plus its system
+# dependencies. The browser is used ONLY to load pages; the PDF is made by the
+# shared pdf-renderer service. Keep the pip playwright version equal to the
+# image tag. The shared microservices/ package is volume-mounted read-only at
+# /microservices, the parent of /app, where main.py looks for it. Required.
 FROM mcr.microsoft.com/playwright/python:v1.49.0-jammy
 
+# libmagic1: required by python-magic, a pycti dependency. Installed before pip.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libmagic1 libpango-1.0-0 libpangocairo-1.0-0 \
-    libgdk-pixbuf-2.0-0 libcairo2 libffi-dev \
-    shared-mime-info fonts-liberation \
+    libmagic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Browsers are present in the base image; this makes sure Chromium matches.
 RUN playwright install chromium
 
-COPY . .
+COPY main.py browser_fetch.py config.yml ./
 CMD ["python", "main.py"]
