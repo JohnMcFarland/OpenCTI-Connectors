@@ -1,112 +1,228 @@
-# Carnegie Endowment for International Peace OpenCTI Connector
+# Carnegie Endowment for International Peace connector
 
-External-import connector that ingests new research articles from the
-[Carnegie Endowment for International Peace](https://carnegieendowment.org)
-into OpenCTI as Report containers, one per article, each with a PDF of the
-article attached.
+Imports new research articles from the [Carnegie Endowment for International
+Peace](https://carnegieendowment.org), a global think tank on international affairs and public
+policy, into OpenCTI. Each article becomes one Report with a PDF of the article attached.
 
-## How it works
+- Source: the research sitemap (`/sitemaps/research-0.xml`) and the article pages, public, no
+  account needed.
+- Connector type: `EXTERNAL_IMPORT`. Runs once a day by default.
+- Output: Report containers only (no entities, observables or relationships).
+- Built on the shared connector kit (`microservices/report_connector.py`).
 
-Built on the shared connector kit (`microservices/report_connector.py`): the
-kit writes the Reports, makes and attaches the PDF, sets the report type in the
-background, applies the freshness gate and the cap, and runs the poll loop.
-`main.py` holds only the site-specific parts.
+## Expected utility
 
-- **One source surface.** The research sitemap (`{base_url}/sitemaps/research-0.xml`)
-  is fetched with a plain HTTP client. The site has no RSS feed.
-- **English only.** Translated variants (paths starting `/ru/`, `/zh/`, `/ar/`,
-  `/fr/`, `/hi/`) are dropped.
-- **Window.** Only sitemap entries whose `<lastmod>` is inside the freshness window
-  (`CONNECTOR_MAX_AGE_DAYS`) are loaded; older entries could never pass the gate.
-  Article pages are loaded `CONNECTOR_REQUEST_DELAY` seconds apart.
-- **Article page.** Title, description and authors come from the schema.org
-  JSON-LD, then Open Graph and meta tags. The published date is the first
-  parseable of `article:published_time`, `citation_publication_date` and the
-  JSON-LD `datePublished`; without one, the first day of the `/YYYY/MM/` month in
-  the URL. The article body is the first of `.cms-html.html-block`,
-  `.white-scheme`, `article` that holds text (largest match); a chart embed
-  (`.cms-html.html-block`) inside the `.white-scheme` body gives way to that body.
-  Navigation, scripts, styles, iframes and share/related blocks are removed.
-- **PDF.** Made by the shared `pdf-renderer` service (`POST /render/html`) from the
-  cleaned article body, with the title, authors, date and source URL. If the body
-  has under 200 characters of text, the PDF is made from the title and
-  description with the note "Article body not available from source".
-- **Freshness gate.** Articles older than `CONNECTOR_MAX_AGE_DAYS` (default 7) and
-  articles without a usable date are skipped.
-- **Forward-only.** Collection starts when the connector is turned on; the daily
-  poll keeps well inside the 7-day window.
+- **Coverage:** policy research and commentary on international affairs, security and public
+  policy, across regions and topics. The connector reads English articles only.
+- **Analyst use:** keeps a searchable, dated record of what Carnegie published and when. This
+  is useful for:
+  - strategic and regional background for geopolitical assessments;
+  - expert views on policy choices and their likely effects;
+  - timelines and citable sourcing for finished products, including the publisher's own
+    full-text PDF when there is one.
+- **Why a PDF:** pages change or move. The attached PDF is the article as it stood when
+  imported, so a citation can still be checked later.
+- **What it is not:** no indicators and no structured threat data. It is open-source analysis
+  for reading, search and citation. Entity extraction, if wanted, is left to enrichment
+  downstream.
 
-## Report shape
+## Design philosophy
 
-- **ID:** `uuid5(NAMESPACE_URL, article URL)` over the sitemap URL. An existing
-  Report is skipped before anything is rendered, so every write is idempotent
-  (`update=False`).
-- **Name:** the article title. **Published:** the article date (see above).
-- **Description:** the article description (at most 2,000 characters).
-- **Author:** the Organization "Carnegie Endowment for International Peace".
-  **Marking:** TLP:CLEAR on the Report and on the file. **Confidence:** 50.
-- **External References:** the article URL; and, when the article links the
-  publisher's full-text PDF on `assets.carnegieendowment.org`, that PDF URL.
-- **File:** `carnegie-<slug>.pdf`.
-- **Report type:** written as `open-source-reporting`, then set by a background
-  worker (shared `microservices/classify_queue.py`) that asks the classifier
-  service (`/classify`) with the article text when `CRUCIBLE_COLLECTOR_URL` is
-  set. The poll never waits on the classifier. Jobs are files under
-  `/state/classify-queue` and survive restarts; a classifier fallback is retried
-  30 minutes later, up to `CLASSIFY_RETRIES` times. On the first run after a
-  start, items already present with the default type are queued once. The
-  connector's account needs the right to update Reports.
-- **No labels, entities, observables or relationships.**
+- **One article, one Report.** The Report is a container for the source document. It does not
+  interpret the article or add labels, entities or relationships.
+- **The sitemap is the only list.** The site has no RSS feed, so the research sitemap is the
+  enumeration surface.
+- **Read only the window.** Only sitemap entries whose `<lastmod>` falls inside the freshness
+  window are loaded. An article cannot be published after it was last modified, so an older
+  entry could never pass the gate. The Report id check makes re-reading the window safe, so no
+  cursor is kept.
+- **English only.** Language versions under `/ru/`, `/zh/`, `/ar/`, `/fr/` and `/hi/` are copies
+  of English articles and are dropped.
+- **Metadata from the page.** Title, description, author and date come from the page's
+  structured data (JSON-LD), Open Graph and citation tags, in that order. The body comes from
+  the first content container that holds text, so related-content cards never stand in for a
+  short article.
+- **Point to the publisher's PDF.** When an article links its own full-text PDF, that URL is
+  added as a second External Reference, so the authoritative version is one click away.
+- **Kit first.** The shared kit handles everything common to Report connectors: writing, PDFs,
+  report type, freshness, caps, the run loop and dry runs. This connector holds only what is
+  specific to Carnegie.
 
-## Failure handling
+## What it does
 
-- **Sitemap error:** the cycle is skipped; the next poll retries.
-- **Article page error (network or non-200):** the article is skipped this poll and
-  retried on the next poll while it is inside the window.
-- **pdf-renderer unavailable or busy:** the run stops at that item and writes
-  nothing for it; the next poll retries it.
-- **Renderer refuses the content (HTTP 403/422):** the item is logged and skipped.
-- **Classifier unreachable or busy:** the Report keeps the default type; the job
-  stays queued and is retried (5 minutes after an error, 30 after a fallback).
+On every poll the connector:
 
-## Configuration
+1. Fetches the research sitemap and keeps the English entries.
+2. Keeps entries whose `<lastmod>` is inside the last `CONNECTOR_MAX_AGE_DAYS` days (7). An
+   entry without a usable `lastmod` is kept when the `/YYYY/MM/` month in its URL is inside the
+   window, or when the URL has no month.
+3. Loads each of those article pages with a plain HTTP client, `CONNECTOR_REQUEST_DELAY`
+   seconds apart, and reads its metadata, body and native PDF link.
+4. Skips the following:
+   - articles whose page could not be loaded (retried next poll);
+   - articles with no date, or published more than `CONNECTOR_MAX_AGE_DAYS` ago. When the page
+     has no date, the first day of the URL month is used;
+   - articles already in OpenCTI.
+5. For each remaining article, sends the cleaned body HTML (navigation, scripts, iframes, share
+   buttons and related content removed) to the shared `pdf-renderer` service. If the body has
+   under 200 characters of text, the PDF is made from the title and description with the note
+   "Article body not available from source."
+6. Writes the Report with the PDF attached and queues it for classification, then waits
+   `CONNECTOR_REQUEST_DELAY` seconds.
+7. Sleeps `CONNECTOR_POLL_INTERVAL` seconds, which is 24 hours by default.
 
-Environment variables (in `docker-compose.override.yml`) take precedence over
-`config.yml`. The connector-kit settings have the same names in every kit connector.
+## What it creates in OpenCTI
 
-| Variable | Default | Description |
+| Field | Value |
+|---|---|
+| Name | The page title (JSON-LD headline, then Open Graph, then `<title>`; the URL slug when none) |
+| Published | `article:published_time`, else `citation_publication_date`, else JSON-LD `datePublished`; else the first day of the URL month |
+| Description | The page description, at most 2,000 characters |
+| Author | Organization "Carnegie Endowment for International Peace" |
+| Marking | TLP:CLEAR, on the Report and on the file |
+| Confidence | 50 |
+| External references | The article URL ("Source article on carnegieendowment.org"); the publisher's full-text PDF on `assets.carnegieendowment.org` when the page links one |
+| File | `carnegie-<slug>.pdf`, with the article's authors on the byline |
+| Report type | Written as `open-source-reporting`. When a classifier service is configured (`CRUCIBLE_COLLECTOR_URL`), a background worker then sets a more specific type. |
+| Id | `uuid5(NAMESPACE_URL, article URL)`: one Report per article |
+
+No labels, entities, observables or relationships are created.
+
+## Errors and retries
+
+| Situation | What happens |
+|---|---|
+| Sitemap unreachable or unparseable | The poll is skipped; the next poll tries again. |
+| One article page fails to load (network error or non-200) | That article is skipped; it is tried again next poll while its `lastmod` is in the window. |
+| PDF renderer down or busy | The run stops at that article and writes nothing for it; the next poll retries it. |
+| Renderer refuses the content (HTTP 403/422) | That article is logged and skipped; the next poll tries it again. |
+| An OpenCTI error while writing | The run ends and its work is closed in error; the next poll retries. |
+| Classifier service down | The Report keeps `open-source-reporting`. Classify jobs wait in `/state/classify-queue`, which survives restarts. |
+| The account cannot update Reports | The classify worker does not start; jobs stay queued. |
+| TLP marking not found | The connector refuses to start. |
+
+## Settings
+
+Environment variables override `config.yml`. The kit settings have the same names in every kit
+connector.
+
+| Variable | Default | Meaning |
 |---|---|---|
-| `OPENCTI_URL`, `OPENCTI_TOKEN` | (none) | Platform URL and the connector's service-account token. |
-| `CONNECTOR_ID` | (none) | Unique connector ID (`uuidgen`). |
-| `CONNECTOR_NAME`, `CONNECTOR_SCOPE` | `Carnegie Endowment for International Peace`, `carnegie_endowment` | Connector name and scope. |
-| `CONNECTOR_POLL_INTERVAL` | `86400` | Seconds between polls. |
-| `CONNECTOR_REQUEST_DELAY` | `2` | Seconds between article requests and between items. |
-| `CONNECTOR_MAX_REPORTS` | `0` | New Reports per run; 0 = unlimited, 3 for a bounded test. |
-| `CONNECTOR_DRY_RUN` | `false` | `true`: print what would be written; write nothing. |
-| `CONNECTOR_MAX_AGE_DAYS` | `7` | Freshness gate and sitemap window. |
-| `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service. |
-| `PDF_RENDER_TIMEOUT` | `120` | Render timeout in seconds. |
-| `REPORT_CONFIDENCE` | `50` | OpenCTI confidence. |
-| `REPORT_TYPE_DEFAULT` | `open-source-reporting` | Type written first, and kept when the classifier has no answer. |
-| `REPORT_TLP` | `TLP:CLEAR` | Marking on the Report and file. |
-| `REPORT_AUTHOR_NAME` | `Carnegie Endowment for International Peace` | Author Organization name. |
-| `CRUCIBLE_COLLECTOR_URL` | (empty) | Classifier service base URL; empty = default type only. |
-| `CLASSIFY_RETRIES` | `3` | Tries when the classifier falls back. |
-| `CLASSIFY_QUEUE_DIR` | `/state/classify-queue` | Classify job folder (on the `./state` volume). |
-| `CARNEGIE_ENDOWMENT_BASE_URL` | `https://carnegieendowment.org` | Source site root. |
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | - | Platform address and the connector account's token |
+| `CONNECTOR_ID` | - | A UUID, generated once |
+| `CONNECTOR_NAME`, `CONNECTOR_SCOPE` | `Carnegie Endowment for International Peace`, `carnegie_endowment` | |
+| `CONNECTOR_LOG_LEVEL` | `info` | |
+| `CONNECTOR_POLL_INTERVAL` | `86400` | Seconds between polls |
+| `CONNECTOR_REQUEST_DELAY` | `2` | Seconds between article page loads, and between articles written |
+| `CONNECTOR_MAX_REPORTS` | `0` | New Reports per run; 0 = no limit, 3 for a first test |
+| `CONNECTOR_DRY_RUN` | `false` | `true` prints what would be written and writes nothing |
+| `CONNECTOR_MAX_AGE_DAYS` | `7` | Freshness gate, and the sitemap window |
+| `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service |
+| `PDF_RENDER_TIMEOUT` | `120` | Seconds per render |
+| `REPORT_CONFIDENCE` | `50` | |
+| `REPORT_TYPE_DEFAULT` | `open-source-reporting` | Type written first |
+| `REPORT_TLP` | `TLP:CLEAR` | |
+| `REPORT_AUTHOR_NAME` | `Carnegie Endowment for International Peace` | |
+| `CRUCIBLE_COLLECTOR_URL` | empty | Base URL of a report-type classifier service; empty = default type only |
+| `CLASSIFY_RETRIES` | `3` | Classifier attempts |
+| `CLASSIFY_QUEUE_DIR` | `/state/classify-queue` | Classify job folder |
+| `CARNEGIE_ENDOWMENT_BASE_URL` | `https://carnegieendowment.org` | Site root; the sitemap is `{base}/sitemaps/research-0.xml` |
 
-## Running and tests
+## Deploying
+
+1. Put the folder next to the shared `microservices/` folder in the same compose project.
+   `docker-compose.yml` mounts it read-only at `/microservices` and mounts `./state` for the
+   classify queue. The `pdf-renderer` service must be on the same Docker network.
+2. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`,
+   `OPENCTI_TOKEN`, `CONNECTOR_ID` and, if used, `CRUCIBLE_COLLECTOR_URL`. The connector's
+   account needs the right to update Reports, for the report-type step.
+3. Start with `CONNECTOR_MAX_REPORTS=3` and check the results (see Analyst checks). Then set it
+   to `0`.
+4. Memory limit: 512 MB.
+
+## Expected volume
+
+- **Each poll:** one sitemap request, then one page request for every English entry modified in
+  the last 7 days, already-imported ones included. New Reports are the articles published in
+  that window and not yet in OpenCTI.
+- **First run:** the articles published in the last 7 days.
+- **Load on the site:** the sitemap plus the window's article pages, 2 seconds apart.
+
+## Analyst checks
+
+### It runs
+
+1. **Registered.** Data > Ingestion > Connectors > Carnegie Endowment for International Peace.
+   - *Expect:* active, with "last seen" within a day.
+2. **Runs complete.** Open the connector's works.
+   - *Expect:* about one work per day, completed with 0 errors.
+3. **Log.** Read `docker logs <container>`.
+   - *Expect:* "Fetched N items; X English sitemap entries, Y inside the 7-day window loaded"
+     and a "Run complete" line.
+   - *Problems:* "Failed to read research sitemap", many "article page unavailable", or
+     renderer errors.
+
+### The data is right
+
+4. **Fresh articles arrive.** Take an English research article on carnegieendowment.org from
+   the last few days. Search its title under Analyses > Reports.
+   - *Expect:* exactly one Report.
+5. **Report fields.**
+   - *Expect:* the title matches, the published date is the article's date, the author is
+     "Carnegie Endowment for International Peace", the marking is TLP:CLEAR and the first
+     external reference is the article URL.
+6. **Publisher PDF.** Open a Report for an article whose page links a full-text PDF.
+   - *Expect:* a second external reference to the PDF on `assets.carnegieendowment.org`.
+7. **PDF.** Open the attached file.
+   - *Expect:* the article body with the authors on the byline, without share buttons or
+     related-content cards.
+8. **No translations.** Look for a `/ru/` or `/zh/` version of a recent article.
+   - *Expect:* no Report for it.
+
+### Nothing is duplicated
+
+9. **Re-run.** Restart the container.
+   - *Expect:* the next work writes no Reports for articles already imported.
+10. **Dry run.** Run `python main.py --dry-run`.
+    - *Expect:* it lists what it would write and changes nothing in OpenCTI.
+
+### What failure looks like
+
+| Symptom | Likely cause |
+|---|---|
+| No new works for more than a day | Container stopped or crashing at start (check the log) |
+| "0 inside the window loaded" for days | Sitemap moved, renamed or stopped updating `lastmod` |
+| Summary-only PDFs | The page layout changed and no content selector matches |
+| Reports dated to the first of a month | The page lost its date metadata; the URL month was used |
+| Every Report stays `open-source-reporting` | Classifier URL empty or unreachable; the account lacks the right to update Reports |
+
+## Known limitations
+
+- No archive backfill: articles older than 7 days at first run are never imported.
+- Only `research-0.xml` is read. If the site splits its research sitemap into more files, the
+  others are not read.
+- Every poll reloads every article page modified inside the window, including ones already in
+  OpenCTI, because the page is read before the dedup check.
+- When the page has no date, the first day of the URL month is used. That date can be weeks
+  early, and it can make a new article look stale.
+- The publisher's PDF is only referenced, not downloaded or attached.
+- Language versions are dropped by URL prefix only; a new language prefix would be imported.
+
+## Tests
 
 ```
-python -m pytest -q test_main.py      # offline
-python main.py --dry-run              # reads the sitemap and pages, writes nothing
+python -m pytest -q test_main.py      # offline; no network
+python main.py --dry-run              # reads the live site, writes nothing
 ```
 
-## Deployment
+The tests cover:
 
-- The connector folder sits next to the shared `microservices/` folder in the
-  compose project of the OpenCTI host, and the `pdf-renderer` service must be
-  reachable on the same Docker network.
-- A local `docker-compose.override.yml` (never committed) supplies `OPENCTI_URL`,
-  `OPENCTI_TOKEN`, `CONNECTOR_ID` and `CRUCIBLE_COLLECTOR_URL`.
-- Start with `CONNECTOR_MAX_REPORTS=3`, check the Reports and PDFs, then set it to `0`.
+- the language filter and the date from the URL month;
+- page date formats;
+- the window by `lastmod`, then by URL month;
+- page metadata, body and the publisher PDF link;
+- the JSON-LD date fallback and a page with no body;
+- related-content cards never beating a short body;
+- loading only English entries inside the window;
+- a sitemap failure;
+- a run that writes a new article and skips a failed page and a stale one.
