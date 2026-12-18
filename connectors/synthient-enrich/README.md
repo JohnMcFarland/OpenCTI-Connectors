@@ -1,192 +1,199 @@
-# Synthient Enrichment Connector
-
-**Type:** Internal Enrichment  
-**Trigger:** Manual — Case-Rfi  
-**Scope:** IPv4-Addr, IPv6-Addr  
-**Platform:** OpenCTI 6.9.13  
-**Author:** Synthient (`https://synthient.com`)
-
----
-
-## Overview
-
-This connector enriches IPv4 and IPv6 observables within a Case-Rfi container using the [Synthient](https://synthient.com) IP Intelligence Platform. Synthient is a high-fidelity proxy and anonymization detection service that classifies IPs by risk score, proxy/VPN category, and behavioral profile using data aggregated from a large network of residential and commercial sensors.
-
-The connector is triggered manually by an analyst on any Case-Rfi. It iterates all IP observables within that container, queries the Synthient v3 API for each, and writes the enrichment output back into OpenCTI — scoped to the triggering RFI so all output is contained and attributed.
-
----
-
-## What It Does
-
-For each IP observable in the triggering Case-Rfi, the connector:
-
-1. **Updates the observable's risk score** — sets `x_opencti_score` to the Synthient `ip_risk` value (0–100), making it visible in the observable tile and queryable via filters.
-
-2. **Creates an analysis Note** — attaches a structured note to the observable containing the full Synthient response: risk score, proxy/VPN categories, behavioral flags, enriched provider hits, device fingerprints, network context, and geolocation.
-
-3. **Creates an AutonomousSystem entity** — creates or deduplicates the ASN and links it to the observable via `IPv4-Addr → belongs-to → Autonomous System`.
-
-4. **Creates an Organization entity** — creates or deduplicates the network operator (ISP/org from Synthient) and links it to the ASN via `Autonomous System → related-to → Organization`.
-
-5. **Links to a Country** — looks up the existing Country entity in OpenCTI by name and creates `IPv4-Addr → located-at → Country` if found.
-
-6. **Adds all output to the RFI container** — every created object and relationship is explicitly added to the triggering Case-Rfi so it is scoped correctly, visible in context, and governed under the RFI's access controls.
-
----
-
-## Data Model
-
-All relationships are validated against the instance Data Model Relationship Guide.
-
-| Source | Relationship | Target | Creation Method |
-|--------|-------------|--------|-----------------|
-| IPv4-Addr / IPv6-Addr | `belongs-to` | Autonomous System | STIX bundle |
-| Autonomous System | `related-to` | Organization | STIX bundle |
-| IPv4-Addr / IPv6-Addr | `located-at` | Country | STIX bundle |
-
-Notes and score updates are applied via direct pycti API calls.
-
----
-
-## Design Philosophy
-
-### Manual Trigger Only
-
-The connector is scoped to `Case-Rfi` with `auto: False`. It will never enrich an observable automatically. This is a deliberate design constraint: Synthient enrichment is intended as an analyst-driven action within an active investigation workbench, not a background pipeline that runs on every ingested IP.
-
-Automatic enrichment would create noise at scale, generate unnecessary API calls, and produce enrichment output with no investigative context. The RFI scoping ensures every enrichment run is tied to a specific analytical question.
-
-### Containment First
-
-Every object and relationship created by this connector is explicitly added to the triggering RFI container. This satisfies the platform's containment requirement (no orphaned entities) and ensures that enrichment output is:
-
-- Attributed to a specific investigation
-- Governed under the RFI's TLP marking
-- Visible to analysts working the case without polluting the global graph
-- Expirable and auditable as a unit
-
-### Non-Destructive
-
-The connector never modifies, deletes, or overwrites existing entities. Score updates use `update_field` which sets a single field. Identity and ASN creation use idempotent API calls that return existing records if a matching entity is already present.
-
-### STIX Bundle vs Direct API
-
-OpenCTI 6.9.13 requires that STIX Cyber Observable objects (SCOs) — including `AutonomousSystem` — be created through the STIX bundle pipeline rather than direct API calls. SDOs (like `Organization`) can be created directly.
-
-This connector uses bundles for:
-- `AutonomousSystem` creation (SCO requirement)
-- All `stix2.Relationship` objects (both SCO-source and SDO-source relationships must go through the bundle pipeline to be correctly committed)
-
-It uses direct API calls for:
-- `Note` creation
-- `Organization` (Identity) creation
-- Observable score updates
-- Country lookups (read-only)
-
-### Asynchronous Worker Resolution
-
-STIX bundle processing is asynchronous in OpenCTI. After sending a bundle, the worker processes it in the background before the resulting objects appear in the graph with internal UUIDs. This connector polls for those UUIDs after each bundle send before attempting to use them (e.g. to add them to the RFI container or anchor a follow-on relationship).
-
-The polling parameters (`RESOLVE_RETRIES = 6`, `RESOLVE_DELAY = 3s`) are tuned for a standard single-worker deployment. Environments with higher worker concurrency or load may require adjustment.
-
-### Country Lookup — No Creation
-
-Country entities are pre-populated by OpenCTI and this connector never creates them. The connector converts the ISO alpha-2 country code returned by Synthient into full name variants using `pycountry`, then looks up the existing entity by name.
-
-The `entity_type` filter is intentionally absent from the location query. In OpenCTI 6.9.13, combining `name` and `entity_type` filters on location queries triggers an `UNSUPPORTED_ERROR`. Instead, the connector validates the returned object's `entity_type` client-side and only accepts `Country` results — explicitly rejecting `Region` objects that may share the same name. This prevents incorrect `located-at` links to continental or transnational regions.
-
-### Known Limitations
-
-**HK and ES country resolution** — Hong Kong (`HK`) and Spain (`ES`) are stored as `Region` objects in some OpenCTI deployments rather than `Country` objects. The connector's client-side `entity_type == "Country"` guard rejects these matches and skips the `located-at` relationship with a `WARNING` log. No located-at is created for IPs in these territories. This is consistent with the data model constraint that Regions should represent continents or important transnational groupings, not sovereign states.
-
-**Organization name fragmentation** — Synthient returns raw ISP and org name strings (e.g. `"DigitalOcean, LLC"`, `"Amazon Technologies Inc"`). Minor string variations across API responses (trailing punctuation, subsidiary vs parent name) may produce near-duplicate Organization entities. This is accepted as low-impact informational scaffolding — the entities carry no analytical weight beyond providing a named anchor for the ASN relationship.
-
-**IP observables only** — Synthient's v3 API is IP-centric. The connector does not enrich Domain-Name, URL, File (hash), or any other observable type. This is a source capability boundary, not a connector architecture limitation.
-
----
-
-## Configuration
-
-The connector is configured entirely via environment variables. Secrets are injected at runtime and never hardcoded.
-
-### Required
-
-| Variable | Description |
-|----------|-------------|
-| `OPENCTI_URL` | Base URL of the OpenCTI instance (e.g. `http://localhost:8080`) |
-| `OPENCTI_TOKEN` | API token for the connector service account |
-| `CONNECTOR_ID` | Unique UUID for this connector instance |
-| `SYNTHIENT_API_KEY` | Synthient v3 API key |
-
-### Optional
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `CONNECTOR_NAME` | `Synthient Enrichment` | Display name shown in OpenCTI |
-| `CONNECTOR_LOG_LEVEL` | `info` | Log verbosity (`debug`, `info`, `warning`, `error`) |
-| `SYNTHIENT_DAYS` | `90` | Lookback window in days for Synthient data |
-| `SYNTHIENT_TLP` | `TLP:AMBER+STRICT` | TLP marking applied to all created objects |
-| `SYNTHIENT_CONFIDENCE` | `90` | Confidence score (0–100) applied to all created objects and relationships |
-
----
-
-## Deployment
-
-The connector is deployed as a Docker container alongside the OpenCTI stack.
-
-### Build and Start
-
-```bash
-cd ~/opencti-docker
-sudo docker compose -f docker-compose.yml -f docker-compose.override.yml build --no-cache synthient-enrich
-sudo docker compose -f docker-compose.yml -f docker-compose.override.yml up -d synthient-enrich
-```
-
-### Logs
-
-```bash
-sudo docker compose -f docker-compose.yml -f docker-compose.override.yml logs -f synthient-enrich
-```
-
-### Restart After Code Changes
-
-Always use `--no-cache` after modifying `connector.py` or `requirements.txt` to ensure the image is fully rebuilt.
-
-```bash
-sudo docker compose -f docker-compose.yml -f docker-compose.override.yml build --no-cache synthient-enrich
-sudo docker compose -f docker-compose.yml -f docker-compose.override.yml up -d synthient-enrich
-```
-
----
-
-## Usage
-
-1. Open any **Case-Rfi** in OpenCTI that contains IPv4 or IPv6 observables.
-2. Click the enrichment button (lightning bolt icon) on the case.
-3. Select **Synthient Enrichment** from the connector list.
-4. Click **Launch**.
-
-The connector will process all IP observables in the RFI sequentially. Progress is visible in the connector's work log. On completion, the RFI's knowledge graph will be populated with Notes, ASN entities, Organization entities, and country relationships for each enriched IP.
-
----
-
-## Dependencies
-
-| Package | Version | Purpose |
-|---------|---------|---------|
-| `pycti` | `6.9.13` | OpenCTI connector framework — must match platform version exactly |
-| `stix2` | `3.0.1` | STIX 2.1 object construction and bundle serialization |
-| `requests` | `2.32.3` | HTTP client for Synthient API calls |
-| `pycountry` | `24.6.1` | ISO alpha-2 country code to full name resolution |
-
-The base Docker image is `python:3.11-slim`. The `libmagic1` system package is required by `pycti` via `python-magic` and is installed in the Dockerfile before pip dependencies.
-
----
-
-## API Reference
-
-**Endpoint:** `GET https://v3api.synthient.com/api/v3/lookup/ip/{ip}?days={N}`  
-**Auth:** `Authorization: <api_key>` (no Bearer prefix)  
-**Rate limiting:** Exponential backoff with up to 5 retries (initial delay 5s, max 120s) on HTTP 429 and 402 responses.
-
-The connector does not use the Synthient Feed endpoints (`feeds.synthient.com`). Feed access requires separate tier provisioning and is handled by the companion Synthient Feed connector.
+# Synthient Enrichment connector
+
+Enriches the IP addresses in a Request for Information (Case-Rfi) with Synthient IP
+intelligence. For each IPv4 or IPv6 observable in the case it sets a risk score, writes an
+analysis Note, and links the address to its autonomous system, network operator and country.
+Everything it creates is added to the triggering case.
+
+- Source: the Synthient v3 IP lookup API (`https://v3api.synthient.com`). Needs a Synthient
+  API key.
+- Connector type: `INTERNAL_ENRICHMENT`, scope `Case-Rfi`, manual trigger only (`auto` is off).
+- Output: a score on each IP observable, a Note per IP, Autonomous System and Organization
+  objects, and `belongs-to`, `related-to` and `located-at` relationships.
+
+## Expected utility
+
+- **Coverage:** proxy, VPN and anonymization detection for IP addresses: a risk score from 0
+  to 100, proxy and VPN categories, behavior flags, third-party provider hits, device
+  fingerprints seen from the address, network type, ASN, ISP and geolocation.
+- **Analyst use:**
+  - triage the IPs in a case: which are residential proxies, VPN exits or datacenter hosts;
+  - judge whether an address in a login or fraud record is a real user location;
+  - pivot from an IP to the network and operator behind it.
+- **What it is not:** no domains, URLs or file hashes (the API is IP-only), no background
+  enrichment of every IP in the platform, and no attribution.
+
+## Design philosophy
+
+- **Manual and case-bound.** The connector runs only when an analyst launches it on a
+  Case-Rfi. Enrichment belongs to an investigation question; running it on every ingested IP
+  would cost API quota and add output with no investigative context.
+- **Containment first.** Every Note, object and relationship it creates or finds (including
+  the Country) is added to the triggering case. The output is then visible in context and
+  governed by the case's own access and markings.
+- **Bundles where the platform needs them.** The Autonomous System is a cyber observable, so it
+  and all relationships go through a STIX bundle. The Note, the Organization, the score update
+  and the Country lookup use direct API calls.
+- **Wait for the worker.** Bundles are processed asynchronously. After each bundle the
+  connector polls for the new object's id (6 tries, 3 seconds apart) before it adds the object
+  to the case or links to it.
+- **Never create a Country.** Countries ship with the platform. The ISO code from Synthient is
+  turned into name variants and looked up. Only a result whose type is `Country` is accepted,
+  so a Region with the same name is never linked.
+- **Deterministic relationship ids.** Relationship ids are generated from type, source and
+  target, so a re-run updates the same relationships instead of adding new ones.
+- **One failure does not stop the rest.** Each step (score, Note, ASN, operator, country) is
+  tried on its own, and one IP failing does not stop the others.
+
+## What it does
+
+When an analyst launches it on a Case-Rfi, the connector:
+
+1. Reads the case and keeps its IPv4-Addr and IPv6-Addr objects.
+2. For each IP, calls `GET /api/v3/lookup/ip/{ip}?days=<SYNTHIENT_DAYS>`.
+3. Sets the observable's `x_opencti_score` to Synthient's `ip_risk`.
+4. Creates an `analysis` Note on the observable with the full result: risk score, categories,
+   behaviors, network (ASN, ISP, org, type, connection), location (country, region, city,
+   timezone), enriched providers, devices and the lookback window.
+5. When the answer has an ASN: sends a bundle with the Autonomous System (`AS<number>`) and
+   `IP belongs-to Autonomous System`, then waits for both ids.
+6. When the ASN resolved and there is an operator name (`org`, else `isp`): creates or reuses
+   the Organization and sends `Autonomous System related-to Organization`.
+7. When the answer has a country code: looks up the Country by name and sends
+   `IP located-at Country`. No Country found means no link and a warning.
+8. Adds every collected id to the case and returns a summary (enriched, skipped, failed,
+   total) as the work message.
+
+## What it creates in OpenCTI
+
+| Object | Details |
+|---|---|
+| IP observable | `x_opencti_score` set to the Synthient risk score (0-100). This changes the existing observable, everywhere it appears. |
+| Note | Abstract `Synthient Enrichment -- <ip>`, type `analysis`, the full result as text, linked to the observable |
+| Autonomous System | `AS<number>`, score 0 |
+| Organization | The network operator named by Synthient, with a description naming the ASN |
+| Relationships | IP `belongs-to` Autonomous System; Autonomous System `related-to` Organization; IP `located-at` Country. Each has a short description of the source. |
+| Author | Organization "Synthient", on everything created |
+| Marking | `SYNTHIENT_TLP` (TLP:AMBER+STRICT by default), on everything created |
+| Confidence | `SYNTHIENT_CONFIDENCE` (90 by default) |
+
+Not created: Indicators, Countries, Sightings, labels.
+
+## Errors and retries
+
+| Situation | What happens |
+|---|---|
+| HTTP 429 or 402 from Synthient (rate limit or quota) | Up to 5 attempts in all, waiting 5, 10, 20, 40 and 80 seconds after each (the wait is capped at 120). |
+| Network error or timeout (30 s) | Retried the same way. |
+| HTTP 400 (bad address) | That IP is skipped with a warning. |
+| Any other HTTP error, or all retries used | That IP counts as failed; the others go on. |
+| Score update, Note, ASN, operator or country step fails | A warning is logged; the remaining steps still run. |
+| ASN id not found after 6 tries | The operator step is skipped for that IP. |
+| No matching Country, or only a Region of that name | No `located-at`; a warning is logged. |
+| An object cannot be added to the case | A warning is logged; the others are still added. |
+| The case cannot be read | No IPs are processed; an error is logged. |
+| The TLP marking does not exist | The connector stops at startup. |
+| A required variable is missing | The connector stops at startup. |
+
+## Settings
+
+The connector reads environment variables only (no `config.yml`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | - (required) | Platform address and the connector account's token |
+| `CONNECTOR_ID` | - (required) | A UUID, generated once |
+| `SYNTHIENT_API_KEY` | - (required) | Synthient v3 API key, sent as the `Authorization` header |
+| `CONNECTOR_NAME` | `Synthient Enrichment` | Name shown in OpenCTI |
+| `CONNECTOR_LOG_LEVEL` | `info` | |
+| `SYNTHIENT_DAYS` | `90` | Lookback window in days for the Synthient data |
+| `SYNTHIENT_TLP` | `TLP:AMBER+STRICT` | Marking on everything created; must exist on the platform |
+| `SYNTHIENT_CONFIDENCE` | `90` | Confidence on the Note, the Organization and the relationships |
+
+The connector type (`INTERNAL_ENRICHMENT`), scope (`Case-Rfi`) and manual trigger are fixed in
+the code.
+
+## Deploying
+
+1. Get a Synthient v3 API key.
+2. Fill in `OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID` and `SYNTHIENT_API_KEY` in a local
+   override file (never committed). The template `docker-compose.yml` joins an external
+   Docker network named `opencti_default`; change it to the platform's network name.
+3. Build and start the service, then check the log for "Author 'Synthient' resolved" and
+   "TLP ... resolved".
+4. To use it: open a Case-Rfi that holds IP observables, open the enrichment menu, choose
+   Synthient Enrichment and launch it. Progress is in the connector's works.
+
+## Expected volume
+
+- **Per run:** one API call per IP in the case (more on rate limits), up to three bundles per
+  IP, and up to 7 objects or relationships per IP added to the case (Note, AS, Organization,
+  Country and three relationships).
+- **Time:** IPs are processed one after another. Every bundle is followed by id polling (up
+  to 6 tries, 3 seconds apart), so a slow platform worker adds up to 18 seconds per object.
+- **API quota:** one lookup per IP per run. Re-running the same case spends the quota again.
+
+## Analyst checks
+
+### It runs
+
+1. **Registered.** Data > Ingestion > Connectors > Synthient Enrichment.
+   - *Expect:* active, type internal enrichment, scope Case-Rfi.
+2. **A run completes.** Launch it on a small test case with two or three public IPs.
+   - *Expect:* a completed work with "Synthient enrichment complete -- enriched: N | skipped:
+     0 | failed: 0".
+3. **Log.** Read `docker logs <container>`.
+   - *Expect:* "Found N IP observable(s)", "Enriched <ip> -- ip_risk=<n>" and "Added X/Y
+     objects to RFI container".
+   - *Problems:* "Rate limit", "All retries exhausted" or "Could not resolve ASN".
+
+### The data is right
+
+4. **Score.** Open an enriched IP.
+   - *Expect:* its score equals the risk score in its Synthient Note.
+5. **Note.** Open the Note.
+   - *Expect:* author Synthient, the configured marking, risk score, categories, network and
+     location sections.
+6. **Network links.** In the case's knowledge view:
+   - *Expect:* IP `belongs-to` `AS<number>`, that AS `related-to` the operator Organization,
+     and IP `located-at` the right Country.
+7. **Containment.** Open the case's content.
+   - *Expect:* the Note, AS, Organization, Country and all three relationships are in it.
+
+### Nothing is duplicated
+
+8. **Re-run.** Launch it again on the same case.
+   - *Expect:* the same AS, Organization and relationships (deterministic ids), but a second
+     Note per IP (see Known limitations).
+
+### What failure looks like
+
+| Symptom | Likely cause |
+|---|---|
+| Connector exits at start | Missing variable, or the TLP marking does not exist |
+| Every IP "failed" | Bad or expired API key, or quota used up |
+| "No IPv4/IPv6 observables found" | The case holds no IP observables, or they are not in its objects |
+| Notes but no AS or relationships | The platform worker is slow and ids did not resolve within 6 tries |
+| No `located-at` for some countries | The platform stores that place as a Region, or under another name |
+
+## Known limitations
+
+- **IP observables only.** Domains, URLs and hashes are not enriched; the API is IP-centric.
+- **The score is global.** `x_opencti_score` is changed on the observable itself, not inside
+  the case, so the new value shows everywhere the IP appears and replaces any earlier score.
+- **Notes are not deduplicated.** Every run adds a new Note per IP.
+- **The Organization is not contained.** It is created or reused globally from Synthient's raw
+  ISP or org string. Small name differences (punctuation, subsidiary names) can create
+  near-duplicate Organizations.
+- **Country names.** Places that the platform stores as a Region, or under a name pycountry
+  does not produce, get no `located-at` link.
+- **Fixed waits.** The id polling (6 tries, 3 seconds) suits a lightly loaded platform. A busy
+  worker can miss the window, and then the AS or a relationship is not added to the case.
+- **Retries sleep after the last try.** On repeated rate limits the connector still waits once
+  more after the fifth attempt before giving up.
+- **No tests.**
+
+## Tests
+
+There are no tests in this folder. Check it by hand with a small test case, as in Analyst
+checks.
