@@ -46,6 +46,11 @@ and collects each day's objects in a dated Report.
   types, CPU architectures, encodings and delivery words. Those generic tags are dropped.
   Known legitimate-but-abused tools become Tool objects, the Cowrie honeypot becomes a
   Software observable, and anything else becomes a Malware family.
+- **One spelling per malware family.** Payload signatures are assigned by abuse.ch and keep
+  their spelling (`AgentTesla`). A URL tag that names the same family, compared ignoring
+  case, spaces, underscores and hyphens, takes the signature's spelling. Tags with no
+  matching signature keep their title-cased name (`Mozi`), as before, so existing family
+  names stay stable.
 - **abuse.ch is the author.** Every object is authored by the "abuse.ch" Organization, the
   same identity other abuse.ch feeds can share. Each observable is also linked `related-to`
   that Organization.
@@ -61,7 +66,8 @@ before the first run.
 On every run it:
 
 1. Opens a work item named after the day's Report.
-2. Calls `/urls/recent/` (keeps only `online` URLs) and `/payloads/recent/`.
+2. Calls `/urls/recent/` (keeps only `online` URLs) and `/payloads/recent/`, and records
+   the spelling of each payload signature.
 3. Finds or creates the day's Report.
 4. For each URL entry:
    - creates the URL observable (score 85) and links it `related-to` abuse.ch;
@@ -83,7 +89,7 @@ On every run it:
 | URL | Value from URLhaus. Score 85. Description "Active malware distribution URL ... Threat category: <threat>. Status at ingestion: online." |
 | Domain-Name / IPv4-Addr / IPv6-Addr | The URL's host. Score 85. |
 | File | SHA-256 (always), MD5 and size when given. Score 85. Description with the file type and malware signature. |
-| Malware | Family name from a URL tag (title-cased) or a payload signature (as given). `is_family: true`, confidence 75. Reused when one of the same name exists. |
+| Malware | Family name from a payload signature (as given) or a URL tag. A tag takes the spelling of a signature for the same family when one has been seen since start; otherwise it is title-cased. `is_family: true`, confidence 75. Reused when one of the same name exists. |
 | Tool | ConnectWise, "Remote Monitoring and Management (RMM)", GitHub, wget (from the tags `connectwise`, `rmm`, `github`, `ua_wget`). Confidence 75. |
 | Software | Cowrie (from the tag `cowrie`), score 0. |
 | Identity | Organization "abuse.ch", author of everything |
@@ -127,9 +133,9 @@ Score (85) and confidence (75) are constants in `connector.py`, not settings.
 ## Deploying
 
 1. Get an Auth-Key at https://auth.abuse.ch/.
-2. Build the image from the folder (`docker build`). There is no `docker-compose.yml` in the
-   folder; add a service to your compose project with the variables above, keeping the key
-   and the token in an uncommitted override or `.env`.
+2. Build and start with the folder's `docker-compose.yml` template. It holds no credentials;
+   put the token, the connector id, the platform URL and the Auth-Key in an uncommitted
+   `docker-compose.override.yml`.
 3. For a first test, set `URLHAUS_RUN_ON_STARTUP=true` so the run happens at once, then check
    the results (see Analyst checks).
 
@@ -197,18 +203,24 @@ Score (85) and confidence (75) are constants in `connector.py`, not settings.
   there is no backfill.
 - Online status is checked only at import time. A URL that goes offline later keeps its
   score of 85 until platform decay changes it.
-- Tag names are title-cased (`agenttesla` becomes `Agenttesla`), while payload signatures
-  keep their original spelling. The same family can therefore reach OpenCTI in two
-  spellings; whether they merge depends on the platform's name matching.
+- A tag takes a signature's spelling only when that signature has been seen since the
+  connector started (the spellings are held in memory). A family seen only in tags is
+  title-cased (`agenttesla` becomes `Agenttesla`); Malware objects created before this
+  rule keep whatever spelling they were created with.
 - Software lookup reads the first observable with the name "Cowrie", whatever its type.
 - Payload-to-URL links are made only for URLs imported in the same run.
 - Name caches for Malware, Tool and Software live in memory for 24 hours and are lost on
   restart (a restart only costs extra lookups).
 - The Report name contains an em dash, which can be awkward to type in search.
 - The tag maps and blocklist are code constants; changing them needs a rebuild.
-- There are no tests.
 
 ## Tests
 
-There are no tests in this folder. To check a deployment, set `URLHAUS_RUN_ON_STARTUP=true`
-and follow the Analyst checks.
+Offline unit tests (mocked OpenCTI, no network) are in `tests/`:
+
+```
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider tests
+```
+
+They cover the family spelling rule, the shared Malware cache and tag routing. To check a
+deployment, set `URLHAUS_RUN_ON_STARTUP=true` and follow the Analyst checks.

@@ -150,6 +150,17 @@ def normalize_tag(raw: str) -> str | None:
     return name
 
 
+def family_key(name: str) -> str:
+    """
+    Input:  a malware family name, from a URL tag or a payload signature.
+    Process: lower-case it and drop every character that is not a letter or
+             a digit, so "AgentTesla", "agent_tesla" and "Agent Tesla" share
+             one key.
+    Output: the comparison key (empty string for empty input).
+    """
+    return re.sub(r"[^0-9a-z]", "", (name or "").lower())
+
+
 def parse_url_date(date_str: str) -> datetime | None:
     """Parse URLHaus URL date format: '2024-01-15 10:30:00 UTC'."""
     try:
@@ -235,6 +246,9 @@ class URLHausConnector:
         self._malware_cache:  dict[str, tuple[str, float]] = {}
         self._tool_cache:     dict[str, tuple[str, float]] = {}
         self._software_cache: dict[str, tuple[str, float]] = {}
+        # Malware family spellings taken from payload signatures:
+        # family_key(name) -> signature as abuse.ch spells it.
+        self._family_spellings: dict[str, str] = {}
 
         self.helper.connector_logger.info(
             "URLHaus tag routing active",
@@ -327,6 +341,14 @@ class URLHausConnector:
             time.sleep(self.interval_seconds)
 
     def _run_once(self) -> None:
+        """
+        Input:  none.
+        Process: fetch the recent URLs and payloads, learn the payload
+                 signature spellings, ingest URLs then payloads, and link
+                 every object to the day's Report.
+        Output: none; the work item is closed with the object and link
+                failure counts.
+        """
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         container_name = f"URLHaus Feed \u2014 {today}"
         published_iso = f"{today}T00:00:00Z"
@@ -354,6 +376,8 @@ class URLHausConnector:
             self.helper.connector_logger.info(
                 "Daily report container ready", {"report_id": report_id}
             )
+
+            self._learn_family_spellings(payload_entries)
 
             processed_url_ids: dict[str, str] = {}
             url_object_ids = self._process_url_entries(url_entries, processed_url_ids)
@@ -442,6 +466,32 @@ class URLHausConnector:
         )
         return result["id"]
 
+    # -- Malware family spelling -----------------------------------------------
+
+    def _learn_family_spellings(self, payload_entries: list[dict]) -> None:
+        """
+        Input:  the payload entries of a run.
+        Process: record each non-empty signature under its family_key(), so
+                 URL tags naming the same family reuse the signature spelling.
+                 Kept in memory across runs; the first spelling seen for a
+                 key is kept.
+        Output: none; updates self._family_spellings.
+        """
+        for entry in payload_entries:
+            signature = (entry.get("signature") or "").strip()
+            key = family_key(signature)
+            if key and key not in self._family_spellings:
+                self._family_spellings[key] = signature
+
+    def _family_name(self, name: str) -> str:
+        """
+        Input:  a malware family name (a normalized tag or a signature).
+        Process: look its family_key() up in the signature spellings.
+        Output: the signature spelling when one is known, otherwise the name
+                unchanged.
+        """
+        return self._family_spellings.get(family_key(name), name)
+
     # ── URL entry processing ──────────────────────────────────────────────────
 
     def _process_url_entries(
@@ -485,6 +535,12 @@ class URLHausConnector:
 
         All resolved entity IDs receive related-to relationships from both
         the URL observable and the host observable (if present).
+
+        Input:  one URL entry; the map of URL values to ids for this run.
+        Process: create the URL and host observables and route each tag; a
+                 Malware tag is named with the payload-signature spelling of
+                 its family when one is known.
+        Output: the ids of every object and relationship created.
         """
         object_ids: list[str] = []
 
@@ -575,7 +631,9 @@ class URLHausConnector:
                 continue
 
             # Step 4: Malware SDO (default path for unrecognized family tags).
-            malware_id = self._get_or_create_malware(name)
+            # A tag that names the same family as a payload signature takes
+            # the signature's spelling.
+            malware_id = self._get_or_create_malware(self._family_name(name))
             if malware_id:
                 if malware_id not in object_ids:
                     object_ids.append(malware_id)
@@ -628,6 +686,12 @@ class URLHausConnector:
         _get_or_create_malware() only. URLHaus payload signatures are
         malware family classifications assigned by the abuse.ch pipeline,
         not user-submitted tags, so Tool/Software routing does not apply.
+
+        Input:  one payload entry; the map of URL values to ids for this run.
+        Process: create the file observable and link it to abuse.ch, to the
+                 Malware of its signature (in the recorded signature spelling)
+                 and to URLs of this run that served it.
+        Output: the ids of every object and relationship created.
         """
         object_ids: list[str] = []
 
@@ -673,7 +737,7 @@ class URLHausConnector:
             object_ids.append(rel)
 
         if signature:
-            malware_id = self._get_or_create_malware(signature)
+            malware_id = self._get_or_create_malware(self._family_name(signature))
             if malware_id:
                 if malware_id not in object_ids:
                     object_ids.append(malware_id)
@@ -840,17 +904,24 @@ class URLHausConnector:
 
         TTL-aware cache → graph lookup → create.
         Returns None on failure.
+
+        Input:  a malware family name.
+        Process: check the cache under family_key(name), so spellings that
+                 differ only in case, spaces, underscores or hyphens share one
+                 entry; then look the name up in the graph; then create it.
+        Output: the Malware internal id, or None on failure.
         """
+        cache_key = family_key(name) or name
         # TTL-aware cache check
-        if name in self._malware_cache:
-            cached_id, cached_at = self._malware_cache[name]
+        if cache_key in self._malware_cache:
+            cached_id, cached_at = self._malware_cache[cache_key]
             if time.monotonic() - cached_at < MALWARE_CACHE_TTL_SECONDS:
                 return cached_id
             self.helper.connector_logger.info(
                 "Malware cache entry expired, refreshing from graph",
                 {"name": name},
             )
-            del self._malware_cache[name]
+            del self._malware_cache[cache_key]
 
         # Graph lookup
         existing = self.helper.api.malware.read(
@@ -861,7 +932,7 @@ class URLHausConnector:
             }
         )
         if existing:
-            self._malware_cache[name] = (existing["id"], time.monotonic())
+            self._malware_cache[cache_key] = (existing["id"], time.monotonic())
             return existing["id"]
 
         # Create
@@ -873,7 +944,7 @@ class URLHausConnector:
                 objectMarking=[self._tlp_clear_id],
                 confidence=CONFIDENCE,
             )
-            self._malware_cache[name] = (result["id"], time.monotonic())
+            self._malware_cache[cache_key] = (result["id"], time.monotonic())
             self.helper.connector_logger.info(
                 "Created Malware entity", {"name": name, "id": result["id"]}
             )

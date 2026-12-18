@@ -1,0 +1,22 @@
+# URLhaus OpenCTI connector - template compose file.
+# Contains no credentials, tokens, UUIDs or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+services:
+  urlhaus:
+    build: .
+    container_name: opencti-connector-urlhaus
+    environment:
+      # --- OpenCTI platform connection ---
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
+      # --- Connector identity ---
+      - CONNECTOR_ID=                           # generate once: uuidgen
+      - CONNECTOR_TYPE=EXTERNAL_IMPORT
+      - CONNECTOR_NAME=URLhaus
+      - CONNECTOR_SCOPE=urlhaus
+      - CONNECTOR_LOG_LEVEL=info
+      # --- Source ---
+      - URLHAUS_API_KEY=                        # abuse.ch Auth-Key (auth.abuse.ch)
+      - URLHAUS_INTERVAL_HOURS=24
+      - URLHAUS_RUN_ON_STARTUP=false            # true runs at once on start
+    restart: always
