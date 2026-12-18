@@ -2838,7 +2838,7 @@ the_space_review:
   report_type: open-source-reporting
 trend_micro_research:
   name: Trend Micro Research
-  enabled: false
+  enabled: true
   author_name: Trend Micro Research
   author_description: Trend Micro Research - threat research, news and perspectives from Trend Micro (now
     branded TrendAI).
@@ -3156,6 +3156,2457 @@ wto_news:
   date_text_selector: null
   byline_author: false
   file_prefix: wto_news
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+
+# --- Cyber sources added 2026-12-17 (one feed per publisher; filters skip vendor promotion) ---
+amnesty_security_lab:
+  name: Amnesty Security Lab
+  enabled: true
+  author_name: Amnesty International Security Lab
+  author_description: 'Amnesty International''s Security Lab: spyware investigations targeting activists
+    and journalists.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://securitylab.amnesty.org/feed/
+  allowed_hosts:
+  - securitylab.amnesty.org
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: amnesty_security_lab
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+aqua_nautilus:
+  name: Aqua Nautilus
+  enabled: true
+  author_name: Aqua Security
+  author_description: 'Aqua Security''s Nautilus team: cloud and container attack research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.aquasec.com/feed/
+  allowed_hosts:
+  - www.aquasec.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - SECURITY RESEARCH
+  - VULNERABILITY NEWS
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: aqua_nautilus
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+datadog_security_labs:
+  name: Datadog Security Labs
+  enabled: true
+  author_name: Datadog Security Labs
+  author_description: 'Datadog Security Labs: cloud attack techniques and detection research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://securitylabs.datadoghq.com/rss/feed.xml
+  allowed_hosts:
+  - securitylabs.datadoghq.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: datadog_security_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+sysdig_threat_research:
+  name: Sysdig Threat Research
+  enabled: true
+  author_name: Sysdig
+  author_description: 'Sysdig''s blog: cloud and Kubernetes threats seen in the wild.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.sysdig.com/blog/rss.xml
+  allowed_hosts:
+  - www.sysdig.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|with sysdig|sysdig (named|secure|sage))\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: sysdig_threat_research
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+wiz_research:
+  name: Wiz Research
+  enabled: true
+  author_name: Wiz
+  author_description: 'Wiz''s blog and research team: cloud vulnerabilities and attacks.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.wiz.io/feed/rss.xml
+  allowed_hosts:
+  - www.wiz.io
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|introducing|what.s new|meet wiz|with the wiz|wiz (runtime|named|for))\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: wiz_research
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+hornetsecurity:
+  name: Hornetsecurity
+  enabled: true
+  author_name: Hornetsecurity
+  author_description: 'Hornetsecurity: email security vendor covering phishing and spam campaigns.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.hornetsecurity.com/en/feed/
+  allowed_hosts:
+  - www.hornetsecurity.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Threat Reports
+  - Technical Reports
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: hornetsecurity
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+ctrl_alt_intel:
+  name: Ctrl-Alt-Intel
+  enabled: true
+  author_name: Ctrl-Alt-Intel
+  author_description: 'Ctrl-Alt-Intel: independent threat intelligence write-ups.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://ctrlaltintel.com/feed
+  allowed_hosts:
+  - ctrlaltintel.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: ctrl_alt_intel
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+censys:
+  name: Censys
+  enabled: true
+  author_name: Censys
+  author_description: 'Censys: internet-scan research on exposed devices and attacker infrastructure.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://censys.com/feed/
+  allowed_hosts:
+  - censys.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Research
+  - Security Research Feed
+  - Threat Intelligence
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: censys
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+silent_push_blog:
+  name: Silent Push blog
+  enabled: true
+  author_name: Silent Push
+  author_description: 'Silent Push''s blog: tracking attacker domains and infrastructure.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.silentpush.com/feed/
+  allowed_hosts:
+  - www.silentpush.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - threat
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: silent_push_blog
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+huntress:
+  name: Huntress
+  enabled: true
+  author_name: Huntress
+  author_description: 'Huntress: managed detection vendor reporting intrusions seen in small businesses.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.huntress.com/blog/rss.xml
+  allowed_hosts:
+  - www.huntress.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|cmmc|awareness training|episode generator|how msps|\|
+    huntress$)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: huntress
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+nviso_labs:
+  name: NVISO Labs
+  enabled: true
+  author_name: NVISO
+  author_description: 'NVISO Labs: European security firm''s blog on detection, response and red teaming.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://blog.nviso.eu/feed/
+  allowed_hosts:
+  - blog.nviso.eu
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: nviso_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+red_canary:
+  name: Red Canary
+  enabled: true
+  author_name: Red Canary
+  author_description: 'Red Canary: detection vendor''s threat intelligence and detection research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://redcanary.com/feed/
+  allowed_hosts:
+  - redcanary.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Threat intelligence
+  - Threat detection
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: red_canary
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+reliaquest:
+  name: ReliaQuest
+  enabled: true
+  author_name: ReliaQuest
+  author_description: 'ReliaQuest: detection vendor publishing intrusion trends and actor tradecraft.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://reliaquest.com/rss.xml
+  allowed_hosts:
+  - reliaquest.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|greymatter|reliaquest named|analyst firms)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: reliaquest
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+volexity:
+  name: Volexity
+  enabled: true
+  author_name: Volexity
+  author_description: 'Volexity: incident response firm known for exposing state espionage campaigns.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.volexity.com/feed/
+  allowed_hosts:
+  - www.volexity.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: volexity
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+embee_research:
+  name: Embee Research
+  enabled: true
+  author_name: Embee Research
+  author_description: 'Embee Research: independent malware analysis and detection engineering.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.embeeresearch.io/rss/
+  allowed_hosts:
+  - www.embeeresearch.io
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: embee_research
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+aikido_security:
+  name: Aikido Security
+  enabled: true
+  author_name: Aikido Security
+  author_description: 'Aikido Security: reports of malicious packages on npm and PyPI.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.aikido.dev/blog/rss.xml
+  allowed_hosts:
+  - www.aikido.dev
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|introducing|testing aikido|alternatives|vs\.?\s)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: aikido_security
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+jfrog_security_research:
+  name: JFrog Security Research
+  enabled: true
+  author_name: JFrog
+  author_description: 'JFrog Security Research: malicious packages and open-source vulnerabilities.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://jfrog.com/blog/feed/
+  allowed_hosts:
+  - jfrog.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - security-research
+  - vulnerability research
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: jfrog_security_research
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+snyk:
+  name: Snyk
+  enabled: true
+  author_name: Snyk
+  author_description: 'Snyk: open-source and developer security vulnerabilities.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://snyk.io/blog/feed/
+  allowed_hosts:
+  - snyk.io
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|with snyk|snyk (named|builds)|is launching|building
+    the snyk)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: snyk
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+socket:
+  name: Socket
+  enabled: true
+  author_name: Socket
+  author_description: 'Socket: detection of malicious packages in open-source registries.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://socket.dev/api/blog/feed.atom
+  allowed_hosts:
+  - socket.dev
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Threat Research
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: socket
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+bitdefender_labs:
+  name: Bitdefender Labs
+  enabled: true
+  author_name: Bitdefender
+  author_description: 'Bitdefender Labs: malware and threat-actor research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.bitdefender.com/nuxt/api/en-us/rss/labs/
+  allowed_hosts:
+  - www.bitdefender.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: bitdefender_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+cloudflare_cloudforce_one:
+  name: Cloudflare Cloudforce One
+  enabled: true
+  author_name: Cloudflare
+  author_description: 'Cloudflare''s Cloudforce One threat team: attacks seen across its network.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://blog.cloudflare.com/tag/cloudforce-one/rss/
+  allowed_hosts:
+  - blog.cloudflare.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Threat Intelligence
+  - DDoS Reports
+  - Threat Report
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: cloudflare_cloudforce_one
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+cybereason:
+  name: Cybereason (LevelBlue)
+  enabled: true
+  author_name: LevelBlue
+  author_description: 'Cybereason, now part of LevelBlue: malware and ransomware analysis.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.levelblue.com/blogs/levelblue-blog/rss.xml
+  allowed_hosts:
+  - www.levelblue.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Emerging Threats
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: cybereason
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+cyble:
+  name: Cyble
+  enabled: true
+  author_name: Cyble
+  author_description: 'Cyble: threat intelligence firm covering dark web activity, ransomware and vulnerabilities.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://cyble.com/feed/
+  allowed_hosts:
+  - cyble.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: cyble
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+darktrace:
+  name: Darktrace
+  enabled: true
+  author_name: Darktrace
+  author_description: 'Darktrace: AI security vendor posting about attacks its detection caught.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.darktrace.com/blog/rss.xml
+  allowed_hosts:
+  - www.darktrace.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|darktrace /|behavioral security for)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: darktrace
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+doctor_web:
+  name: Doctor Web
+  enabled: true
+  author_name: Doctor Web
+  author_description: 'Doctor Web: Russian antivirus maker writing about Android and Windows malware.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://news.drweb.com/rss/get/?c=5&lng=en
+  allowed_hosts:
+  - news.drweb.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|black friday|get \d+%|holiday season|now dr\.?web|new
+    version|update coming|to be updated|back to school)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: doctor_web
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+eclecticiq:
+  name: EclecticIQ
+  enabled: true
+  author_name: EclecticIQ
+  author_description: 'EclecticIQ: threat intelligence vendor with state-actor and cybercrime research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://blog.eclecticiq.com/rss.xml
+  allowed_hosts:
+  - blog.eclecticiq.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Intelligence Research
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: eclecticiq
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+elastic_security_labs:
+  name: Elastic Security Labs
+  enabled: true
+  author_name: Elastic Security Labs
+  author_description: 'Elastic Security Labs: malware deep dives and detection research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.elastic.co/security-labs/rss/feed.xml
+  allowed_hosts:
+  - www.elastic.co
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Malware Analysis
+  - Threat Intelligence
+  - Threat Hunting
+  - Detection Engineering
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: elastic_security_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+flashpoint:
+  name: Flashpoint
+  enabled: true
+  author_name: Flashpoint
+  author_description: 'Flashpoint: threat intelligence on cybercrime forums, fraud and physical security.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://flashpoint.io/feed/
+  allowed_hosts:
+  - flashpoint.io
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Cyber Threat Intelligence
+  - Ransomware
+  - Cybercrime
+  - Insider Threat
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: flashpoint
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+gen_digital:
+  name: Gen Digital (Avast Decoded)
+  enabled: true
+  author_name: Gen Digital
+  author_description: Gen Digital's research team, behind Avast, Norton and AVG.
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.gendigital.com/blog/rss/v1/blogs/rss.xml/15040
+  allowed_hosts:
+  - www.gendigital.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: gen_digital
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+genians_security_center:
+  name: Genians Security Center
+  enabled: true
+  author_name: Genians
+  author_description: 'Genians Security Center: South Korean research on North Korean hacking groups.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.genians.co.kr/en/blog/threat_intelligence/rss.xml
+  allowed_hosts:
+  - www.genians.co.kr
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: genians_security_center
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+group_ib:
+  name: Group-IB
+  enabled: true
+  author_name: Group-IB
+  author_description: 'Group-IB: threat intelligence firm covering cybercrime, fraud and state groups.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.group-ib.com/feed/blogfeed/
+  allowed_hosts:
+  - www.group-ib.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|with group-ib (xdr|fraud)|tailor your security|predictions
+    by)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: group_ib
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+hudson_rock:
+  name: Hudson Rock
+  enabled: true
+  author_name: Hudson Rock
+  author_description: 'Hudson Rock: research on infostealer malware and stolen login data.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.infostealers.com/feed/
+  allowed_hosts:
+  - www.infostealers.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|(now )?in(side)? cavalier)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: hudson_rock
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+k7_labs:
+  name: K7 Labs
+  enabled: true
+  author_name: K7 Computing
+  author_description: 'K7 Labs: Indian antivirus lab writing malware analyses.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://labs.k7computing.com/index.php/feed/
+  allowed_hosts:
+  - labs.k7computing.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: k7_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+morphisec:
+  name: Morphisec
+  enabled: true
+  author_name: Morphisec
+  author_description: 'Morphisec: endpoint vendor writing about loaders and evasive malware.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.morphisec.com/feed/?post_type=blog
+  allowed_hosts:
+  - www.morphisec.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: morphisec
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+nsfocus:
+  name: NSFOCUS
+  enabled: true
+  author_name: NSFOCUS
+  author_description: 'NSFOCUS: Chinese security firm covering botnets, APT activity and vulnerabilities.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://nsfocusglobal.com/feed/
+  allowed_hosts:
+  - nsfocusglobal.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Emergency Response
+  - APT
+  - threat intelligence
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: nsfocus
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+seqrite_labs:
+  name: Seqrite Labs
+  enabled: true
+  author_name: Seqrite
+  author_description: 'Seqrite Labs (Quick Heal): South Asian threat campaigns and malware.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.seqrite.com/blog/feed/
+  allowed_hosts:
+  - www.seqrite.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Technical
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: seqrite_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+socradar:
+  name: SOCRadar
+  enabled: true
+  author_name: SOCRadar
+  author_description: 'SOCRadar: threat intelligence vendor posting on dark web and vulnerability news.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://socradar.io/feed/
+  allowed_hosts:
+  - socradar.io
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Cyber Threat Intelligence
+  - Cyber News
+  - Dark Web
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|top \d+|services mssps|questions every)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: socradar
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+symantec_threat_intelligence:
+  name: Symantec Threat Intelligence
+  enabled: true
+  author_name: Symantec
+  author_description: Symantec (Broadcom) threat research on espionage and ransomware groups.
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.security.com/rss/v1/blogs/rss.xml
+  allowed_hosts:
+  - www.security.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|xdr that|keep your|securing the agentic|on the ai
+    speedway|enterprise security perspective)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: symantec_threat_intelligence
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+threatmon:
+  name: ThreatMon
+  enabled: true
+  author_name: ThreatMon
+  author_description: 'ThreatMon: Turkish threat intelligence firm covering actors and dark web activity.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://threatmon.io/feed/
+  allowed_hosts:
+  - threatmon.io
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: threatmon
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+trustwave_spiderlabs:
+  name: Trustwave SpiderLabs (LevelBlue)
+  enabled: true
+  author_name: Trustwave SpiderLabs
+  author_description: 'Trustwave SpiderLabs, now part of LevelBlue: malware and email threat research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.levelblue.com/blogs/spiderlabs-blog/rss.xml
+  allowed_hosts:
+  - www.levelblue.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Emerging Threats
+  - Vulnerabilities
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: trustwave_spiderlabs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+github_security_lab:
+  name: GitHub Security Lab
+  enabled: true
+  author_name: GitHub
+  author_description: GitHub's security posts, including the GitHub Security Lab's open-source vulnerability
+    research.
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://blog.github.com/feed/
+  allowed_hosts:
+  - blog.github.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Security
+  - GitHub Security Lab
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: github_security_lab
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+google_project_zero:
+  name: Google Project Zero
+  enabled: true
+  author_name: Google Project Zero
+  author_description: 'Google Project Zero: Google''s team that finds zero-day vulnerabilities.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://projectzero.google/feed.xml
+  allowed_hosts:
+  - projectzero.google
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: google_project_zero
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+portswigger_research:
+  name: PortSwigger Research
+  enabled: true
+  author_name: PortSwigger
+  author_description: 'PortSwigger Research: web attack techniques from the makers of Burp Suite.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://portswigger.net/research/rss
+  allowed_hosts:
+  - portswigger.net
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: portswigger_research
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+trail_of_bits:
+  name: Trail of Bits
+  enabled: true
+  author_name: Trail of Bits
+  author_description: 'Trail of Bits: security research on software, cryptography and AI.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://blog.trailofbits.com/index.xml
+  allowed_hosts:
+  - blog.trailofbits.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: trail_of_bits
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+sucuri:
+  name: Sucuri
+  enabled: true
+  author_name: Sucuri
+  author_description: 'Sucuri: website malware and attacks on content management systems.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://blog.sucuri.net/feed
+  allowed_hosts:
+  - blog.sucuri.net
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Malware
+  - Security Advisory
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: sucuri
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+citizen_lab:
+  name: Citizen Lab
+  enabled: true
+  author_name: Citizen Lab
+  author_description: 'Citizen Lab (University of Toronto): spyware and digital repression investigations.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://citizenlab.ca/feed/
+  allowed_hosts:
+  - citizenlab.ca
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: citizen_lab
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+the_dfir_report:
+  name: The DFIR Report
+  enabled: true
+  author_name: The DFIR Report
+  author_description: 'The DFIR Report: step-by-step write-ups of real intrusions.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://thedfirreport.com/feed/
+  allowed_hosts:
+  - thedfirreport.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: the_dfir_report
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+truesec:
+  name: Truesec
+  enabled: true
+  author_name: Truesec
+  author_description: 'Truesec: Swedish incident response firm''s threat intelligence blog.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.truesec.com/hub/blog/feed
+  allowed_hosts:
+  - www.truesec.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: truesec
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+reversinglabs:
+  name: ReversingLabs
+  enabled: true
+  author_name: ReversingLabs
+  author_description: 'ReversingLabs: malware analysis and software supply chain attacks.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.reversinglabs.com/blog/rss.xml
+  allowed_hosts:
+  - www.reversinglabs.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Threat Research
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: reversinglabs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+qualys_threat_research:
+  name: Qualys Threat Research
+  enabled: true
+  author_name: Qualys
+  author_description: 'Qualys Threat Research: vulnerability write-ups and patch reviews.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://blog.qualys.com/vulnerabilities-threat-research/feed
+  allowed_hosts:
+  - blog.qualys.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: qualys_threat_research
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+bushido_token:
+  name: Bushido Token
+  enabled: true
+  author_name: Bushido Token
+  author_description: 'Bushido Token: independent threat intelligence analyst''s blog.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://blog.bushidotoken.net/feeds/posts/default
+  allowed_hosts:
+  - blog.bushidotoken.net
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: bushido_token
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+doublepulsar:
+  name: DoublePulsar
+  enabled: true
+  author_name: DoublePulsar
+  author_description: 'DoublePulsar: Kevin Beaumont''s commentary on major vulnerabilities and incidents.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://doublepulsar.com/feed
+  allowed_hosts:
+  - doublepulsar.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: doublepulsar
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+hexacorn:
+  name: Hexacorn
+  enabled: true
+  author_name: Hexacorn
+  author_description: 'Hexacorn: long-running blog on Windows internals and attacker techniques.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.hexacorn.com/blog/feed/
+  allowed_hosts:
+  - www.hexacorn.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: hexacorn
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+natto_thoughts:
+  name: Natto Thoughts
+  enabled: true
+  author_name: Natto Thoughts
+  author_description: 'Natto Thoughts: analysis of the Chinese and Russian cyber ecosystems.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.nattothoughts.com/feed
+  allowed_hosts:
+  - www.nattothoughts.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: natto_thoughts
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+sans_internet_storm_center:
+  name: SANS Internet Storm Center
+  enabled: true
+  author_name: SANS Internet Storm Center
+  author_description: 'SANS Internet Storm Center: daily diaries from incident handlers.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://isc.sans.edu/rssfeed_full.xml
+  allowed_hosts:
+  - isc.sans.edu
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: '^ISC Stormcast For '
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: sans_internet_storm_center
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+coveware:
+  name: Coveware
+  enabled: true
+  author_name: Coveware
+  author_description: 'Coveware: ransomware negotiation firm with quarterly payment and trend reports.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://coveware.com/feed/
+  allowed_hosts:
+  - coveware.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: coveware
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+halcyon:
+  name: Halcyon
+  enabled: true
+  author_name: Halcyon
+  author_description: 'Halcyon: anti-ransomware vendor tracking ransomware groups.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.halcyon.ai/blog/rss.xml
+  allowed_hosts:
+  - www.halcyon.ai
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\b(named (a |an |the )?(overall )?(leader|visionary|challenger)|magic quadrant|forrester
+    wave|webinar|register (now|today)|join us (at|for)|\d+% off|we.re hiring|podcast|customer (case study|story)|alternatives
+    (to|for)|top \d+ \w+ alternatives|press release|halcyon helps|ransomware protection for|beyond black
+    friday)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: halcyon
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+risky_bulletin:
+  name: Risky Bulletin
+  enabled: true
+  author_name: Risky Business Media
+  author_description: 'Risky Bulletin: security news newsletter from Risky Business Media.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://news.risky.biz/rss/
+  allowed_hosts:
+  - news.risky.biz
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: null
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: risky_bulletin
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+
+# --- Cyber sources added 2026-12-17, second set (were planned as own connectors; no own PDFs) ---
+permiso:
+  name: Permiso
+  enabled: true
+  author_name: Permiso
+  author_description: 'Permiso: cloud identity threat research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://permiso.io/blog/rss.xml
+  allowed_hosts:
+  - permiso.io
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Research
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bpermiso (wins|named|brings|launches|announces)\b|\bintroducing\b|\bwebinar\b|\baward\b|\bnamed
+    a leader\b|\bwe are hiring\b|customer stor(y|ies)
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: permiso
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+forescout_vedere_labs:
+  name: Forescout Vedere Labs
+  enabled: true
+  author_name: Forescout Vedere Labs
+  author_description: 'Forescout Vedere Labs: research on device and industrial control system threats.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.forescout.com/feed/
+  allowed_hosts:
+  - www.forescout.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Research & Cyber Alerts
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bforescout (wins|named|recognized|announces|launches)\b|how forescout maps|\bwebinar\b|\baward\b|\bnamed
+    a leader\b|customer stor(y|ies)
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: forescout_vedere_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+arctic_wolf_labs:
+  name: Arctic Wolf Labs
+  enabled: true
+  author_name: Arctic Wolf Labs
+  author_description: 'Arctic Wolf Labs: adversary research from a managed detection firm.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://arcticwolf.com/resources/category/blog/feed/
+  allowed_hosts:
+  - arcticwolf.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Adversary Research
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\barctic wolf (wins|named|recognized|announces|launches)\b|\bwebinar\b|\baward\b|\bnamed
+    a leader\b|customer stor(y|ies)
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: arctic_wolf_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+any_run:
+  name: ANY.RUN
+  enabled: true
+  author_name: ANY.RUN
+  author_description: 'ANY.RUN: malware sandbox company''s analyses and malware trend reports.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://any.run/cybersecurity-blog/feed/
+  allowed_hosts:
+  - any.run
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Malware Analysis
+  - Threat Landscape
+  - Reports
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\baward|\bG2\b|\bwebinar\b|release notes|success story|\bcelebrates\b|\bnamed
+    a leader\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: any_run
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+push_security:
+  name: Push Security
+  enabled: true
+  author_name: Push Security
+  author_description: 'Push Security: browser and SaaS identity attack research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://pushsecurity.com/rss.xml
+  allowed_hosts:
+  - pushsecurity.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)product release|release notes|\branking the\b|\bthe (top )?\d+ best\b|\btop \d+\b|alternatives
+    and competitors|webinar recap|we learned from|\bx push\b|partnership|business case|solution guide|how
+    to use push|which should your|\bnamed a leader\b|\baward
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: push_security
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+netskope_threat_labs:
+  name: Netskope Threat Labs
+  enabled: true
+  author_name: Netskope Threat Labs
+  author_description: 'Netskope Threat Labs: cloud and web threat research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://threatlabs.netskope.com/rss.xml
+  allowed_hosts:
+  - threatlabs.netskope.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bnamed (a |an |the )?(leader|visionary|challenger|strong performer)\b|\bmagic
+    quadrant\b|\bforrester wave\b|\bwebinars?\b|\bregister (now|today)\b|\bjoin us\b|\bmeet us\b|\bvisit
+    us\b|\bwe're hiring\b|\bwe are hiring\b|\bjoin our team\b|\bcustomer (story|stories|spotlight|success)\b|\bcase
+    study\b|\bpress release\b|\brelease notes\b|\bnow (generally )?available\b|\b(wins|won|receives|received)
+    .{0,40}\bawards?\b|\bbooth\b|\bproduct (launch|update|release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: netskope_threat_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+nextron_systems:
+  name: Nextron Systems
+  enabled: true
+  author_name: Nextron Systems
+  author_description: 'Nextron Systems: forensic scanner maker writing about intrusions and detection
+    rules.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.nextron-systems.com/feed/
+  allowed_hosts:
+  - www.nextron-systems.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Research
+  - Threat Research
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bnamed (a |an |the )?(leader|visionary|challenger|strong performer)\b|\bmagic
+    quadrant\b|\bforrester wave\b|\bwebinars?\b|\bregister (now|today)\b|\bjoin us\b|\bmeet us\b|\bvisit
+    us\b|\bwe're hiring\b|\bwe are hiring\b|\bjoin our team\b|\bcustomer (story|stories|spotlight|success)\b|\bcase
+    study\b|\bpress release\b|\brelease notes\b|\bnow (generally )?available\b|\b(wins|won|receives|received)
+    .{0,40}\bawards?\b|\bbooth\b|\bproduct (launch|update|release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: nextron_systems
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+resecurity:
+  name: Resecurity
+  enabled: true
+  author_name: Resecurity
+  author_description: 'Resecurity: threat intelligence on cybercrime and fraud.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.resecurity.com/feed
+  allowed_hosts:
+  - www.resecurity.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bnamed (a |an |the )?(leader|visionary|challenger|strong performer)\b|\bmagic
+    quadrant\b|\bforrester wave\b|\bwebinars?\b|\bregister (now|today)\b|\bjoin us\b|\bmeet us\b|\bvisit
+    us\b|\bwe're hiring\b|\bwe are hiring\b|\bjoin our team\b|\bcustomer (story|stories|spotlight|success)\b|\bcase
+    study\b|\bpress release\b|\brelease notes\b|\bnow (generally )?available\b|\b(wins|won|receives|received)
+    .{0,40}\bawards?\b|\bbooth\b|\bproduct (launch|update|release)\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: resecurity
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+varonis_threat_labs:
+  name: Varonis Threat Labs
+  enabled: true
+  author_name: Varonis Threat Labs
+  author_description: 'Varonis Threat Labs: research on data security and attacks on SaaS apps.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.varonis.com/feeds/rss.xml
+  allowed_hosts:
+  - www.varonis.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow:
+  - Threat Research
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bnamed (a|an|the) (leader|visionary|challenger|contender|strong performer|outperformer|pace
+    ?setter)\b|\b(magic quadrant|forrester wave|marketscape|gigaom radar)\b|\bwebinars?\b|\bcustomer (story|stories|spotlight)\b|\bcase
+    study\b|\bwe.?re hiring\b|\b(join|meet) us at\b|\baward winners?\b|\bwins? .{0,40}award\b|^introducing\b|^varonis
+    (is|named|achieves|expands|announces|and)\b|\bnow available\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: varonis_threat_labs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+zscaler_threatlabz:
+  name: Zscaler ThreatLabz
+  enabled: true
+  author_name: Zscaler ThreatLabz
+  author_description: 'Zscaler ThreatLabz: malware and campaign research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.zscaler.com/blogs/feeds/security-research
+  allowed_hosts:
+  - www.zscaler.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bnamed (a|an|the) (leader|visionary|challenger|contender|strong performer|outperformer|pace
+    ?setter)\b|\b(magic quadrant|forrester wave|marketscape|gigaom radar)\b|\bwebinars?\b|\bcustomer (story|stories|spotlight)\b|\bcase
+    study\b|\bwe.?re hiring\b|\b(join|meet) us at\b|\baward winners?\b|\bwins? .{0,40}award\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: zscaler_threatlabz
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+tenable_research:
+  name: Tenable Research
+  enabled: true
+  author_name: Tenable Research
+  author_description: 'Tenable Research: vulnerability research and advisories.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.tenable.com/blog/feed
+  allowed_hosts:
+  - www.tenable.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bnamed (a|an|the) (leader|visionary|challenger|contender|strong performer|outperformer|pace
+    ?setter)\b|\b(magic quadrant|forrester wave|marketscape|gigaom radar)\b|\bwebinars?\b|\bcustomer (story|stories|spotlight)\b|\bcase
+    study\b|\bwe.?re hiring\b|\b(join|meet) us at\b|\baward winners?\b|\bwins? .{0,40}award\b|^tenable
+    (one|cloud|is|named|achieves|announces|expands|launches|introduces)\b|\btenable.s commitment\b|\bfedramp\b|^introducing\b|\bnow
+    available\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: tenable_research
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+sansec:
+  name: Sansec
+  enabled: true
+  author_name: Sansec
+  author_description: 'Sansec: e-commerce skimming and Magento attack research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://sansec.io/atom.xml
+  allowed_hosts:
+  - sansec.io
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bnamed (a|an|the) (leader|visionary|challenger|contender|strong performer|outperformer|pace
+    ?setter)\b|\b(magic quadrant|forrester wave|marketscape|gigaom radar)\b|\bwebinars?\b|\bcustomer (story|stories|spotlight)\b|\bcase
+    study\b|\bwe.?re hiring\b|\b(join|meet) us at\b|\baward winners?\b|\bwins? .{0,40}award\b|^sansec
+    (adds|launches|introduces|releases|announces)\b|\becomscan\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: sansec
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+zimperium_zlabs:
+  name: Zimperium zLabs
+  enabled: true
+  author_name: Zimperium zLabs
+  author_description: 'Zimperium zLabs: mobile malware research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://zimperium.com/blog/rss.xml
+  allowed_hosts:
+  - zimperium.com
+  poll_interval: 3600
+  request_delay: 3
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bnamed (a|an|the) (leader|visionary|challenger|contender|strong performer|outperformer|pace
+    ?setter)\b|\b(magic quadrant|forrester wave|marketscape|gigaom radar)\b|\bwebinars?\b|\bcustomer (story|stories|spotlight)\b|\bcase
+    study\b|\bwe.?re hiring\b|\b(join|meet) us at\b|\baward winners?\b|\bwins? .{0,40}award\b|^zimperium
+    (announces|named|launches|introduces|expands|partners|joins|wins|is)\b|\bpress release\b|\bdatasheet\b|^introducing\b|\bnow
+    available\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: zimperium_zlabs
+  slug_from_id: false
+  resolve_redirect_hosts: []
+  no_content_is_transient: false
+  render_headers: {}
+  skip_if: null
+  confidence: 50
+  tlp: TLP:CLEAR
+  report_type: open-source-reporting
+dragos:
+  name: Dragos
+  enabled: true
+  author_name: Dragos
+  author_description: 'Dragos: industrial control system threat research.'
+  discovery: feed
+  discovery_config: {}
+  feed_urls:
+  - https://www.dragos.com/blog.rss
+  allowed_hosts:
+  - www.dragos.com
+  poll_interval: 3600
+  request_delay: 5
+  max_age_days: 30
+  category_keep: []
+  category_allow: []
+  category_deny: []
+  exclude_url_re: null
+  exclude_title_re: (?i)\bwebinars?\b|\bon[- ]demand\b|\bjoin us\b|\bregister (now|today)\b|\bupcoming
+    events?\b|\bvirtual events?\b|\bevents? recap\b|\bconference\b|\bsummit\b|\bmeet (dragos|us)\b|\bvisit
+    (dragos|us)\b|\bbooth\b|\bproduct (launch|release|update|announcement)s?\b|\bplatform (release|update)s?\b|\brelease
+    notes\b|\bwhat.?s new in\b|\bintroducing (the )?dragos\b
+  content_selectors: generic
+  hide_selectors: []
+  date_text_selector: null
+  byline_author: true
+  file_prefix: dragos
   slug_from_id: false
   resolve_redirect_hosts: []
   no_content_is_transient: false
