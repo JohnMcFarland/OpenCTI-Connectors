@@ -1,308 +1,254 @@
-# VirusTotal Enrichment Connector — OpenCTI
+# VirusTotal connector
 
-A data-model-compliant internal enrichment connector for OpenCTI that enriches all observables within a **Case-Rfi (Request for Information)** container against the VirusTotal v3 API. This is a custom fork of the upstream OpenCTI VirusTotal connector, rebuilt to enforce strict graph model conformance, container-level enrichment, and principled intelligence production.
+Enriches the observables inside a Request for Information (RFI) case with data from
+[VirusTotal](https://www.virustotal.com). For each file, IP, domain, hostname or URL in the
+RFI that is new since the last run, it fetches the VirusTotal report and writes an assessment
+note, typed entities from the VirusTotal tags, network context (ASN, country, DNS) and, for
+files, crowdsourced YARA rules. Everything it creates is added back into the RFI.
 
----
+- Source: the VirusTotal API v3 (needs a VirusTotal API key).
+- Connector type: `INTERNAL_ENRICHMENT`, scope `Case-Rfi`. Runs when an analyst triggers it
+  on an RFI (manual by default).
+- Output: Notes, Malware, Vulnerability, Attack Pattern, YARA Indicators, Autonomous System,
+  Country, IPv4 observables and relationships, all marked TLP:GREEN and authored by
+  "VirusTotal".
+- Derived from the OpenCTI community VirusTotal connector, rebuilt around a container-level
+  trigger.
 
-## Overview
+## Expected utility
 
-| Property | Value |
+- **Coverage:** VirusTotal's multi-engine verdicts and metadata for:
+  - files and artifacts (by hash): detection stats, names, size, tags, YARA matches;
+  - IPv4 addresses: detection stats, ASN, owner, registry and country;
+  - domains and hostnames: detection stats and current A records;
+  - URLs: detection stats.
+- **Analyst use:**
+  - triage every observable of an RFI in one action and read the verdicts in one place;
+  - pivot from a file to the malware families, CVEs and ATT&CK techniques VirusTotal tags it
+    with;
+  - pivot from an IP to its hosting network and country, or from a domain to the IPs it
+    resolves to;
+  - reuse the crowdsourced YARA rules that matched a file.
+- **What it is not:** no automatic enrichment of every observable, no score changes on the
+  observables, and no Indicators from detection counts. It records what VirusTotal says, as
+  notes and linked objects.
+
+## Design philosophy
+
+- **Triggered on the case, not per observable.** The analyst runs it on an RFI and it works
+  through the RFI's observables, so one action covers a whole request.
+- **Only what is new.** A state file remembers when each RFI was last enriched. A later run
+  enriches only observables created after that time, so re-running an RFI does not spend API
+  quota on observables already done.
+- **TLP:RED never leaves the platform.** Each observable's TLP is checked before its value is
+  sent to VirusTotal. TLP:RED observables are skipped one by one; they do not stop the run.
+- **Notes, not scores.** The detection score (malicious / (malicious + harmless +
+  undetected) x 100) is written into the assessment note, not onto the observable. Scores
+  stay under the platform's control.
+- **Indicators only for real detection content.** The only Indicators created are YARA
+  rules (`pattern_type: yara`). A detection-count threshold does not turn an observable into
+  an Indicator.
+- **Tags become typed entities, or nothing.** CVE tags become Vulnerabilities, ATT&CK ids
+  (`T1059`, `T1059.003`) become Attack Patterns, and other tags become Malware families.
+  Generic tags (platforms, file types, verdict words, sandbox behavior words) are dropped as
+  entities but still listed in the note.
+- **Every derived object is traceable.** Each is authored by the "VirusTotal" Organization,
+  marked TLP:GREEN, and its relationship carries the VirusTotal permalink.
+- **Everything stays in the case.** Created objects are added to the RFI after the bundle is
+  sent, with retries while the workers catch up.
+- **Free-tier safe by default.** A 15-second pause between observables keeps within the
+  free API's 4 requests per minute.
+
+## What it does
+
+When triggered on an RFI, the connector:
+
+1. Records the start time and reads the RFI's last-run time from the state file. A first run
+   on an RFI processes all its observables.
+2. Lists up to 500 objects of the RFI and keeps the supported observables (File, Artifact,
+   IPv4-Addr, Domain-Name, Hostname, Url) created after the last run.
+3. For each one, in order:
+   - skips it when its TLP is not CLEAR, GREEN, AMBER or AMBER+STRICT (so TLP:RED);
+   - files and artifacts: looks up the best hash (SHA-256, then SHA-1, then MD5). An unknown
+     Artifact can be uploaded first when `VIRUSTOTAL_FILE_UPLOAD_UNSEEN_ARTIFACTS` is on
+     (32 MB limit). Then it creates entities from the tags, YARA Indicators (when
+     `VIRUSTOTAL_FILE_IMPORT_YARA` is on), the assessment note and, when
+     `VIRUSTOTAL_FILE_CREATE_NOTE_FULL_REPORT` is on, a per-engine results note;
+   - IPs: creates the Autonomous System (`belongs-to`) and Country (`located-at`) when
+     `VIRUSTOTAL_IP_ADD_RELATIONSHIPS` is on, and the assessment note;
+   - domains and hostnames: creates an IPv4 observable per A record (`resolves-to`) when
+     `VIRUSTOTAL_DOMAIN_ADD_RELATIONSHIPS` is on, and the assessment note;
+   - URLs: submits an unknown URL first when `VIRUSTOTAL_URL_UPLOAD_UNSEEN` is on, then writes
+     the assessment note;
+   - an observable VirusTotal does not know gets a "VirusTotal - No Record Found" note;
+   - sends the STIX bundle, then adds every new object to the RFI;
+   - waits `VIRUSTOTAL_REQUEST_DELAY_SECONDS` before the next observable.
+4. Writes the start time to the state file for this RFI, even when nothing was new.
+5. Returns a summary: enriched, skipped for TLP and skipped for errors.
+
+## What it creates in OpenCTI
+
+| Object | Details |
 |---|---|
-| **Connector Type** | `INTERNAL_ENRICHMENT` |
-| **Trigger Scope** | `Case-Rfi` |
-| **Supported Observable Types** | `StixFile`, `Artifact`, `IPv4-Addr`, `Domain-Name`, `Hostname`, `Url` |
-| **OpenCTI Version** | 6.9.x |
-| **Trigger** | Manual (analyst-initiated on RFI container) or automatic |
-| **Output Marking** | TLP:GREEN on all derived objects |
+| Note "VirusTotal Enrichment Assessment" | Type `assessment`, on the observable: the observable's own fields, scan date, detection stats table, detection score, all VirusTotal tags and the permalink |
+| Note "VirusTotal Full Engine Report" | Files only, optional: totals and one row per engine (version, method, category, result) |
+| Note "VirusTotal - No Record Found" | Type `assessment`, when VirusTotal has no record |
+| Malware | From non-generic tags, `is_family: true`, linked `related-to` |
+| Vulnerability | From CVE tags, with a `cve` external id, linked `related-to` |
+| Attack Pattern | From ATT&CK id tags, with a `mitre-attack` external reference, linked `related-to` |
+| Indicator | One per matching crowdsourced YARA rule (`pattern_type: yara`, the rule rebuilt from its ruleset; the description holds the rule author, source and ruleset), linked `related-to` from the file |
+| Autonomous System | IPs: number, owner name and registry; IP `belongs-to` AS |
+| Location (Country) | IPs: full country name, alpha-2 code as alias; IP `located-at` Country |
+| IPv4-Addr | Domains and hostnames: one per A record; domain `resolves-to` IP |
+| Identity | Organization "VirusTotal", the author of all of the above |
 
----
+All of these carry TLP:GREEN and the connector's confidence. Relationships carry the
+VirusTotal permalink in their description and external references, and have deterministic
+ids, so the same link is not duplicated. Not created: Reports, Sightings, Indicators from
+detection counts, score changes.
 
-## How It Works
+## Errors and retries
 
-The connector is triggered on **Case-Rfi containers**, not on individual observables. When enrichment is initiated on an RFI:
-
-1. The connector reads the last-run timestamp for that container from a persistent state file
-2. All SCOs in the container added since that timestamp are queried
-3. Each observable is enriched against the VT API with per-observable TLP checking and rate-limiting between calls
-4. All derived objects (entities, relationships, notes, indicators) are scoped back into the RFI container
-5. The state file is updated with the current timestamp
-
-On **first run** against an RFI, all existing observables in the container are processed regardless of when they were added.
-
----
-
-## Key Design Decisions
-
-### Container-Level Trigger
-
-The connector scope is `Case-Rfi`. Enrichment fires on the container, not on individual observables. This allows an analyst to enrich an entire investigation context in a single action rather than enriching each observable individually.
-
-SDOs (Malware, ThreatActor, etc.) in the container are skipped — only SCOs matching the supported types are processed.
-
-### State Tracking Per Container
-
-A JSON state file maps each RFI container ID to the timestamp of its last enrichment run. On subsequent runs, only observables added to the container after that timestamp are enriched. This prevents redundant re-enrichment of already-processed observables.
-
-The state file requires a volume mount to persist across container restarts. See the deployment section.
-
-### TLP Policy
-
-TLP is checked **per observable** within the container run. Observables marked `TLP:RED` are skipped individually — they do not abort processing of the remaining observables. All other standard TLP levels (`TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`) are processed.
-
-All VT-derived objects are created with `TLP:GREEN` marking regardless of the parent observable's marking. VT enrichment output is public-source intelligence — the marking should reflect the source.
-
-### No Threshold-Based Indicators
-
-The upstream connector creates `stix2.Indicator` objects when VT's detection count exceeds a threshold. **This has been removed.** The only Indicators this connector creates are **YARA rules** from VT's crowdsourced YARA analysis, which are genuine STIX Indicators with machine-readable patterns and validated authorship.
-
-### Tag-to-Entity Conversion
-
-VT's `tags` array is classified and converted to typed STIX entities rather than string labels:
-
-| Tag Pattern | Action |
+| Situation | What happens |
 |---|---|
-| `CVE-YYYY-NNNNN` | `stix2.Vulnerability` with NVD external reference |
-| `TNNNN` / `TNNNN.NNN` | `stix2.AttackPattern` with MITRE ATT&CK external reference |
-| Known behavioral / platform / generic | Dropped — content preserved in assessment note |
-| All other strings | `stix2.Malware` (is_family=True) |
+| VirusTotal HTTP 429 or 5xx | Retried by the HTTP client (3 tries with backoff). |
+| An observable fails (API error, unexpected response, upload failure) | Logged as a warning and counted; the run moves to the next observable. |
+| Observable not in VirusTotal | A "No Record Found" note is written. |
+| Upload or URL submission | Polled for the analysis result up to 10 times with growing waits (longer for files). |
+| Artifact over 32 MB, or no file attached | Not uploaded; that observable fails or ends with a message. |
+| Adding an object to the RFI fails because the workers have not stored it yet | Retried up to 5 times (2, 4, 8, 16 seconds); then a warning says to add it by hand. |
+| RFI objects cannot be listed | The run ends with nothing to enrich (and the last-run time still moves forward). |
+| State file unreadable or unwritable | Warning; the run proceeds as a first run, or state is not kept. |
+| TLP:GREEN marking not found at startup | The connector refuses to start. |
+| Connector crashes during a run | The state is not updated, so the next run repeats the same observables. |
 
-Generic tags include VT's behavioral analysis vocabulary (`long-sleeps`, `detect-debug-environment`), platform descriptors (`windows`, `linux`), file format tags (`peexe`, `rar`), and generic malware class nouns (`trojan`, `ransomware`).
+## Settings
 
-### Assessment Notes
+Environment variables override `src/config.yml` (not shipped; see Known limitations).
 
-Every enrichment produces a structured `note_types=["assessment"]` Note linked to the enriched observable. Notes include a full observable summary header (hashes, name, size, MIME type, original author, ingestion date) so each note is self-contained.
-
-When VT has no record of an observable, a **"No Record Found"** assessment note is created instead of failing the job. The absence of a VT record is treated as an analytical finding, not an error.
-
-### Score Handling
-
-`x_opencti_score` is **not written** to observables. VT's detection ratio is surfaced in the assessment note as context only. This preserves analyst-assigned scores.
-
----
-
-## Derived Objects by Type
-
-### StixFile / Artifact
-- Malware entities (named family tags)
-- Vulnerability entities (CVE tags)
-- AttackPattern entities (ATT&CK technique tags)
-- YARA Indicators (crowdsourced YARA matches)
-- Assessment Note
-- Full Engine Report Note (optional)
-
-### IPv4-Addr
-- AutonomousSystem observable (`belongs-to` relationship)
-- Location / Country entity (`located-at` relationship) — full name resolved from alpha-2 via `pycountry`, alpha-2 stored as alias
-- Assessment Note
-
-### Domain-Name / Hostname
-- IPv4-Addr observables from passive DNS A records (`resolves-to` relationships)
-- Assessment Note
-
-### Url
-- Assessment Note
-
----
-
-## State Management
-
-The connector maintains a JSON state file at `VIRUSTOTAL_STATE_PATH` that tracks the last-run timestamp per RFI container:
-
-```json
-{
-  "8b29dbfc-100a-4d42-9a24-c1de0560399a": "2026-03-24T10:20:59.526336",
-  "other-rfi-id": "2026-03-23T14:30:00.000000"
-}
-```
-
-**First run behaviour:** If no entry exists for an RFI, all observables in the container are processed regardless of age.
-
-**Subsequent runs:** Only observables with `created_at` after the stored timestamp are processed.
-
-**State write timing:** The timestamp is written after full iteration completes. If the connector is killed mid-run, the next run reprocesses from the previous timestamp — no observables are skipped.
-
-**Volume mount required:** The state file must be persisted to a host directory via a Docker volume mount. Without this, state is lost on every container restart and all observables are re-enriched on every run.
-
-To reset state for a specific container (force re-enrichment of all observables), delete its entry from the JSON file or delete the file entirely.
-
----
-
-## Configuration
-
-### Required
-
-| Variable | Description |
-|---|---|
-| `OPENCTI_URL` | OpenCTI instance URL |
-| `OPENCTI_TOKEN` | OpenCTI API token for the connector service account |
-| `CONNECTOR_ID` | Unique UUID for this connector instance |
-| `VIRUSTOTAL_TOKEN` | VirusTotal API key |
-
-### Enrichment Behaviour
-
-| Variable | Default | Description |
+| Variable | Default | Meaning |
 |---|---|---|
-| `VIRUSTOTAL_REPLACE_WITH_LOWER_SCORE` | `false` | If true, overwrite a higher existing score with VT's lower value. |
-| `VIRUSTOTAL_REQUEST_DELAY_SECONDS` | `15` | Delay in seconds between VT API calls. 15 = safe for free tier (4 req/min). Set to 1 for premium API keys. |
-| `VIRUSTOTAL_STATE_PATH` | `/opt/connector/state/virustotal_state.json` | Path to the state file. Must match the volume mount. |
-| `VIRUSTOTAL_FILE_CREATE_NOTE_FULL_REPORT` | `true` | Create a supplemental per-engine scan table note for file observables. |
-| `VIRUSTOTAL_FILE_IMPORT_YARA` | `true` | Import crowdsourced YARA rules as STIX Indicators. |
-| `VIRUSTOTAL_FILE_UPLOAD_UNSEEN_ARTIFACTS` | `false` | Upload unknown Artifact entities to VT for analysis. |
-| `VIRUSTOTAL_IP_ADD_RELATIONSHIPS` | `true` | Create ASN and Country relationships for IP observables. |
-| `VIRUSTOTAL_DOMAIN_ADD_RELATIONSHIPS` | `true` | Create passive-DNS IPv4 observables for domain observables. |
-| `VIRUSTOTAL_URL_UPLOAD_UNSEEN` | `false` | Submit unknown URLs to VT for analysis. |
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | - | Platform address and the connector account's token |
+| `CONNECTOR_ID` | - | A UUID, generated once |
+| `CONNECTOR_TYPE` | `INTERNAL_ENRICHMENT` | |
+| `CONNECTOR_NAME` | `VirusTotal` | |
+| `CONNECTOR_SCOPE` | `Case-Rfi` (compose file) | The entity type it is triggered on |
+| `CONNECTOR_AUTO` | `false` | `true` runs it automatically on RFIs |
+| `CONNECTOR_ONLY_CONTEXTUAL` | `false` | Standard OpenCTI enrichment setting |
+| `CONNECTOR_CONFIDENCE_LEVEL` | `50` (compose file) | Confidence on created objects |
+| `CONNECTOR_LOG_LEVEL` | `info` | |
+| `VIRUSTOTAL_TOKEN` | - | VirusTotal API key |
+| `VIRUSTOTAL_REPLACE_WITH_LOWER_SCORE` | `false` | When `false`, the note shows the observable's existing score if it is higher than VirusTotal's |
+| `VIRUSTOTAL_REQUEST_DELAY_SECONDS` | `15` | Seconds between observables; 15 suits the free API, 1 a premium key |
+| `VIRUSTOTAL_STATE_PATH` | `/opt/connector/state/virustotal_state.json` | Per-RFI last-run times; needs a volume |
+| `VIRUSTOTAL_FILE_CREATE_NOTE_FULL_REPORT` | `true` | Add the per-engine note for files |
+| `VIRUSTOTAL_FILE_IMPORT_YARA` | `true` | Import matching crowdsourced YARA rules as Indicators |
+| `VIRUSTOTAL_FILE_UPLOAD_UNSEEN_ARTIFACTS` | `false` | Upload Artifacts VirusTotal has not seen |
+| `VIRUSTOTAL_IP_ADD_RELATIONSHIPS` | `true` | Add ASN and country for IPs |
+| `VIRUSTOTAL_DOMAIN_ADD_RELATIONSHIPS` | `true` | Add A-record IPs for domains |
+| `VIRUSTOTAL_URL_UPLOAD_UNSEEN` | `false` | Submit URLs VirusTotal has not seen |
 
-### Removed Upstream Variables
+## Deploying
 
-The following upstream configuration variables are **not supported** and will be ignored if present:
+1. Get a VirusTotal API key. With a premium key, lower `VIRUSTOTAL_REQUEST_DELAY_SECONDS`.
+2. Create the `./state` folder on the host; `docker-compose.yml` mounts it at
+   `/opt/connector/state` so the last-run times survive restarts.
+3. Replace the `ChangeMe` placeholders in `docker-compose.yml` through an uncommitted override
+   file (`OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID`, `VIRUSTOTAL_TOKEN`).
+4. Build and start: `docker compose up -d --build`.
+5. Open a test RFI with a few observables and run VirusTotal from its enrichment menu.
+6. Leave upload settings off unless sending samples or URLs to a third party is acceptable
+   for the case.
 
-- `VIRUSTOTAL_*_INDICATOR_CREATE_POSITIVES`
-- `VIRUSTOTAL_*_INDICATOR_VALID_MINUTES`
-- `VIRUSTOTAL_*_INDICATOR_DETECT`
-- `VIRUSTOTAL_MAX_TLP` — TLP filtering is now per-observable with a hardcoded permitted set (all except TLP:RED)
+## Expected volume
 
----
+- **Per trigger:** one VirusTotal lookup per new supported observable in the RFI (plus one
+  per YARA ruleset for files, cached within the run), at most 500 RFI objects.
+- **Time:** with the default delay, about 15 seconds per observable; an RFI with 40 new
+  observables takes about 10 minutes.
+- **Writes per observable:** one or two notes, plus one object and one relationship per
+  non-generic tag, YARA match, ASN, country or A record, each also added to the RFI.
+- **Nothing runs** unless an analyst triggers it (with the default `CONNECTOR_AUTO=false`).
 
-## Deployment
+## Analyst checks
 
-### Prerequisites
+### It runs
 
-Create the state directory on the host before starting the connector:
+1. **Registered.** Data > Ingestion > Connectors > VirusTotal.
+   - *Expect:* active, type internal enrichment, scope Case-Rfi.
+2. **Trigger.** Run VirusTotal from a test RFI's enrichment menu.
+   - *Expect:* a completed work ending "RFI '...': N enriched, M skipped (TLP:RED), K skipped
+     (error)."
+3. **Log.** Read the container log.
+   - *Expect:* "First run for RFI" or "Last run for RFI ... Processing new observables only",
+     then one "Enriching" line per observable.
 
-```bash
-mkdir -p ./state
+### The data is right
+
+4. **Assessment note.** Open an enriched file hash with known detections.
+   - *Expect:* a "VirusTotal Enrichment Assessment" note with the stats table, the score and
+     the tags, authored by VirusTotal, TLP:GREEN.
+5. **Typed tags.** For a file VirusTotal tags with a family name or CVE:
+   - *Expect:* a `related-to` link to that Malware or Vulnerability. Generic tags such as
+     `peexe` or `trojan` produce no entity.
+6. **Network context.** For an IP: an Autonomous System (`belongs-to`) and a Country
+   (`located-at`). For a domain: IPv4 observables linked `resolves-to`.
+7. **YARA.** For a file with crowdsourced YARA matches (and import on):
+   - *Expect:* YARA Indicators linked from the file.
+8. **In the case.** Open the RFI's contents.
+   - *Expect:* the notes' targets, the new entities and relationships are listed.
+9. **TLP:RED.** Add a TLP:RED observable and run again.
+   - *Expect:* "skipped (TLP:RED)" counts it, and it has no VirusTotal note.
+
+### Nothing is duplicated
+
+10. **Re-run.** Run the enrichment again on the same RFI with nothing added.
+    - *Expect:* "No new observables to enrich", and no new notes.
+11. **New observable only.** Add one new observable and run again.
+    - *Expect:* only that observable is enriched.
+
+### What failure looks like
+
+| Symptom | Likely cause |
+|---|---|
+| Container exits at start | TLP:GREEN marking missing, or a bad token |
+| Every observable "skipped (error)" with quota messages | API key over its quota; raise the delay |
+| Re-runs enrich everything again | The state file is not on a volume, or not writable |
+| An observable added to the RFI is never enriched | It was created before the RFI's last run (see Known limitations) |
+| Objects created but missing from the RFI | Workers slower than the add-to-RFI retries; add them by hand |
+| Many odd Malware names | A VirusTotal tag word that is not in the generic list |
+
+## Known limitations
+
+- **"New" means created after the last run, not added to the RFI after it.** An older
+  observable added to an RFI that was already enriched is never picked up. Clearing that
+  RFI's entry in the state file forces a full re-run.
+- **Updates to the observable itself appear not to be sent.** Hash, size, name and
+  external-reference updates are made on a STIX copy of the observable that is not put in the
+  bundle, so they likely never reach OpenCTI. Notes and linked objects are sent.
+- Every non-generic tag becomes a Malware family, including descriptive tags missing from
+  the generic list.
+- Only the first 500 objects of an RFI are read.
+- Notes get a new id each run, so a forced re-run writes new notes beside the old ones.
+- An observable without a TLP marking is treated as TLP:CLEAR. Only TLP markings are checked,
+  not PAP or other marking types.
+- The RFI's own bundle is re-sent with every observable's bundle.
+- `src/config.yml.sample` is the upstream sample and does not match this code: its scope,
+  `max_tlp` and indicator-threshold settings are ignored.
+- The tests in `tests/test_builder.py` are from the upstream connector. They call the builder
+  without the RFI and marking arguments it now requires, and a note method that no longer
+  exists, so they fail.
+
+## Tests
+
+```
+cd src
+pip install -r test-requirements.txt
+python -m pytest virustotal/tests
 ```
 
-### Docker Compose (standalone)
+The tests cover:
 
-```yaml
-services:
-  connector-virustotal:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    environment:
-      - OPENCTI_URL=http://opencti:8080
-      - OPENCTI_TOKEN=your_token_here
-      - CONNECTOR_ID=your_uuid_here
-      - CONNECTOR_SCOPE=Case-Rfi
-      - CONNECTOR_AUTO=false
-      - VIRUSTOTAL_TOKEN=your_vt_api_key_here
-      - VIRUSTOTAL_REQUEST_DELAY_SECONDS=1
-      - VIRUSTOTAL_STATE_PATH=/opt/connector/state/virustotal_state.json
-    volumes:
-      - ./state:/opt/connector/state
-    restart: always
-```
-
-### Docker Compose Override (recommended for production)
-
-Add to your `docker-compose.override.yml`:
-
-```yaml
-services:
-  connector-virustotal-custom:
-    build:
-      context: /path/to/connectors/custom/virustotal
-      dockerfile: Dockerfile
-    image: custom/connector-virustotal:${OPENCTI_VERSION}
-    depends_on:
-      opencti:
-        condition: service_healthy
-    environment:
-      OPENCTI_URL: http://opencti:8080
-      OPENCTI_TOKEN: ${VIRUSTOTAL_OPENCTI_TOKEN}
-      CONNECTOR_ID: your_uuid_here
-      CONNECTOR_NAME: VirusTotal
-      CONNECTOR_TYPE: INTERNAL_ENRICHMENT
-      CONNECTOR_SCOPE: Case-Rfi
-      CONNECTOR_AUTO: "false"
-      CONNECTOR_ONLY_CONTEXTUAL: "false"
-      CONNECTOR_LOG_LEVEL: info
-      VIRUSTOTAL_TOKEN: ${VIRUSTOTAL_API_KEY}
-      VIRUSTOTAL_REPLACE_WITH_LOWER_SCORE: "false"
-      VIRUSTOTAL_REQUEST_DELAY_SECONDS: "1"
-      VIRUSTOTAL_STATE_PATH: /opt/connector/state/virustotal_state.json
-      VIRUSTOTAL_FILE_CREATE_NOTE_FULL_REPORT: "true"
-      VIRUSTOTAL_FILE_IMPORT_YARA: "true"
-      VIRUSTOTAL_FILE_UPLOAD_UNSEEN_ARTIFACTS: "false"
-      VIRUSTOTAL_IP_ADD_RELATIONSHIPS: "true"
-      VIRUSTOTAL_DOMAIN_ADD_RELATIONSHIPS: "true"
-      VIRUSTOTAL_URL_UPLOAD_UNSEEN: "false"
-    volumes:
-      - /path/to/state:/opt/connector/state
-    restart: unless-stopped
-```
-
-Add to your `.env`:
-
-```
-VIRUSTOTAL_API_KEY=your_vt_api_key
-VIRUSTOTAL_OPENCTI_TOKEN=your_opencti_token
-```
-
----
-
-## Usage
-
-Enrichment is triggered from the **RFI container** in OpenCTI:
-
-1. Navigate to **Cases → Requests for Information**
-2. Open the RFI you want to enrich
-3. Open the enrichment panel on the RFI container itself
-4. Select **VirusTotal** and trigger enrichment
-
-The connector will process all observables in the container that were added since the last run. On first run, all existing observables are processed.
-
-### Resetting State
-
-To force re-enrichment of all observables in an RFI (e.g. after adding new observables or for a full refresh):
-
-```bash
-# Reset a specific container
-python3 -c "
-import json
-with open('/path/to/state/virustotal_state.json', 'r') as f:
-    state = json.load(f)
-state.pop('your-rfi-container-id', None)
-with open('/path/to/state/virustotal_state.json', 'w') as f:
-    json.dump(state, f, indent=2)
-"
-
-# Reset all state (re-enrich everything on next run)
-rm /path/to/state/virustotal_state.json
-```
-
----
-
-## Dependencies
-
-- `pycti==6.9.13` — OpenCTI Python client (must match platform version)
-- `plyara` — YARA rule parsing for crowdsourced YARA import
-- `pycountry` — ISO 3166-1 alpha-2 to full country name resolution
-
----
-
-## Differences from Upstream
-
-| Behavior | Upstream | This Connector |
-|---|---|---|
-| Trigger scope | Individual observables platform-wide | Case-Rfi containers |
-| Enrichment model | Per-observable job | Container iteration with state tracking |
-| New observable detection | Every observable triggers a job | Only observables added since last run |
-| Indicator creation | Threshold-based for all types | YARA rules only |
-| VT tags | Written as string labels | Converted to Malware / Vulnerability / AttackPattern entities |
-| Not-found handling | Raises error | Creates assessment note |
-| Score writing | Writes `x_opencti_score` to observable | Score in note only |
-| Author identity | Transient bundle object | Graph-registered Organization entity |
-| TLP marking | Not applied to created objects | TLP:GREEN on all emitted objects |
-| Country names | Alpha-2 code stored as name | Full name resolved, alpha-2 stored as alias |
-| Container scoping | None | All derived objects scoped to originating RFI |
-| Note structure | Raw markdown table | Structured assessment note with observable summary header |
-| Rate limiting | None | Configurable delay between API calls |
-
----
-
-## License
-
-This connector is based on the [OpenCTI connectors](https://github.com/OpenCTI-Platform/connectors) repository, which is licensed under the Apache 2.0 License.
+- the builder: start-up, score computation, ASN, DNS and country objects, notes, YARA
+  Indicators and permalink conversion (these are stale and fail; see Known limitations);
+- the client: URL-safe base64 encoding for URL lookups.
