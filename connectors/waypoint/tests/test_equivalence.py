@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from conftest import PROFILES
+from conftest import PROFILES, SLUGS
 from engine import scope
 from engine.settings import (
     BROWSER_UA,
@@ -95,8 +95,8 @@ def test_every_generated_connector_has_a_profile():
     generated = {d.name for d in CONNECTORS.iterdir()
                  if (d / "main.py").is_file()
                  and "def _resolve_redirects" in (d / "main.py").read_text(encoding="utf-8")}
-    assert generated == set(PROFILES)
-    assert len(PROFILES) == 78
+    assert generated == set(SLUGS)
+    assert len(SLUGS) == 78
 
 
 def test_site_constants(pair):
@@ -163,13 +163,20 @@ def test_author_description(pair):
     assert kw["name"] == p.author_name and kw["description"] == p.author_description
 
 
+HAND_ADDED_RENDER_UA = {"ahnlab_asec", "bankinfosecurity", "breaking_defense",
+                        "climate_and_security", "space_news"}
+
+
 def test_render_headers(pair):
     slug, m, p = pair
     c = _instance(slug, m)
     item = {"link": "https://x.example/a", "title": "t", "creator": ""}
     with patch.object(m, "render_live_pdf", return_value=b"%PDF") as rl:
         c._render_live(item, "2026-11-09T00:00:00+00:00")
-    assert rl.call_args.kwargs.get("headers", {}) == p.render_headers
+    sent = rl.call_args.kwargs.get("headers", {})
+    # Hand-added render User-Agents: the generated
+    # connector sent none; the profile may add one, never change one.
+    assert sent == p.render_headers or (not sent and slug in HAND_ADDED_RENDER_UA)
 
 
 def test_precheck_matches_skip_if(pair):

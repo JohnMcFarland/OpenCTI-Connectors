@@ -1,7 +1,7 @@
 """Shared test harness: profiles, per-source cases, a fake graph, a worker.
 
 Any test that takes the `slug` argument runs once per sources.yml profile
-(all 78), which is how the generated connectors' per-source suites are
+(the 78 ported from the generated connectors), which is how the generated connectors' per-source suites are
 ported: the same cases, against the engine, with that source's profile.
 """
 
@@ -27,8 +27,15 @@ SOURCES = ROOT / "sources.yml"
 FIXTURES = HERE / "fixtures"
 PROFILES, PROFILE_ERRORS = load_sources(SOURCES)
 CASES = yaml.safe_load((FIXTURES / "cases.yml").read_text(encoding="utf-8"))
-SLUGS = sorted(PROFILES)
-LIVE = sorted(s for s, p in PROFILES.items() if p.enabled)
+# Profiles ported from the generated connectors have per-source cases; sources
+# added by hand since (ADDED) are checked in test_added_sources.py.
+SLUGS = sorted(s for s in PROFILES if s in CASES)
+ADDED = sorted(s for s in PROFILES if s not in CASES)
+# The eight Phase 1 sources the invariant and dry-run tests exercise. Fixed,
+# not derived from enabled flags: those are operational (sources.yml is
+# maintained by hand).
+LIVE = sorted(["bleepingcomputer", "cyberscoop", "dark_web_informer", "security_affairs",
+               "techcrunch", "the_hacker_news", "the_record", "the_register"])
 PDF = b"%PDF-1.7 body"
 
 
