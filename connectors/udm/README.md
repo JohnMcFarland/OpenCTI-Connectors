@@ -1,191 +1,349 @@
 # UDM connector
 
-OpenCTI `EXTERNAL_IMPORT` connector for a **UniFi Dream Machine Pro**. It imports the
-gateway's **blocked traffic flows** and the **Security** entries of its system log (IPS
-threats) as first-hand internal telemetry: daily Incident Response containers holding
-Sightings of external addresses on the System they involved. **No Incident objects**
-are created: one per event was ~900 a day (~330k a year) on a live UDM, too noisy.
+Imports first-hand network telemetry from a UniFi Dream Machine Pro (UDM) gateway into
+OpenCTI: blocked traffic flows, security log events, external admin logins and device
+firmware. Each event that involves an external address becomes a Sighting of that address on
+the internal System it touched, collected in one Incident Response container per stream and
+UTC day.
 
-This rebuild (v1.0.0) replaces connector-udm v0.4.2, which lived in the old top-level
-`UDM/` folder (last copy at commit `4a54951`). v0.4.2 ran a search before every write,
-added objects to containers one call at a time, re-read the whole flow history every
-run, and re-imported (and re-counted) an 8-hour overlap, all of which loaded
-Elasticsearch heavily and produced duplicate entities.
+- Source: the UDM's local UniFi Network API (`/proxy/network/...`), with a local API key.
+- Connector type: `EXTERNAL_IMPORT`. Runs every hour by default (`CONNECTOR_DURATION_PERIOD`,
+  ISO 8601).
+- Output: Incident Response containers (`case-incident`), Sightings, IPv4/IPv6 and
+  Network-Traffic observables, Systems, Software (firmware), and relationships to existing
+  Countries and Vulnerabilities.
 
-## What changed vs v0.4.2
+## Expected utility
 
-| v0.4.2 | v1.0.0 |
+- **Coverage:** what the gateway itself saw on your network:
+  - blocked flows: firewall policy, IPS signature, region and other blocks;
+  - security log entries the gateway detected (by default only those it did not already
+    block as a flow);
+  - logins to UniFi Network from an external address;
+  - the firmware version of each UniFi device.
+- **Analyst use:**
+  - check whether an address from a report or a feed has touched your network, and which
+    host it touched;
+  - see which external addresses hit which internal Systems, on which ports, and when;
+  - spot traffic to a forwarded port (exposed service) and external admin logins;
+  - tie a signature's CVE to the existing Vulnerability in OpenCTI;
+  - keep a firmware inventory of the network devices.
+- **What it is not:**
+  - no Incidents and no Indicators;
+  - no internal addresses as observables;
+  - no proof that a signature's CVE affected the target: the CVE is what the rule detects.
+
+## Design philosophy
+
+- **Internal source, internal model.** The UDM reports what was seen on your own network, so
+  every event is a Sighting inside an Incident Response container, not a Report of external
+  reporting.
+- **Sightings, not Incidents.** One Incident per event was far too noisy (hundreds a day on a
+  small network). Each event instead becomes a Sighting of the external address on the System
+  it involved, and the Sighting text carries the event's details. An event with no external
+  address (internal-to-internal or internal-to-gateway blocks, honeypot hits) has nothing to
+  sight and is not imported.
+- **Never your own addresses as observables.** Only globally routable addresses that are not
+  the gateway's WAN address become IP observables. Private, CGNAT, loopback, link-local and
+  multicast space, any `UDM_INTERNAL_SUBNETS`, and every WAN address ever seen stay out of the
+  graph. Otherwise OpenCTI could promote them to Indicators and block your own hosts.
+- **Fail closed on the WAN address.** If no WAN address is known (from the gateway in
+  `stat/device`, plus `UDM_WAN_IPS`), the run is skipped. Only gateway devices are read,
+  because switches and access points report their own LAN address as an uplink. Every WAN
+  address seen is remembered (up to 50), so an ISP address change does not turn the old one
+  into an observable.
+- **Fail closed on the marking.** Internal telemetry is `TLP:AMBER+STRICT` by default. If the
+  marking cannot be resolved, the connector refuses to start: unmarked internal telemetry is
+  worse than none.
+- **Stable Systems.** OpenCTI dedups Systems by name, so names must not drift. A host's name
+  is chosen once per MAC (the UniFi alias, else the hostname) and pinned in connector state;
+  later renames do not create a second System. Two devices with the same name are kept apart
+  by adding the MAC. UniFi devices are Systems under their UniFi name, and the gateway is
+  `UDM_GATEWAY_NAME`.
+- **Deterministic ids, bundles, no searches.** Every id is derived from stable fields (the
+  UniFi record id for a Sighting; the pair of ends for a relationship), not from counts or
+  last-seen times. A record read again with later activity updates the same objects. Objects
+  go out as STIX bundles, with no per-object OpenCTI search before writing.
+- **Look up, never create, reference data.** Countries (by ISO alias, then English name) and
+  Vulnerabilities (by CVE name) must already exist in OpenCTI. They are looked up and cached;
+  when missing, the edge is simply skipped.
+- **A saved cursor per stream.** Each stream reads from its last imported event time minus an
+  overlap (`UDM_OVERLAP_MINUTES`, 30), or `UDM_INITIAL_LOOKBACK_DAYS` on its first run. Records
+  already imported unchanged are skipped. The cursor is saved after every bundle, so a run
+  that fails part-way resumes where it stopped.
+- **Errors fail loudly.** Every API error raises. A failed page fails its stream (the cursor
+  stays put) rather than being read as "no more data". A failing stream does not stop the
+  others. When `UDM_MAX_PAGES` cuts a read short, the newest records are imported and the
+  work is marked in error, naming the time range that was not read.
+- **Allowed relationship verbs only.** The only specific verb used is IPv4 `located-at`
+  Country, the one edge here that the data model lists. Every other edge is `related-to` with
+  a description saying what it means.
+- **Single-port Network-Traffic.** A Network-Traffic object carries only the destination port,
+  with the same id scheme as other connectors, so a port dedups across sources. The protocol
+  is text on the IP-to-port edge, not an object.
+
+## What it does
+
+At start the connector checks the UDM (host, key, site and TLS) and resolves the marking; a
+failure stops it. Then, on every scheduled run, it:
+
+1. Reads the network context: the UniFi devices and the gateway's WAN addresses, the
+   port-forward rules (if enabled), and every client the controller remembers (offline ones
+   included), merged with the live client list.
+2. Reads each enabled stream from its cursor minus the overlap:
+   - **flows:** `POST /v2/api/site/{site}/traffic-flows` with `action=blocked`, page by page.
+     The endpoint has no usable time filter, so paging stops at the first page wholly older
+     than the window, as long as pages come back newest-first (otherwise it reads to the
+     end);
+   - **security:** `POST /v2/api/site/{site}/system-log/all` with the `SECURITY` category,
+     time-bounded server-side. With `UDM_SECURITY_SKIP_BLOCKED=true`, blocked threats are
+     dropped, because each one already arrives as a signature flow with more detail;
+   - **admin:** the same log with the `AUDIT` category, `ADMIN_ACCESS` entries only.
+3. Keeps the newest copy of each record, drops records dated more than an hour in the future
+   (bad clock), and drops records already imported unchanged.
+4. For each event with an external address:
+   - names the internal System (or the gateway, for traffic to the WAN address or with no
+     internal side);
+   - adds the external IP, the destination port, the Sighting, and the edges listed below;
+   - when the destination matches an enabled port-forward rule, links the port to the
+     forward's target System and notes the forward in the Sighting text.
+5. Sends the events, oldest first, in bundles of `UDM_EVENTS_PER_BUNDLE`, split by UTC day.
+   Each bundle carries that day's container; OpenCTI merges the containers' contents. The
+   cursor and the pinned System names are saved after each bundle.
+6. Sends the firmware of every UniFi device whose version changed since it was last sent
+   (all devices on the first run).
+7. Closes the work; it is in error if any stream or the inventory failed.
+
+## What it creates in OpenCTI
+
+Per UTC day and stream, one Incident Response container:
+
+| Stream | Container name |
 |---|---|
-| ~20 OpenCTI searches + ~20 API writes per flow | Zero per-object searches. Deterministic STIX ids, sent as bundles (`send_stix2_bundle`) |
-| Full page scan of every blocked flow, every run | Saved cursor; paging stops at the first page older than the window |
-| 8 h re-import each run, Sighting `count` re-added | 30 min overlap, already-imported records skipped. A record re-read with newer activity updates the same objects |
-| "First run" guessed from container names | Real connector state (`get_state`/`set_state`), saved after every bundle |
-| Systems keyed on whatever hostname was visible, so offline or renamed hosts got duplicates | System name pinned per MAC in state; offline clients come from `rest/user` |
-| Page fetch errors swallowed (data silently cut short) | Every API error fails the stream; cursor kept, resumed next run |
-| `UDM_TLS_VERIFY=false` parsed as a truthy string; `interval: 86400` vs ISO duration | pydantic-parsed booleans; ISO 8601 `CONNECTOR_DURATION_PERIOD` |
-| Internal / WAN IPs as IPv4 observables (candidate Indicators for your own hosts) | Only globally routable, non-WAN addresses become observables. Internal hosts are Systems |
-| Countries and Software created on demand; OUI vendor Organizations; MAC observables | Countries and CVEs looked up, never created. Vendor and MAC go in the System description |
-| One Incident SDO per flow | No Incidents; the event's details live on its Sighting |
+| flows | `UDM Blocked Flows - YYYY-MM-DD` |
+| security | `UDM Security Events - YYYY-MM-DD` |
+| admin | `UDM Admin Access - YYYY-MM-DD` |
+| inventory | `UDM Inventory - YYYY-MM-DD` |
 
-## Graph shape
+The separator in the real names is a long dash character, not a hyphen; search on the prefix
+or the date.
 
-Per UTC day and stream, one **Incident Response** (`case-incident`):
-`UDM Blocked Flows`, `UDM Security Events`, `UDM Admin Access` and `UDM Inventory`,
-each suffixed `— YYYY-MM-DD`.
-
-Per UDM event **that has an external address** (events without one, such as
-internal-to-internal or internal-to-gateway blocks and honeypot hits, are not imported):
-
-| Object | Notes |
+| Object | Details |
 |---|---|
-| Sighting | External IP sighted on the System, with UniFi's count and times. Its description is the full event: policy, type, severity, signature, IPS rule set (flagging the reputation lists `ciarmy`, `dshield` and `compromised`), service (SSH, HTTPS, ...), zone/network of each side, CVE, bytes, the port-forward it hit if any, and the UniFi record id. OpenCTI merges Sightings with the same IP and System whose dates fall inside its sighting dedup window (default +/-30 days), so in practice there is one Sighting per IP -> System pair: `first_seen`..`last_seen` spans every event, `count` is not an event total, and the description reflects the latest event merged. The day containers record which days the pair was active |
-| IPv4/IPv6-Addr | The external side only. No description, no labels |
-| Network-Traffic | The destination port, single `dst_port` only (house rule) |
-| System | Internal host (name pinned per MAC), a UniFi device under its UniFi name, or the gateway `UDM-WAN` (traffic to the WAN address; the UDM's own MAC) |
+| Sighting | The external IP sighted on the System. First and last seen and the count come from UniFi. The description is the full event: policy, type, severity, signature, IPS rule set (flagging the CINS Army, DShield and compromised-host reputation lists), service, zone and network of each side, CVE, traffic bytes, the port forward it hit, and the UniFi record id. |
+| IPv4-Addr / IPv6-Addr | The external side only. No description, no labels. |
+| Network-Traffic | The destination port only (`dst_port`). |
+| System | An internal host (name pinned per MAC), a UniFi device under its UniFi name, or the gateway (`UDM_GATEWAY_NAME`, default `UDM-WAN`). The description holds the MAC and vendor, or the device model. |
+| Software | `UniFi <model> firmware`, with the version and vendor Ubiquiti (inventory only). |
+| Organization | `UDM_ORGANIZATION_NAME`, the owner of the Systems; and `UDM_AUTHOR_NAME` (default "UDM Alert") as the author of everything. |
 
-| Edge | Verb | Basis |
+| Edge | Verb |
+|---|---|
+| IPv4 -> Country | `located-at` |
+| IPv6 -> Country | `related-to` |
+| IP -> Network-Traffic (port) | `related-to`; the protocol is in the description |
+| IP -> System | `related-to` |
+| IP -> existing Vulnerability (signature CVE) | `related-to`; the description says the CVE is signature metadata |
+| Network-Traffic -> System | `related-to` |
+| Network-Traffic -> port-forward target System | `related-to`, "exposed to the internet by UniFi port forward ..." |
+| System -> Organization | `related-to` |
+| Software -> device System | `related-to` (inventory only) |
+
+All objects carry the configured marking (`TLP:AMBER+STRICT` by default). Sightings and
+relationships carry the configured confidence (85). Relationships are undated: one per pair,
+however many events repeat it.
+
+Not created: Incidents, Indicators, labels, MAC observables, vendor Organizations, Countries
+or Vulnerabilities.
+
+## Errors and retries
+
+| Situation | What happens |
+|---|---|
+| UDM unreachable, bad key, bad site or TLS at start | The connector exits with the error. |
+| Marking cannot be resolved at start | The connector refuses to start. |
+| Network context (clients) cannot be read, or no WAN address is known | The run is skipped and its work closed in error. Nothing is imported. |
+| Device or port-forward lookup fails | Logged. Without devices the WAN fallback (`UDM_WAN_IPS`) and history are used; without forwards only the port-forward note is lost. |
+| A stream's API call fails (HTTP error, bad JSON, wrong shape) | That stream stops; its cursor keeps the last bundle sent. The other streams still run. The work is closed in error. |
+| `UDM_MAX_PAGES` reached | The records read are imported, then the stream is failed with the time range that was not read. |
+| Pages not newest-first | Paging reads to the end (or the page cap) instead of stopping early. |
+| Records dated more than an hour ahead | Skipped with a warning, so the cursor cannot jump into the future. |
+| Inventory fails | Logged; firmware state is not updated, so it is retried next run. |
+| OpenCTI rejects part of a bundle | Shows as errors on the work item. |
+
+## Settings
+
+Environment variables override `config.yml` (see `config.yml.sample`; `config.yml` is never
+committed).
+
+| Variable | Default | Meaning |
 |---|---|---|
-| IPv4 → Country | `located-at` | listed in `Data_Model_Acceptable_Relationships.csv` |
-| IPv6 → Country | `related-to` | not listed (escape hatch, with description) |
-| IP → Port (Network-Traffic) | `related-to` | escape hatch; the protocol (TCP/UDP) is text in this edge's description, never an object. A Sighting can't target a port (STIX `where_sighted_refs` must be an identity or location) |
-| Port → System | `related-to` | escape hatch |
-| IP → existing Vulnerability (signature CVE) | `related-to` | escape hatch; looked up by name, never created. The CVE is signature metadata (what the rule detects), not proof the target was vulnerable |
-| IP → System | `related-to` | observable → Identity floor |
-| Port → port-forward target System | `related-to` | escape hatch; "exposed to the internet by port forward 'X'", added when traffic hits a forwarded port |
-| System → Organization (`UDM_ORGANIZATION_NAME`) | `related-to` | escape hatch |
-| Software (firmware) → device System | `related-to` | escape hatch; inventory only |
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | required | Platform address and the connector account's token |
+| `CONNECTOR_ID` | required | A UUID, generated once |
+| `CONNECTOR_NAME` | `UDM` | |
+| `CONNECTOR_SCOPE` | `incident` | |
+| `CONNECTOR_DURATION_PERIOD` | `PT1H` | Time between runs (ISO 8601 duration, not seconds) |
+| `CONNECTOR_LOG_LEVEL` | `info` | |
+| `UDM_HOST` | required | The gateway's address |
+| `UDM_API_KEY` | required | Local API key (UniFi OS > Settings > Control Plane > Integrations) |
+| `UDM_SITE` | `default` | UniFi site |
+| `UDM_VERIFY_SSL` | `false` | The UDM ships a self-signed certificate |
+| `UDM_CA_BUNDLE` | empty | Path to a CA bundle; when set it is used instead of `UDM_VERIFY_SSL` |
+| `UDM_REQUEST_TIMEOUT` | `30` | Seconds per API call |
+| `UDM_FLOWS_ENABLED` | `true` | Blocked flows stream |
+| `UDM_SECURITY_ENABLED` | `true` | Security log stream |
+| `UDM_SECURITY_SKIP_BLOCKED` | `true` | Drop blocked threats from the security log (they arrive as flows) |
+| `UDM_ADMIN_ENABLED` | `true` | External admin logins |
+| `UDM_INVENTORY_ENABLED` | `true` | Device firmware, sent on change |
+| `UDM_PORT_FORWARDS_ENABLED` | `true` | Match events against port-forward rules |
+| `UDM_INITIAL_LOOKBACK_DAYS` | `30` | First run of each stream only |
+| `UDM_OVERLAP_MINUTES` | `30` | Re-read window for late or extended records |
+| `UDM_PAGE_SIZE` | `500` | Records per page (1-500), all streams |
+| `UDM_MAX_PAGES` | `200` | Page cap per stream read |
+| `UDM_WAN_IPS` | empty | Fallback WAN addresses, comma-separated |
+| `UDM_INTERNAL_SUBNETS` | empty | Extra internal ranges (CIDR, comma-separated) on top of all non-global space |
+| `UDM_ORGANIZATION_NAME` | required | Owner of the Systems (your organization) |
+| `UDM_AUTHOR_NAME` | `UDM Alert` | Author Organization |
+| `UDM_GATEWAY_NAME` | `UDM-WAN` | System name of the gateway |
+| `UDM_EVENTS_PER_BUNDLE` | `200` | Events per bundle and per cursor save (1-2000) |
+| `UDM_TLP` | `TLP:AMBER+STRICT` | Marking on every object |
+| `UDM_CONFIDENCE` | `85` | Confidence of Sightings and relationships (0-100) |
+| `UDM_DRY_RUN` | `false` | Build and count bundles, send nothing, save no state |
 
-Relationships are structural and undated: one per pair, however many events repeat it.
+Booleans are parsed strictly (`false` really means false). An invalid CIDR in
+`UDM_INTERNAL_SUBNETS` or an invalid address in `UDM_WAN_IPS` stops the connector at start.
 
-No Indicators, no Labels. Marking `TLP:AMBER+STRICT` by default, resolved once at
-start-up; the connector refuses to start if the marking is missing.
+## Deploying
 
-## Streams
+1. In UniFi OS, create a local API key (Settings > Control Plane > Integrations). A read-only
+   key is enough; the connector only reads.
+2. Set the variables in `.env` or the environment (never committed): at least
+   `OPENCTI_TOKEN`, `UDM_CONNECTOR_ID` (passed as `CONNECTOR_ID`), `UDM_HOST`, `UDM_API_KEY`,
+   `UDM_ORGANIZATION_NAME`, and `UDM_WAN_IPS` if the gateway may not report its WAN address.
+   `docker-compose.yml` points `OPENCTI_URL` at `http://opencti:8080`; change it if your
+   platform is elsewhere.
+3. Make sure the `TLP:AMBER+STRICT` marking (or your `UDM_TLP`) exists in OpenCTI. For the
+   Country edges, load a location dataset whose Countries carry ISO codes as aliases.
+4. For a first look, set `UDM_DRY_RUN=true`: the log shows each bundle's object counts and
+   containers, nothing is sent and no state is saved.
+5. Start it: `docker compose up -d --build connector-udm`.
 
-**Blocked flows**: `POST /proxy/network/v2/api/site/{site}/traffic-flows` with
-`action=[blocked]`. Includes firewall, IPS-signature and other blocks.
+## Expected volume
 
-**Security events**: `POST /proxy/network/v2/api/site/{site}/system-log/all` with
-`categories: ["SECURITY"]` (time-bounded and filtered server-side). The legacy
-`stat/ips/event` endpoint returns 404 on current Network versions. Entries include
-`THREAT_BLOCKED*` (IPS) and `HONEYPOT_HIT_DETECTED*`. `*_IP` parameters carry an
-address; `*_CLIENT` / `CLIENT` parameters carry the client's MAC and display name.
+- **Per run:** at most `UDM_PAGE_SIZE` x `UDM_MAX_PAGES` records per stream (100,000 by
+  default), sent in bundles of 200 events.
+- **First run:** each stream reads back `UDM_INITIAL_LOOKBACK_DAYS` (30). The gateway keeps
+  only a short flow history (about two days on the device this was tested against), so the
+  first flows run imports what the UDM still holds. Run at least daily so no flows age out
+  between runs; the hourly default is well inside that.
+- **Growth:** OpenCTI merges Sightings with the same IP and System whose dates fall inside its
+  sighting dedup window (default +/-30 days). In practice there is one Sighting per IP ->
+  System pair, so Sightings grow with distinct pairs, not with events.
+- **Inventory:** one Software object per device, re-sent only when the firmware changes.
 
-By default **blocked threats are skipped** (`UDM_SECURITY_SKIP_BLOCKED=true`): each one
-is already a `SIGNATURE` traffic-flow carrying more detail (signature, CVE, ports) than
-the log entry. What remains is anything the gateway detected without blocking that has
-an external address, e.g. threats when the IPS runs in detect-only mode. On a UDM in
-prevention mode this stream imports little or nothing (honeypot hits have no external
-address and are dropped).
+## Analyst checks
 
-**Admin access**: the same system log with `categories: ["AUDIT"]`, `ADMIN_ACCESS`
-entries only (admin account, source IP, platform). A login from an **external** address
-becomes a Sighting of that IP on `UDM-WAN`, in `UDM Admin Access — day`; logins from
-inside the network are dropped. Note that a legitimate remote login (you, from a phone)
-also becomes an observable of that IP. Live UDM: 148 logins in 30 days, 1 external.
+### It runs
 
-**Port forwards** (`rest/portforward`, read each run): enabled rules are matched against
-each event's destination (the WAN port, or the internal target after translation). A
-hit adds the forward to the Sighting text and links the port to the target System.
+1. **Registered.** Data > Ingestion > Connectors > UDM.
+   - *Expect:* active, with "last seen" within the run period.
+2. **Runs complete.** Open the connector's works.
+   - *Expect:* one "UDM run @ <time>" work per hour, "UDM run complete", not in error.
+   - "failed: flows" (or security, admin, inventory) names the stream that failed.
+3. **Log.** Read the container log.
+   - *Expect:* "traffic-flows read" with pages, the stop reason and records; "Stream
+     complete" per stream.
+   - *Problems:* "UDM_MAX_PAGES reached", "no WAN address", "Skipped records dated in the
+     future".
 
-**Inventory** (`stat/device`): each UniFi device's firmware as a Software observable
-(`UniFi <model> firmware`, version, vendor Ubiquiti) related to the device's System, in
-`UDM Inventory — day`. Sent on the first run and then only when a version changes
-(tracked in state), so it costs nothing on a normal run.
+### The data is right
 
-Each stream has its own cursor. A failing stream (or inventory) is logged, marks the
-work in error, and does not stop the others.
+4. **Today's container.** Search Cases > Incident Responses for `UDM Blocked Flows` and today's
+   date.
+   - *Expect:* exactly one container for today, marked `TLP:AMBER+STRICT`, holding Sightings,
+     IPs, ports and Systems.
+5. **Spot-check a block.** Pick a recent blocked flow in the UniFi Traffic view with an
+   external address. Search that address in OpenCTI.
+   - *Expect:* an IP observable with a Sighting on the right System (or the gateway), and a
+     link to the destination port.
+   - The Sighting description should show the same policy, ports and UniFi record id.
+6. **No internal addresses.** Search a private address of your network, and your WAN address.
+   - *Expect:* no IP observable for either.
+7. **Stable Systems.** Rename a client in UniFi, then wait for a run that sees it.
+   - *Expect:* still one System for that host, under its first name.
+8. **Port forwards.** Find traffic to a forwarded port.
+   - *Expect:* the port is linked to the forward's target System, and the Sighting text names
+     the forward.
+9. **Inventory.** Search Systems for a switch or access point.
+   - *Expect:* a related Software `UniFi <model> firmware` with the current version.
 
-## Configuration
+### Nothing is duplicated
 
-Env vars (or `config.yml`, see `config.yml.sample`; env wins).
+10. **Overlap.** Compare two consecutive runs' logs.
+    - *Expect:* the second run sends only records newer than the first, even though it
+      re-reads 30 minutes of overlap.
+11. **Same address, one object.** Search an external address that hit the network on several
+    days.
+    - *Expect:* one IP observable, one Sighting per System it touched, and one container per
+      day it was active.
+12. **Dry run.** Set `UDM_DRY_RUN=true` and restart.
+    - *Expect:* "DRY RUN: bundle not sent" lines, and nothing new in OpenCTI. Turn it off
+      again; the next live run reads the same window, because no state was saved.
 
-| Variable | Default | |
-|---|---|---|
-| `OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID` | required | |
-| `CONNECTOR_DURATION_PERIOD` | `PT1H` | ISO 8601 |
-| `UDM_HOST`, `UDM_API_KEY` | required | API key from UniFi OS → Settings → Control Plane → Integrations |
-| `UDM_SITE` | `default` | |
-| `UDM_VERIFY_SSL` / `UDM_CA_BUNDLE` | `false` / empty | the UDM ships a self-signed cert |
-| `UDM_FLOWS_ENABLED`, `UDM_SECURITY_ENABLED` | `true` | |
-| `UDM_SECURITY_SKIP_BLOCKED` | `true` | see above |
-| `UDM_ADMIN_ENABLED` | `true` | external admin logins |
-| `UDM_INVENTORY_ENABLED` | `true` | device firmware, on change |
-| `UDM_PORT_FORWARDS_ENABLED` | `true` | port-forward matching |
-| `UDM_INITIAL_LOOKBACK_DAYS` | `30` | first run only |
-| `UDM_OVERLAP_MINUTES` | `30` | re-read window for late or extended records |
-| `UDM_PAGE_SIZE` / `UDM_MAX_PAGES` | `500` / `200` | paging (all streams) and its safety cap |
-| `UDM_WAN_IPS` | empty | fallback if the gateway in `stat/device` reports none |
-| `UDM_INTERNAL_SUBNETS` | empty | extra internal ranges; all non-global space is internal already |
-| `UDM_ORGANIZATION_NAME` | required | owner of the Systems |
-| `UDM_AUTHOR_NAME` / `UDM_GATEWAY_NAME` | `UDM Alert` / `UDM-WAN` | kept from v0.4.2 |
-| `UDM_EVENTS_PER_BUNDLE` | `200` | events per bundle (and per cursor save) |
-| `UDM_TLP` / `UDM_CONFIDENCE` | `TLP:AMBER+STRICT` / `85` | |
-| `UDM_DRY_RUN` | `false` | build and count bundles, send nothing, save no state |
+### What failure looks like
 
-**WAN fail-closed:** if no WAN address is known (the gateway's `wan1`/`wan2` in
-`stat/device`, plus `UDM_WAN_IPS`), the run is skipped. Only gateway devices are read:
-switches and APs report their own LAN address as `uplink.ip`. Otherwise inbound flows would import your own public IP as an external
-observable. Every WAN address ever seen is remembered, so an ISP address change does
-not turn the old one into an observable.
+| Symptom | Likely cause |
+|---|---|
+| Connector exits at start | Wrong host, key, site or TLS setting; marking missing; invalid `UDM_WAN_IPS` or `UDM_INTERNAL_SUBNETS` |
+| Every work in error, "no WAN address" | The gateway does not report its WAN address and `UDM_WAN_IPS` is empty |
+| Works in error with "UDM_MAX_PAGES reached" | Too much history for the cap; raise `UDM_MAX_PAGES` or shorten `UDM_INITIAL_LOOKBACK_DAYS` |
+| Security container empty or missing | Normal when the IPS runs in prevention mode: blocked threats come through the flows stream |
+| IPs without Country edges | No location dataset loaded, or its Countries lack ISO aliases |
+| Your WAN address appears as an observable | It was never seen in `stat/device` or `UDM_WAN_IPS`; add it |
 
-## Run
+## Known limitations
 
-```bash
-docker compose up -d --build connector-udm
+- Events with no external address are not imported at all. On a typical network that is a
+  large share of blocked flows (internal-to-internal and internal-to-gateway), plus every
+  honeypot hit.
+- Because OpenCTI merges Sightings per IP -> System pair, a Sighting's `count` is not an
+  event total, and its description shows the latest event merged. The day containers record
+  which days a pair was active.
+- A legitimate remote admin login (yours, from a phone) also becomes an observable of that
+  address.
+- A client with no UniFi alias or hostname when first seen is pinned as `Client <mac>` and
+  keeps that name.
+- At most 5,000 pinned names and 50 WAN addresses are kept in state; the oldest go first.
+- The gateway's flow history is short. If the connector is down for longer than that, the
+  missed flows are gone.
+- Several UniFi fields (signature CVE and class on some firmware) can be empty, in which case
+  the CVE edge never fires.
+- Container names contain a non-ASCII dash, which makes exact-name search awkward.
+
+## Tests
+
+```
+python -m pytest -q      # offline; no UDM or OpenCTI needed (pycti and stix2 must be installed)
 ```
 
-Tests (no UDM or OpenCTI needed):
+The tests cover:
 
-```bash
-python -m pytest -q
-```
-
-They include a 48-run simulation against a fake UDM with a moving clock (new,
-late and extended records, failures mid-run), and checks through pycti's own bundle
-splitter.
-
-## Verified against a live UDM Pro (2026-11-18, read-only)
-
-Probed with a read-only API key and dry-run (OpenCTI faked, nothing sent):
-
-- traffic-flows pages are **0-based** (v0.4.2 started at page 1 and skipped the
-  newest 500 flows) and **newest-first by `time`**. Records have no `flow_start_time`.
-- The UDM keeps only **~2 days** of flows (1,761 blocked, ~900/day), so a run at least
-  daily is needed; the hourly default is fine.
-- `stat/ips/event` → 404; `system-log/all` + `categories` filter works (2,035 SECURITY
-  entries in 30 days: 2,034 `THREAT_BLOCKED*`, 1 honeypot hit).
-- `stat/device` reported 5 "WAN" addresses, 4 of them switch uplinks (fixed: gateway only).
-- Dry run (with the earlier per-event Incident model): 1,762 Incidents, 219 external
-  IPv4 observables (none private, none WAN), 683 Sightings, 14 Systems, ~7.7k objects
-  for two days; the second run sent nothing. Only 683 of the 1,762 events had an
-  external address, and those are the ones the Sightings-only model now imports.
-- Fields that look useful but are **empty or opaque on this UDM**, so not used:
-  `destination.domains` (14 of 1,766 flows, mostly IPs), `client_fingerprint` (numeric
-  IDs only), `ips.relevant_cve` / `description` / `signature_class` (empty on all 1,276
-  signature flows: the CVE edge never fires here), `application` (numeric IDs). No VPN
-  server is configured, so there are no VPN logins to read.
-
-## Still to verify against OpenCTI
-
-1. **Day containers accumulate.** Each bundle re-sends the day's container with only
-   its own members; OpenCTI should merge them, so the container lists every Sighting.
-2. **Sighting merge (verified 2026-11-24).** OpenCTI merges Sightings per IP -> System
-   within its sighting dedup window: the first live day produced 121 Sightings from
-   ~600 events, one of them absorbing 321 records. `count` is not reliable as an event
-   total. Accepted as the model.
-3. **Country lookups.** Countries are matched by ISO alias, then by English name. If
-   your OpenCTI has no location dataset loaded, the edges are simply skipped.
-
-## Known limits
-
-- Events with no external address are not imported: on the live UDM that was ~60% of
-  blocked flows (internal-to-internal and internal-to-gateway) plus honeypot hits.
-- Sightings scale with distinct IP -> System pairs, not events: 121 on the first live day.
-- `UDM_MAX_PAGES` caps a read (default 100k flows). When it is hit, the newest flows
-  are imported and the work is marked in error, naming the time range that was not
-  read. Raise the cap or shorten the lookback.
-- Records dated more than an hour ahead of the connector's clock are skipped with a
-  warning, so a bad timestamp cannot push the cursor into the future.
-- A client with no UniFi alias or hostname the first time it appears is pinned as
-  `Client <mac>`, and keeps that name.
+- parsing flows, security entries and admin logins, including nulls, missing ids or times,
+  seconds versus milliseconds, and signature CVEs;
+- the stream cursor: skipping unchanged records, re-importing extended ones, pruning, never
+  moving backwards;
+- address classification and System naming: pinned per MAC, alias over hostname, two devices
+  with the same name, a hostname without a MAC, UniFi devices and the gateway's own MAC;
+- port-forward rules and matching, on the WAN side and after translation;
+- the STIX shape: inbound and outbound flows, events without an external address, honeypot
+  hits, security threats, admin logins, the CVE edge, stable ids when a record is extended,
+  two events in the same second, the edge allow-list, the inventory bundle, and clean
+  splitting by pycti's bundle splitter;
+- the API client: the API key header and TLS setting, early stop on old pages, unordered
+  pages, the page cap, errors that raise, legacy error codes, the security log paging, the
+  client merge, gateway-only WAN addresses, and strict boolean parsing;
+- the run loop: a long simulation against a fake UDM with a moving clock (new, late and
+  extended records), a failed send that resumes from the cursor, failing closed without a WAN
+  address, old WAN addresses kept out, a failing stream that does not stop the others, future
+  records, the page cap, admin and inventory sent once then only on change, and the stream
+  switches.
