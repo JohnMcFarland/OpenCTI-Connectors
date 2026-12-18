@@ -7,6 +7,10 @@ services:
   tlp-black:
     build: .
     container_name: opencti-connector-tlp-black
+    volumes:
+      # Shared microservices/ package (pdf-renderer client, freshness gate,
+      # classifier client), read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
     environment:
       # --- OpenCTI platform connection ---
       - OPENCTI_URL=
@@ -17,9 +21,11 @@ services:
       - CONNECTOR_NAME=TLPBLACK
       - CONNECTOR_SCOPE=tlp_black
       - CONNECTOR_LOG_LEVEL=info
-      # --- PDF render service ---
-      - RENDER_SERVICE_URL=http://pdf-renderer:8080/render
-      - RENDER_TIMEOUT=120
+      # --- PDF render service (shared pdf-renderer) ---
+      - PDF_RENDERER_URL=http://pdf-renderer:8000
+      - RENDER_TIMEOUT=120                   # seconds, enforced by pdf-renderer
+      # --- Freshness gate (microservices/freshness.py) ---
+      - CONNECTOR_MAX_AGE_DAYS=7             # posts older than this, or undated, are skipped
       # --- Source / behaviour (non-sensitive; defaults shown) ---
       - TLP_BLACK_BASE_URL=https://tlpblack.net
       - TLP_BLACK_POLL_INTERVAL=86400        # seconds between enumeration runs (24h)

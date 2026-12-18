@@ -19,10 +19,25 @@ small and the feed is newest-first (no stable ascending cursor), the connector
 uses graph-dedup re-walk: it checks the OpenCTI graph for each article's
 deterministic STIX id before rendering, skipping items already ingested.
 
-PDF rendering is delegated to the centralised pdf-renderer microservice via
-HTTP POST. The service renders the live page with Playwright and returns both
-a PDF and a raw HTML snapshot. The connector uses the ``article`` CSS selector
-to isolate blog content.
+PDF rendering is delegated to the shared pdf-renderer service through the
+client in microservices/make_pdf.py (render_live_pdf -> POST
+$PDF_RENDERER_URL/render/url, default http://pdf-renderer:8000). The service
+loads the live page, extracts the ``article`` container and returns the PDF
+bytes. The raw HTML snapshot is fetched separately with one plain GET of the
+post URL.
+
+Failure policy:
+- RendererUnavailable (service down, busy, timed out, 5xx): retried
+  render_retries times with backoff; if it persists the run stops and the
+  remaining posts wait for the next run (nothing is written for them).
+- ContentUnavailable (page reached but no usable article, or URL blocked):
+  the Report is created without a PDF and a warning is logged.
+
+Scope gates (checked before anything is rendered):
+- the post link must be on the base_url host (or its www. form);
+- the post must carry a parseable pubDate within the shared freshness window
+  (CONNECTOR_MAX_AGE_DAYS, microservices/freshness.py). Undated posts are
+  skipped, never stamped with the import time.
 
 Deduplication and crash-safety
 ------------------------------
@@ -43,19 +58,19 @@ Key decisions
 - Author: "TLPBLACK" Organization identity.
 - report_type: "open-source-reporting" (custom open-vocabulary value).
 - Confidence: 50 (Medium band).
-- PDF renderer: centralised pdf-renderer service (Playwright via HTTP).
+- PDF renderer: shared pdf-renderer service (microservices/make_pdf.py).
+- Files: the PDF and the HTML snapshot carry the Report's TLP marking.
 - No WAF gating: plain HTTP requests work for RSS; the render service handles
   page rendering.
 
 Targets pycti==6.9.13 and the classic OpenCTIConnectorHelper stack.
 """
 
-import base64
 import os
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 from xml.etree import ElementTree
@@ -64,8 +79,17 @@ import requests
 import yaml
 from pycti import OpenCTIConnectorHelper, get_config_variable
 
+# The shared microservices/ package is volume-mounted read-only at
+# /microservices, the parent of /app. Required: the renderer client and the
+# freshness gate live there.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
+from microservices.classify_report import classify_report  # noqa: E402
+from microservices.freshness import is_fresh  # noqa: E402
+from microservices.make_pdf import (  # noqa: E402
+    ContentUnavailable,
+    RendererUnavailable,
+    render_live_pdf,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -76,6 +100,10 @@ BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+SOURCE_NAME = "TLPBLACK"
+
+CONTENT_SELECTORS = ["article"]
 
 STRIP_SELECTORS = []
 
@@ -93,6 +121,33 @@ def _slug_from_url(url):
     """Return the last path segment of a URL, or 'report' for root URLs."""
     path = urlparse(url).path.strip("/")
     return path.rsplit("/", 1)[-1] if path else "report"
+
+
+def _allowed_hosts(base_url):
+    """Return the set of hosts a feed link may point to.
+
+    Input:  base_url -- the configured site root (for example https://tlpblack.net).
+    Process: takes the host of base_url and adds its www. / bare counterpart.
+    Output: set of lower-case host names.
+    """
+    host = (urlparse(base_url).hostname or "").lower()
+    if not host:
+        return set()
+    bare = host[4:] if host.startswith("www.") else host
+    return {bare, "www." + bare}
+
+
+def _host_allowed(url, allowed):
+    """Return True when url is http(s) and its host is in allowed.
+
+    Input:  url -- post link from the feed; allowed -- set from _allowed_hosts.
+    Process: parses the URL and checks the scheme and the lower-case host.
+    Output: bool.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return (parsed.hostname or "").lower() in allowed
 
 
 def _parse_rfc2822(date_str):
@@ -166,12 +221,6 @@ class TlpBlackConnector:
             default=3,
         ))
 
-        self.render_url = get_config_variable(
-            "RENDER_SERVICE_URL",
-            ["connector", "render_service_url"],
-            config,
-            default="http://pdf-renderer:8080/render",
-        )
         self.render_timeout = int(get_config_variable(
             "RENDER_TIMEOUT",
             ["connector", "render_timeout"],
@@ -205,6 +254,8 @@ class TlpBlackConnector:
             config,
             default="TLPBLACK",
         )
+
+        self.allowed_hosts = _allowed_hosts(self.base_url)
 
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": BROWSER_UA})
@@ -297,37 +348,53 @@ class TlpBlackConnector:
     # PDF rendering (via centralised render service)
     # ------------------------------------------------------------------ #
 
-    def _render_config(self, url):
-        """Build the JSON payload for the render service."""
-        return {
-            "url": url,
-            "content_selector": "article",
-            "hide_selectors": STRIP_SELECTORS,
-            "timeout_sec": self.render_timeout,
-        }
+    def _render_live(self, item, published):
+        """Render the live post to PDF bytes via the shared pdf-renderer.
 
-    def _render_via_service(self, url):
-        """POST to the render service and return (pdf_bytes, html_bytes, title)."""
-        resp = self.session.post(
-            self.render_url,
-            json=self._render_config(url),
-            timeout=self.render_timeout + 30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        return (
-            base64.b64decode(data["pdf"]),
-            base64.b64decode(data["html"]),
-            data.get("title"),
+        Input:
+            item: feed item dict (title, link).
+            published: ISO-8601 published date of the post.
+        Process: POST /render/url through microservices/make_pdf.py with the
+            ``article`` selector, the feed title and a publisher/date byline.
+        Output: PDF bytes.
+            Raises RendererUnavailable or ContentUnavailable.
+        """
+        return render_live_pdf(
+            item["link"],
+            item["title"] or item["link"],
+            SOURCE_NAME,
+            byline={"publisher": self.author_name, "published": published[:10]},
+            selectors=CONTENT_SELECTORS,
+            strip=STRIP_SELECTORS,
+            timeout=self.render_timeout,
         )
 
-    def _render_with_retry(self, url):
-        """Attempt rendering with exponential backoff."""
+    def _render_with_retry(self, item, published):
+        """Return PDF bytes, or None when the page has no usable article.
+
+        Input:
+            item: feed item dict.
+            published: ISO-8601 published date of the post.
+        Process: RendererUnavailable (or a non-PDF payload) is retried
+            render_retries times with doubling backoff that starts at the
+            request delay; ContentUnavailable is not retried.
+        Output: PDF bytes; None on ContentUnavailable (a warning is logged).
+            Raises RendererUnavailable after the last failed attempt.
+        """
+        url = item["link"]
         delay = self.request_delay
+        last_exc = RendererUnavailable("render_retries is 0")
         for attempt in range(1, self.render_retries + 1):
             try:
-                return self._render_via_service(url)
-            except Exception as exc:
+                pdf_bytes = self._render_live(item, published)
+                if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
+                    raise RendererUnavailable("pdf-renderer returned a non-PDF payload")
+                return pdf_bytes
+            except ContentUnavailable as exc:
+                self.helper.log_warning(f"No PDF for {url}: {exc}")
+                return None
+            except RendererUnavailable as exc:
+                last_exc = exc
                 self.helper.log_warning(
                     f"Render attempt {attempt}/{self.render_retries} failed for "
                     f"{url}: {exc}"
@@ -335,14 +402,40 @@ class TlpBlackConnector:
                 if attempt < self.render_retries:
                     time.sleep(delay)
                     delay *= 2
-        return None, None, None
+        raise last_exc
+
+    def _fetch_html(self, url):
+        """Fetch the raw HTML snapshot of a post.
+
+        Input:  url -- post URL.
+        Process: one plain GET with the connector session.
+        Output: response bytes, or None on any failure (a warning is logged).
+        """
+        try:
+            resp = self.session.get(url, timeout=60)
+            resp.raise_for_status()
+            return resp.content or None
+        except Exception as exc:
+            self.helper.log_warning(f"HTML snapshot fetch failed for {url}: {exc}")
+            return None
 
     # ------------------------------------------------------------------ #
     # Report creation
     # ------------------------------------------------------------------ #
 
     def _create_report(self, item, published, pdf_bytes, html_bytes):
-        """Create the External Reference, Report, and attach PDF + HTML."""
+        """Create the External Reference and Report, then attach the files.
+
+        Input:
+            item: feed item dict.
+            published: ISO-8601 published date.
+            pdf_bytes: rendered PDF, or None when the page had no usable article.
+            html_bytes: raw HTML snapshot, or None/empty when unavailable.
+        Process: writes the Report with update=True under the URL-derived id,
+            then uploads the PDF and the HTML snapshot, each file marked with
+            the Report's TLP marking (fileMarkings).
+        Output: None.
+        """
         url = item["link"]
         name = item["title"] or url
         description = item["description"]
@@ -374,12 +467,14 @@ class TlpBlackConnector:
             update=True,
         )
 
-        self.helper.api.stix_domain_object.add_file(
-            id=report["id"],
-            file_name=f"tlpblack-{slug}.pdf",
-            data=pdf_bytes,
-            mime_type="application/pdf",
-        )
+        if pdf_bytes:
+            self.helper.api.stix_domain_object.add_file(
+                id=report["id"],
+                file_name=f"tlpblack-{slug}.pdf",
+                data=pdf_bytes,
+                mime_type="application/pdf",
+                fileMarkings=[self.marking_id],
+            )
 
         if html_bytes:
             self.helper.api.stix_domain_object.add_file(
@@ -387,6 +482,7 @@ class TlpBlackConnector:
                 file_name=f"tlpblack-raw-{slug}.html",
                 data=html_bytes,
                 mime_type="text/html",
+                fileMarkings=[self.marking_id],
             )
 
         self.helper.log_info(f"Created Report for {url} ({name[:80]})")
@@ -396,28 +492,41 @@ class TlpBlackConnector:
     # ------------------------------------------------------------------ #
 
     def _ingest_item(self, item):
-        """Ingest one RSS item. Returns 'created', 'skipped', or 'failed'."""
+        """Ingest one RSS item.
+
+        Input:  item -- feed item dict (title, link, description, pub_date).
+        Process: rejects links off the site host, then undated or stale posts
+            (shared freshness gate); skips posts whose Report exists; renders
+            the PDF, fetches the HTML snapshot and writes the Report.
+        Output: 'created', 'skipped', 'out_of_scope', or 'failed' (renderer
+            unavailable after all retries; nothing written, retried next run).
+        """
         url = item["link"]
+
+        if not _host_allowed(url, self.allowed_hosts):
+            self.helper.log_warning(
+                f"Skipping {url}: host not in {sorted(self.allowed_hosts)}."
+            )
+            return "out_of_scope"
+
+        published = _parse_rfc2822(item["pub_date"])
+        fresh, reason = is_fresh(published)
+        if not fresh:
+            self.helper.log_info(f"Skipping {url}: {reason}.")
+            return "out_of_scope"
 
         if self.helper.api.report.read(id=_report_id(url)) is not None:
             return "skipped"
 
-        pdf_bytes, html_bytes, _ = self._render_with_retry(url)
-        if pdf_bytes is None:
+        try:
+            pdf_bytes = self._render_with_retry(item, published)
+        except RendererUnavailable as exc:
             self.helper.log_warning(
-                f"Skipping {url}: render failed after retries."
+                f"Render service unavailable for {url} ({exc}); retrying next run."
             )
             return "failed"
 
-        published = _parse_rfc2822(item["pub_date"])
-        if not published:
-            published = datetime.now(timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%S+00:00"
-            )
-            self.helper.log_warning(
-                f"No usable date for {url}; using ingestion time."
-            )
-
+        html_bytes = self._fetch_html(url)
         self._create_report(item, published, pdf_bytes, html_bytes)
         return "created"
 
@@ -426,7 +535,14 @@ class TlpBlackConnector:
     # ------------------------------------------------------------------ #
 
     def _process(self):
-        """Run one full enumeration cycle over the RSS feed."""
+        """Run one full enumeration cycle over the RSS feed.
+
+        Input:  none (uses connector configuration).
+        Process: fetches the feed and ingests each item until the per-run cap;
+            stops at the first 'failed' item, because the render service is
+            down and the remaining posts would fail the same way.
+        Output: None; the work record is closed with the outcome counts.
+        """
         work_id = self.helper.api.work.initiate_work(
             self.helper.connect_id, "TLPBLACK blog enumeration run"
         )
@@ -442,6 +558,7 @@ class TlpBlackConnector:
 
         processed = 0
         skipped = 0
+        out_of_scope = 0
         failed = 0
 
         for item in items:
@@ -458,12 +575,18 @@ class TlpBlackConnector:
                 time.sleep(self.request_delay)
             elif outcome == "skipped":
                 skipped += 1
+            elif outcome == "out_of_scope":
+                out_of_scope += 1
             elif outcome == "failed":
                 failed += 1
+                self.helper.log_warning(
+                    "Render service unavailable; remaining posts wait for the next run."
+                )
+                break
 
         message = (
             f"Run complete: {processed} created, {skipped} already present, "
-            f"{failed} failed (render)."
+            f"{out_of_scope} out of scope, {failed} failed (render)."
         )
         self.helper.api.work.to_processed(work_id, message)
         self.helper.log_info(message)

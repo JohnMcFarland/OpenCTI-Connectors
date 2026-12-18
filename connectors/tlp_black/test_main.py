@@ -1,14 +1,28 @@
 """Unit tests for the TLP Black connector."""
 
+import io
+import json
+import urllib.error
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from main import (
+    ContentUnavailable,
+    RendererUnavailable,
     TlpBlackConnector,
+    _allowed_hosts,
+    _host_allowed,
     _parse_rfc2822,
     _report_id,
     _slug_from_url,
+)
+
+RECENT_PUB_DATE = format_datetime(
+    (datetime.now(timezone.utc) - timedelta(days=1)).replace(microsecond=0),
+    usegmt=True,
 )
 
 
@@ -25,7 +39,7 @@ def connector():
     c.session = MagicMock()
     c.request_delay = 0
     c.render_retries = 3
-    c.render_url = "http://pdf-renderer:8080/render"
+    c.allowed_hosts = {"tlpblack.net", "www.tlpblack.net"}
     c.render_timeout = 120
     c.confidence = 50
     c.report_type = "open-source-reporting"
@@ -40,7 +54,9 @@ def connector():
 
 
 def _make_item(title="Test Post", link="https://tlpblack.net/blog/20261001-test-post",
-               description="A test blog post.", pub_date="Tue, 01 Oct 2026 00:00:00 GMT"):
+               description="A test blog post.", pub_date=None):
+    if pub_date is None:
+        pub_date = RECENT_PUB_DATE
     return {
         "title": title,
         "link": link,
@@ -203,21 +219,92 @@ class TestFetchRss:
 
 
 # --------------------------------------------------------------------------- #
-# _render_config
+# Host allow-list
 # --------------------------------------------------------------------------- #
 
-class TestRenderConfig:
-    def test_structure(self, connector):
-        cfg = connector._render_config("https://tlpblack.net/blog/test")
-        assert cfg["url"] == "https://tlpblack.net/blog/test"
-        assert cfg["content_selector"] == "article"
-        assert cfg["hide_selectors"] == []
-        assert cfg["timeout_sec"] == 120
+class TestHostAllowList:
+    def test_hosts_from_base_url(self):
+        assert _allowed_hosts("https://tlpblack.net") == {"tlpblack.net", "www.tlpblack.net"}
 
-    def test_uses_render_timeout(self, connector):
-        connector.render_timeout = 60
-        cfg = connector._render_config("https://example.com")
-        assert cfg["timeout_sec"] == 60
+    def test_hosts_from_www_base_url(self):
+        assert _allowed_hosts("https://www.tlpblack.net/") == {"tlpblack.net", "www.tlpblack.net"}
+
+    def test_on_site_link_allowed(self):
+        allowed = _allowed_hosts("https://tlpblack.net")
+        assert _host_allowed("https://tlpblack.net/blog/x", allowed)
+        assert _host_allowed("https://WWW.tlpblack.net/blog/x", allowed)
+
+    def test_off_site_link_rejected(self):
+        allowed = _allowed_hosts("https://tlpblack.net")
+        assert not _host_allowed("https://evil.example/blog/x", allowed)
+        assert not _host_allowed("https://tlpblack.net.evil.example/x", allowed)
+        assert not _host_allowed("file:///etc/passwd", allowed)
+
+
+# --------------------------------------------------------------------------- #
+# Render request against the shared pdf-renderer contract
+# --------------------------------------------------------------------------- #
+
+class _FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class TestRenderContract:
+    """Drives the real microservices/make_pdf.py client; only urlopen is faked."""
+
+    def test_posts_render_url_on_port_8000(self, connector, monkeypatch):
+        monkeypatch.delenv("PDF_RENDERER_URL", raising=False)
+        seen = {}
+
+        def fake_urlopen(req, timeout):
+            seen["url"] = req.full_url
+            seen["body"] = json.loads(req.data.decode("utf-8"))
+            seen["timeout"] = timeout
+            return _FakeResponse(b"%PDF-1.7 raw bytes")
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            pdf = connector._render_live(_make_item(), "2026-12-17T00:00:00+00:00")
+
+        assert pdf == b"%PDF-1.7 raw bytes"
+        assert seen["url"] == "http://pdf-renderer:8000/render/url"
+        assert seen["body"]["url"] == "https://tlpblack.net/blog/20261001-test-post"
+        assert seen["body"]["title"] == "Test Post"
+        assert seen["body"]["selectors"] == ["article"]
+        assert seen["body"]["timeout"] == 120
+        assert seen["body"]["byline"]["published"] == "2026-12-17"
+        assert seen["timeout"] == 150
+
+    def test_renderer_url_env_override(self, connector, monkeypatch):
+        monkeypatch.setenv("PDF_RENDERER_URL", "http://renderer.test:9000/")
+        seen = {}
+
+        def fake_urlopen(req, timeout):
+            seen["url"] = req.full_url
+            return _FakeResponse(b"%PDF-1.7")
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            connector._render_live(_make_item(), "2026-12-17T00:00:00+00:00")
+        assert seen["url"] == "http://renderer.test:9000/render/url"
+
+    def test_422_is_content_unavailable(self, connector):
+        def fake_urlopen(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 422, "x", {}, io.BytesIO(b"no article"))
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            with pytest.raises(ContentUnavailable):
+                connector._render_live(_make_item(), "2026-12-17T00:00:00+00:00")
+
+    def test_503_is_renderer_unavailable(self, connector):
+        def fake_urlopen(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 503, "x", {}, io.BytesIO(b"busy"))
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            with pytest.raises(RendererUnavailable):
+                connector._render_live(_make_item(), "2026-12-17T00:00:00+00:00")
 
 
 # --------------------------------------------------------------------------- #
@@ -226,28 +313,44 @@ class TestRenderConfig:
 
 class TestRenderWithRetry:
     def test_success_first_try(self, connector):
-        connector._render_via_service = MagicMock(return_value=(b"pdf", b"html", "Title"))
-        pdf, html, title = connector._render_with_retry("https://example.com")
-        assert pdf == b"pdf"
-        assert html == b"html"
-        assert title == "Title"
-        assert connector._render_via_service.call_count == 1
+        connector._render_live = MagicMock(return_value=b"%PDF-1")
+        assert connector._render_with_retry(_make_item(), "2026-12-17") == b"%PDF-1"
+        assert connector._render_live.call_count == 1
 
-    def test_retry_on_failure(self, connector):
-        connector._render_via_service = MagicMock(
-            side_effect=[Exception("fail"), Exception("fail"), (b"pdf", b"html", "T")]
+    def test_retry_on_renderer_unavailable(self, connector):
+        connector._render_live = MagicMock(
+            side_effect=[RendererUnavailable("x"), RendererUnavailable("x"), b"%PDF-1"]
         )
-        pdf, html, title = connector._render_with_retry("https://example.com")
-        assert pdf == b"pdf"
-        assert connector._render_via_service.call_count == 3
+        assert connector._render_with_retry(_make_item(), "2026-12-17") == b"%PDF-1"
+        assert connector._render_live.call_count == 3
 
-    def test_all_retries_exhausted(self, connector):
-        connector._render_via_service = MagicMock(side_effect=Exception("fail"))
-        pdf, html, title = connector._render_with_retry("https://example.com")
-        assert pdf is None
-        assert html is None
-        assert title is None
-        assert connector._render_via_service.call_count == 3
+    def test_all_retries_exhausted_raises(self, connector):
+        connector._render_live = MagicMock(side_effect=RendererUnavailable("down"))
+        with pytest.raises(RendererUnavailable):
+            connector._render_with_retry(_make_item(), "2026-12-17")
+        assert connector._render_live.call_count == 3
+
+    def test_non_pdf_payload_retried(self, connector):
+        connector._render_live = MagicMock(side_effect=[b"{json}", b"%PDF-1"])
+        assert connector._render_with_retry(_make_item(), "2026-12-17") == b"%PDF-1"
+
+    def test_content_unavailable_returns_none(self, connector):
+        connector._render_live = MagicMock(side_effect=ContentUnavailable("422"))
+        assert connector._render_with_retry(_make_item(), "2026-12-17") is None
+        assert connector._render_live.call_count == 1
+        connector.helper.log_warning.assert_called()
+
+
+class TestFetchHtml:
+    def test_returns_bytes(self, connector):
+        resp = MagicMock()
+        resp.content = b"<html></html>"
+        connector.session.get.return_value = resp
+        assert connector._fetch_html("https://tlpblack.net/blog/x") == b"<html></html>"
+
+    def test_failure_returns_none(self, connector):
+        connector.session.get.side_effect = Exception("boom")
+        assert connector._fetch_html("https://tlpblack.net/blog/x") is None
 
 
 # --------------------------------------------------------------------------- #
@@ -315,6 +418,26 @@ class TestCreateReport:
         pdf_call = connector.helper.api.stix_domain_object.add_file.call_args_list[0]
         assert pdf_call.kwargs["file_name"] == "tlpblack-20260101-first.pdf"
 
+    def test_files_are_marked(self, connector):
+        connector.helper.api.external_reference.create.return_value = {"id": "x"}
+        connector.helper.api.report.create.return_value = {"id": "r"}
+
+        connector._create_report(_make_item(), "2026-10-01T00:00:00+00:00", b"pdf", b"html")
+
+        for call in connector.helper.api.stix_domain_object.add_file.call_args_list:
+            assert call.kwargs["fileMarkings"] == ["test-marking-id"]
+
+    def test_no_pdf_still_attaches_html(self, connector):
+        connector.helper.api.external_reference.create.return_value = {"id": "x"}
+        connector.helper.api.report.create.return_value = {"id": "r"}
+
+        connector._create_report(_make_item(), "2026-10-01T00:00:00+00:00", None, b"html")
+
+        connector.helper.api.report.create.assert_called_once()
+        calls = connector.helper.api.stix_domain_object.add_file.call_args_list
+        assert len(calls) == 1
+        assert calls[0].kwargs["mime_type"] == "text/html"
+
     def test_html_filename(self, connector):
         connector.helper.api.external_reference.create.return_value = {"id": "x"}
         connector.helper.api.report.create.return_value = {"id": "r"}
@@ -337,30 +460,61 @@ class TestIngestItem:
 
     def test_creates_new_report(self, connector):
         connector.helper.api.report.read.return_value = None
-        connector._render_with_retry = MagicMock(return_value=(b"pdf", b"html", "T"))
+        connector._render_with_retry = MagicMock(return_value=b"%PDF-1")
+        connector._fetch_html = MagicMock(return_value=b"html")
         connector._create_report = MagicMock()
 
         assert connector._ingest_item(_make_item()) == "created"
-        connector._create_report.assert_called_once()
+        args = connector._create_report.call_args.args
+        assert args[2] == b"%PDF-1"
+        assert args[3] == b"html"
+        assert args[1] == _parse_rfc2822(RECENT_PUB_DATE)
 
-    def test_failed_render(self, connector):
+    def test_renderer_down_is_failed_and_nothing_written(self, connector):
         connector.helper.api.report.read.return_value = None
-        connector._render_with_retry = MagicMock(return_value=(None, None, None))
-
-        assert connector._ingest_item(_make_item()) == "failed"
-
-    def test_uses_ingestion_time_on_bad_date(self, connector):
-        connector.helper.api.report.read.return_value = None
-        connector._render_with_retry = MagicMock(return_value=(b"pdf", b"html", "T"))
+        connector._render_with_retry = MagicMock(side_effect=RendererUnavailable("down"))
         connector._create_report = MagicMock()
 
-        item = _make_item(pub_date="garbage")
-        connector._ingest_item(item)
+        assert connector._ingest_item(_make_item()) == "failed"
+        connector._create_report.assert_not_called()
 
-        call_args = connector._create_report.call_args
-        published = call_args.args[1]
-        assert published.endswith("+00:00")
-        connector.helper.log_warning.assert_called()
+    def test_content_unavailable_creates_without_pdf(self, connector):
+        connector.helper.api.report.read.return_value = None
+        connector._render_with_retry = MagicMock(return_value=None)
+        connector._fetch_html = MagicMock(return_value=b"html")
+        connector._create_report = MagicMock()
+
+        assert connector._ingest_item(_make_item()) == "created"
+        assert connector._create_report.call_args.args[2] is None
+
+    def test_undated_post_skipped_not_stamped(self, connector):
+        connector._create_report = MagicMock()
+        assert connector._ingest_item(_make_item(pub_date="garbage")) == "out_of_scope"
+        assert connector._ingest_item(_make_item(pub_date="")) == "out_of_scope"
+        connector._create_report.assert_not_called()
+        connector.helper.api.report.read.assert_not_called()
+
+    def test_stale_post_skipped(self, connector):
+        connector._create_report = MagicMock()
+        item = _make_item(pub_date="Thu, 01 Jan 2015 00:00:00 GMT")
+        assert connector._ingest_item(item) == "out_of_scope"
+        connector._create_report.assert_not_called()
+
+    def test_max_age_env_widens_window(self, connector, monkeypatch):
+        monkeypatch.setenv("CONNECTOR_MAX_AGE_DAYS", "100000")
+        connector.helper.api.report.read.return_value = None
+        connector._render_with_retry = MagicMock(return_value=b"%PDF-1")
+        connector._fetch_html = MagicMock(return_value=None)
+        connector._create_report = MagicMock()
+        item = _make_item(pub_date="Thu, 01 Jan 2015 00:00:00 GMT")
+        assert connector._ingest_item(item) == "created"
+
+    def test_off_site_link_skipped(self, connector):
+        connector._create_report = MagicMock()
+        item = _make_item(link="https://other.example/blog/x")
+        assert connector._ingest_item(item) == "out_of_scope"
+        connector._create_report.assert_not_called()
+        connector.helper.api.report.read.assert_not_called()
 
 
 # --------------------------------------------------------------------------- #
@@ -439,11 +593,47 @@ class TestProcess:
             _make_item(link="https://tlpblack.net/blog/b"),
             _make_item(link="https://tlpblack.net/blog/c"),
         ])
-        connector._ingest_item = MagicMock(side_effect=["created", "skipped", "failed"])
+        connector._ingest_item = MagicMock(side_effect=["created", "skipped", "out_of_scope"])
 
         connector._process()
 
         msg = connector.helper.api.work.to_processed.call_args[0][1]
         assert "1 created" in msg
         assert "1 already present" in msg
+        assert "1 out of scope" in msg
+        assert "0 failed" in msg
+
+    def test_stops_at_renderer_failure(self, connector):
+        connector.helper.api.work.initiate_work.return_value = "work-1"
+        connector._fetch_rss = MagicMock(return_value=[
+            _make_item(link="https://tlpblack.net/blog/a"),
+            _make_item(link="https://tlpblack.net/blog/b"),
+        ])
+        connector._ingest_item = MagicMock(side_effect=["failed", "created"])
+
+        connector._process()
+
+        assert connector._ingest_item.call_count == 1
+        msg = connector.helper.api.work.to_processed.call_args[0][1]
         assert "1 failed" in msg
+
+    def test_end_to_end_with_real_client(self, connector, monkeypatch):
+        """One run through the real render client and freshness gate."""
+        monkeypatch.delenv("PDF_RENDERER_URL", raising=False)
+        connector._fetch_rss = MagicMock(return_value=[_make_item()])
+        connector.helper.api.report.read.return_value = None
+        connector.helper.api.external_reference.create.return_value = {"id": "ext"}
+        connector.helper.api.report.create.return_value = {"id": "rep"}
+        html_resp = MagicMock()
+        html_resp.content = b"<html>post</html>"
+        connector.session.get.return_value = html_resp
+
+        with patch("urllib.request.urlopen",
+                   lambda req, timeout: _FakeResponse(b"%PDF-1.7 body")):
+            connector._process()
+
+        calls = connector.helper.api.stix_domain_object.add_file.call_args_list
+        assert [c.kwargs["data"] for c in calls] == [b"%PDF-1.7 body", b"<html>post</html>"]
+        assert all(c.kwargs["fileMarkings"] == ["test-marking-id"] for c in calls)
+        msg = connector.helper.api.work.to_processed.call_args[0][1]
+        assert "1 created" in msg

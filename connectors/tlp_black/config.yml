@@ -10,7 +10,6 @@ connector:
   name: 'TLPBLACK'
   scope: 'tlp_black'
   log_level: 'info'
-  render_service_url: 'http://pdf-renderer:8080/render'
   render_timeout: 120
 tlp_black:
   base_url: 'https://tlpblack.net'
