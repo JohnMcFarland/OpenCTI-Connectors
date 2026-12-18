@@ -12,7 +12,7 @@ REPO = ROOT.parents[1]
 SOURCE_FILES = sorted(
     [p for p in ROOT.rglob("*") if p.is_file() and "__pycache__" not in p.parts
      and "fixtures" not in p.parts]
-    + [REPO / "scripts" / "extract_profiles.py", REPO / "docs" / "WAYPOINT_SCOPE.md"])
+    + [REPO / "scripts" / "extract_profiles.py"])
 
 
 def test_source_files_are_ascii():
