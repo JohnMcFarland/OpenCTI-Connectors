@@ -1,3 +1,6 @@
+# Structure-documenting defaults only. Real platform credentials and instance
+# values come from docker-compose.override.yml (env vars), which is never
+# committed. Environment variables take precedence over anything set here.
 opencti:
   url: ''
   token: ''
@@ -7,14 +10,18 @@ connector:
   name: 'NATO_CCDCOE'
   scope: 'ccdcoe'
   log_level: 'info'
-ccdcoe:
-  base_url: 'https://ccdcoe.org'
-  poll_interval: 86400
+report:                       # connector kit settings (same keys in every kit connector)
+  poll_interval: 86400        # daily
   request_delay: 3
   max_reports: 0
-  render_retries: 3
+  render_timeout: 120
   confidence: 75
-  report_type: 'open-source-reporting'
+  type_default: 'open-source-reporting'
   tlp: 'TLP:CLEAR'
   author_name: 'NATO CCDCOE'
-  pdf_render_timeout: 120
+  classify_retries: 3
+  classify_queue_dir: '/state/classify-queue'
+ccdcoe:
+  base_url: 'https://ccdcoe.org'
+  render_retries: 3           # tries for a publisher PDF download
+  promo_exclude: 'applications? (are )?(now )?open|registrations? (is )?(now )?open|last call for|call for (papers|workshops|proposals|abstracts|speakers)|register now|vacanc(y|ies)|job opening|we are hiring'

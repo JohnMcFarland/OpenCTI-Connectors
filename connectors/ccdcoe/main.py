@@ -1,685 +1,437 @@
-"""NATO CCDCOE OpenCTI connector -- news, publications, and strategy database (Playwright + WeasyPrint)."""
+"""
+NATO CCDCOE OpenCTI connector.
 
+External-import connector that ingests news, publications and the national
+strategy database from https://ccdcoe.org as OpenCTI Reports, one per page,
+each with a PDF attached.
+
+Built on the shared connector kit (microservices/report_connector.py), which
+does the writing, the PDF, the report type, the freshness gate, the cap, the
+run loop and the dry run. This file holds only the source-specific parts:
+
+- News: the per-year listing /news/{year} (title, date, excerpt on each card).
+- Publications: the single listing /library/publications. It gives only the
+  year; the month comes from the upload path of the publisher's PDF.
+- Strategies: /library/strategy-and-governance, one Report per country section.
+- The site renders its pages on the server, so a plain HTTP client reads them;
+  no browser is used.
+- A date known only to the month or year counts as fresh until
+  CONNECTOR_MAX_AGE_DAYS after that month or year ends; the stored date is its
+  first day.
+- News and publication bodies come from the detail page, read only for items
+  that are fresh and not yet in OpenCTI.
+- PDF: the shared pdf-renderer renders the body HTML (RENDER_MODE "html"). A
+  publication's own PDF is downloaded and attached as a second file.
+- The Centre's own call-for-papers, registration and recruitment posts are
+  skipped by a title regex (CCDCOE_PROMO_EXCLUDE).
+
+Targets pycti==6.9.13. ASCII only.
+"""
+
+import calendar
 import os
 import re
 import sys
 import time
-import traceback
-import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse
 
-import requests as req
+import requests
 from bs4 import BeautifulSoup
-from playwright.sync_api import sync_playwright
-import yaml
-from pycti import OpenCTIConnectorHelper, get_config_variable
+from pycti import get_config_variable
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
-
+from microservices.freshness import is_fresh  # noqa: E402
+from microservices.make_pdf import ContentUnavailable, attach_pdf  # noqa: E402
+from microservices.report_connector import Article, ReportConnector, report_id  # noqa: E402
 
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-)  # type: str
-
-NEWS_YEAR_START = 2008  # type: int
-
+)
+MAX_PDF_BYTES = 50 * 1024 * 1024    # larger publisher PDFs are not attached
 NEWS_DATE_RE = re.compile(r"(\d{2})\.(\d{2})\.(\d{4})")
+UPLOAD_MONTH_RE = re.compile(r"/uploads/(\d{4})/(\d{2})/")
+# The Centre's own call, registration and recruitment posts (news titles).
+DEFAULT_PROMO_EXCLUDE = (
+    r"applications? (are )?(now )?open|registrations? (is )?(now )?open|"
+    r"last call for|call for (papers|workshops|proposals|abstracts|speakers)|"
+    r"register now|vacanc(y|ies)|job opening|we are hiring"
+)
 
+
+# --------------------------------------------------------------------------- #
+# Pure helpers
+# --------------------------------------------------------------------------- #
 
 def _canonical(base, href):
-    """Resolve *href* against *base* and strip the trailing slash."""
-    return urljoin(base, href).rstrip("/")
-
-
-def _slug_from_url(url):
-    """Return the last path segment of *url*, falling back to ``article``."""
-    path = urlparse(url).path.rstrip("/")  # type: str
-    return path.rsplit("/", 1)[-1] or "article"
+    """Input: base URL, link. Process: make absolute, drop the trailing slash. Output: URL."""
+    return urljoin(base + "/", href).rstrip("/")
 
 
 def _slugify(text):
-    """Turn free text into a lowercase ASCII slug for URL fragments and filenames."""
+    """Input: free text. Process: lower-case ASCII slug. Output: string."""
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
-class CcdcoeConnector:
-    """NATO CCDCOE external-import connector for OpenCTI."""
+def _text(element):
+    """Input: a Tag or None. Process: collapse its whitespace. Output: plain text."""
+    return " ".join(element.get_text(" ").split()) if element is not None else ""
 
-    def __init__(self):
-        """Load YAML and env-var configuration, create HTTP session."""
-        config_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "config.yml"
-        )  # type: str
-        config = {}  # type: dict
-        if os.path.isfile(config_path):
-            with open(config_path, encoding="utf-8") as fh:
-                config = yaml.safe_load(fh) or {}
 
-        self.helper = OpenCTIConnectorHelper(config)
+def _year(element):
+    """Input: a Tag or None. Output: the 4-digit year it holds, or None."""
+    text = _text(element)
+    return int(text) if re.fullmatch(r"(19|20)\d{2}", text) else None
 
-        self.base_url = (
-            get_config_variable(
-                "CCDCOE_BASE_URL", ["ccdcoe", "base_url"], config,
-                default="https://ccdcoe.org",
-            ) or "https://ccdcoe.org"
-        ).rstrip("/")  # type: str
 
-        self.poll_interval = get_config_variable(
-            "CCDCOE_POLL_INTERVAL", ["ccdcoe", "poll_interval"], config,
-            isNumber=True, default=86400,
-        )  # type: int
-        self.request_delay = get_config_variable(
-            "CCDCOE_REQUEST_DELAY", ["ccdcoe", "request_delay"], config,
-            isNumber=True, default=3,
-        )  # type: int
-        self.max_reports = get_config_variable(
-            "CCDCOE_MAX_REPORTS", ["ccdcoe", "max_reports"], config,
-            isNumber=True, default=0,
-        )  # type: int
-        self.render_retries = get_config_variable(
+def _iso(dt):
+    """Input: aware datetime or None. Output: ISO 8601 UTC string, or None."""
+    return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00") if dt else None
+
+
+def _day(year, month=1, day=1):
+    """Input: year, month, day numbers. Output: aware UTC datetime, or None when impossible."""
+    try:
+        return datetime(year, month, day, tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _period_end(year, month=None):
+    """
+    Input:  a year and, when known, a month.
+    Process: last day of that month, or of the year without a month.
+    Output: aware UTC datetime: the latest the item can have been published.
+    """
+    month = month or 12
+    return _day(year, month, calendar.monthrange(year, month)[1])
+
+
+def parse_news(page_html, base_url):
+    """
+    Input:  a /news/{year} listing page, site root.
+    Process: read every article card; a card without a date is left undated.
+    Output: list of item dicts.
+    """
+    items, seen = [], set()
+    for card in BeautifulSoup(page_html or "", "html.parser").select("a.common-item__link"):
+        href = card.get("href", "")
+        if not re.search(r"/news/\d{4}/[^/]", href):
+            continue
+        url = _canonical(base_url, href)
+        if url in seen:
+            continue
+        seen.add(url)
+        match = NEWS_DATE_RE.search(_text(card.select_one("time.common-item__time")))
+        dt = _day(int(match.group(3)), int(match.group(2)), int(match.group(1))) if match else None
+        items.append({
+            "kind": "news", "url": url, "published": _iso(dt), "gate": dt,
+            "title": _text(card.select_one(".common-item__title")) or url.rsplit("/", 1)[-1],
+            "summary": _text(card.select_one(".common-item__description")),
+        })
+    return items
+
+
+def parse_publications(page_html, base_url):
+    """
+    Input:  the publications listing page, site root.
+    Process: read every publication row: link, title, excerpt, year, authors,
+             focus areas and the publisher's PDF. The month comes from the
+             PDF's upload path when that path is in the listed year or later.
+    Output: list of item dicts.
+    """
+    items, seen = [], set()
+    for row in BeautifulSoup(page_html or "", "html.parser").select(".research-items-item"):
+        link = row.select_one("a.research-items-item__link")
+        if link is None or not link.get("href"):
+            continue
+        url = _canonical(base_url, link["href"])
+        if url in seen:
+            continue
+        seen.add(url)
+        pdf_url = None
+        for anchor in row.select(".research-items-item__files-list a.tag-item--file"):
+            if urlparse(anchor.get("href", "")).path.lower().endswith(".pdf"):
+                pdf_url = _canonical(base_url, anchor["href"])
+                break
+        year, month = _year(row.select_one(".research-items-item__year h6")), None
+        match = UPLOAD_MONTH_RE.search(pdf_url or "")
+        # A paper dated to one year may be posted in the next; the upload says when.
+        if match and (year is None or int(match.group(1)) >= year) and 1 <= int(match.group(2)) <= 12:
+            year, month = int(match.group(1)), int(match.group(2))
+        summary = _text(row.select_one(".research-items-item__excerpt"))
+        for label, css in (("Authors", ".tag-item--authors"), ("Focus areas", ".tag-item--tags")):
+            names = [n for n in (_text(tag) for tag in row.select(css)) if n]
+            if names:
+                summary += f"\n\n{label}: {', '.join(names)}"
+        items.append({
+            "kind": "publication", "url": url, "summary": summary.strip(), "pdf_url": pdf_url,
+            "published": _iso(_day(year, month or 1)) if year else None,
+            "gate": _period_end(year, month) if year else None,
+            "title": _text(row.select_one("h3.research-items-item__title")) or url.rsplit("/", 1)[-1],
+        })
+    return items
+
+
+def parse_strategies(page_html, page_url):
+    """
+    Input:  the strategy database page and its URL.
+    Process: one item per country section; the date is the newest document
+             year in it; the section HTML is the body.
+    Output: list of item dicts.
+    """
+    items, seen = [], set()
+    for section in BeautifulSoup(page_html or "", "html.parser").select(
+            ".research-items-item--strategy-documents"):
+        country = _text(section.select_one("h3.research-items-item__title"))
+        url = f"{page_url}#{_slugify(country)}"
+        if not country or url in seen:
+            continue
+        seen.add(url)
+        documents = section.select(".strategy-documents-files__document-item")
+        years = [y for y in (_year(d.select_one("time.strategy-documents-files__document-year"))
+                             for d in documents) if y]
+        names = [n for n in (_text(d.select_one("p.strategy-documents-files__document-name"))
+                             for d in documents) if n]
+        # Leaf tags only: each tag is a span inside a span.
+        tags = [_text(t) for t in section.select(".tag-item span") if t.find("span") is None]
+        lines = [f"Memberships: {', '.join(tags)}"] if tags else []
+        lines.append(f"{len(documents)} strategy and policy document{'' if len(documents) == 1 else 's'}.")
+        lines += [f"- {name}" for name in names[:10]]
+        items.append({
+            "kind": "strategy", "url": url, "title": f"National Cyber Strategy: {country}",
+            "summary": "\n".join(lines), "html": str(section), "text": _text(section),
+            "published": _iso(_day(max(years))) if years else None,
+            "gate": _period_end(max(years)) if years else None,
+        })
+    return items
+
+
+def parse_detail(page_html):
+    """
+    Input:  a news or publication page.
+    Process: take the heading and the article block.
+    Output: dict {title, html, text}; "" for a part the page does not have.
+    """
+    soup = BeautifulSoup(page_html or "", "html.parser")
+    block = soup.select_one("article.content-block__wrapper")
+    return {"title": _text(soup.select_one("h1")),
+            "html": str(block) if block is not None else "", "text": _text(block)}
+
+
+# --------------------------------------------------------------------------- #
+# Connector
+# --------------------------------------------------------------------------- #
+
+class CcdcoeConnector(ReportConnector):
+    """Mirrors CCDCOE news, publications and strategies into Reports (source parts only)."""
+
+    NAME = "NATO CCDCOE"
+    AUTHOR_DESCRIPTION = ("NATO Cooperative Cyber Defence Centre of Excellence -- "
+                          "multinational cyber defence research, training and exercises.")
+    FILE_PREFIX = "nato-ccdcoe"
+    RENDER_MODE = "html"
+    REFERENCE_DESCRIPTION = "Source page on ccdcoe.org"
+    MAIN_FILE = __file__
+
+    def setup(self, config):
+        """
+        Input:  config dict.
+        Process: read the source settings (fail-closed on a bad promotion
+                 regex); prepare the HTTP session.
+        Output: None.
+        """
+        self.base_url = get_config_variable(
+            "CCDCOE_BASE_URL", ["ccdcoe", "base_url"], config,
+            default="https://ccdcoe.org").rstrip("/")
+        raw = (get_config_variable(
+            "CCDCOE_PROMO_EXCLUDE", ["ccdcoe", "promo_exclude"], config,
+            default=DEFAULT_PROMO_EXCLUDE) or "").strip()
+        try:
+            self.promo_re = re.compile(raw, re.IGNORECASE) if raw and raw.lower() != "off" else None
+        except re.error as exc:
+            raise RuntimeError(f"CCDCOE_PROMO_EXCLUDE is not a valid regex ({exc}): {raw!r}. "
+                               "Refusing to start.")
+        self.download_retries = max(1, get_config_variable(
             "CCDCOE_RENDER_RETRIES", ["ccdcoe", "render_retries"], config,
-            isNumber=True, default=3,
-        )  # type: int
-        self.confidence = get_config_variable(
-            "CCDCOE_CONFIDENCE", ["ccdcoe", "confidence"], config,
-            isNumber=True, default=75,
-        )  # type: int
-        self.report_type = get_config_variable(
-            "CCDCOE_REPORT_TYPE", ["ccdcoe", "report_type"], config,
-            default="open-source-reporting",
-        )  # type: str
-        self.tlp_name = get_config_variable(
-            "CCDCOE_TLP", ["ccdcoe", "tlp"], config, default="TLP:CLEAR",
-        )  # type: str
-        self.author_name = get_config_variable(
-            "CCDCOE_AUTHOR_NAME", ["ccdcoe", "author_name"], config,
-            default="NATO CCDCOE",
-        )  # type: str
-        self.pdf_render_timeout = get_config_variable(
-            "CCDCOE_PDF_RENDER_TIMEOUT", ["ccdcoe", "pdf_render_timeout"],
-            config, isNumber=True, default=120,
-        )  # type: int
-
-        self.session = req.Session()
+            isNumber=True, default=3))
+        self.session = requests.Session()
         self.session.headers.update({"User-Agent": BROWSER_UA})
-        self.author_id = None  # type: str | None
-        self.marking_id = None  # type: str | None
-        self._pw_page = None  # Playwright page, set during _process()
+        self.counts = {}
 
     # ------------------------------------------------------------------ #
-    # Graph bootstrap
+    # Site reads
     # ------------------------------------------------------------------ #
 
-    def _resolve_graph_references(self):
-        """Create author identity, resolve TLP marking, register report vocabulary."""
-        author = self.helper.api.identity.create(
-            type="Organization", name=self.author_name,
-            description=(
-                "NATO Cooperative Cyber Defence Centre of Excellence -- "
-                "multinational cyber defence research, training and exercises."
-            ),
-        )
-        self.author_id = author["id"]  # type: str
-        self.helper.log_info(
-            f"Resolved author '{self.author_name}': {self.author_id}"
-        )
-
-        marking = self.helper.api.marking_definition.read(
-            filters={
-                "mode": "and",
-                "filters": [{"key": "definition", "values": [self.tlp_name]}],
-                "filterGroups": [],
-            }
-        )
-        if not marking:
-            raise RuntimeError(f"Could not resolve marking '{self.tlp_name}'")
-        self.marking_id = marking["id"]  # type: str
-        self.helper.log_info(
-            f"Resolved marking {self.tlp_name}: {self.marking_id}"
-        )
-
-        try:
-            self.helper.api.vocabulary.create(
-                name=self.report_type, category="report_types_ov",
-                description="Open-source reporting from public OSINT publishers.",
-            )
-        except Exception as exc:
-            self.helper.log_warning(
-                f"Could not register report_type '{self.report_type}' ({exc})."
-            )
-
-    # ------------------------------------------------------------------ #
-    # Playwright helpers
-    # ------------------------------------------------------------------ #
-
-    def _pw_navigate(self, url):
-        """Navigate the Playwright page to *url*, wait for idle, return True on HTTP 200."""
-        resp = self._pw_page.goto(url, timeout=120000, wait_until="networkidle")
+    def _get(self, url):
+        """
+        Input:  page URL.
+        Process: wait request_delay seconds, then GET it.
+        Output: page HTML, or None when it could not be read (logged).
+        """
         time.sleep(self.request_delay)
-        return resp is not None and resp.status == 200
-
-    def _pw_soup(self):
-        """Return a BeautifulSoup parse tree of the current Playwright page."""
-        return BeautifulSoup(self._pw_page.content(), "html.parser")
-
-    # ------------------------------------------------------------------ #
-    # Enumeration -- news
-    # ------------------------------------------------------------------ #
-
-    def _enumerate_news(self):
-        """Walk per-year news listing pages via Playwright and extract article cards."""
-        current_year = datetime.now(timezone.utc).year  # type: int
-        articles = []  # type: list[dict]
-        seen = set()  # type: set[str]
-        for year in range(NEWS_YEAR_START, current_year + 1):
-            url = f"{self.base_url}/news/{year}"  # type: str
-            try:
-                if not self._pw_navigate(url):
-                    continue
-            except Exception as exc:
-                self.helper.log_warning(f"Failed to load {url}: {exc}")
-                continue
-
-            soup = self._pw_soup()
-            for card in soup.select("a.common-item__link"):
-                href = card.get("href", "")  # type: str
-                if "/news/" not in href or href.rstrip("/").count("/") < 3:
-                    continue
-                full_url = _canonical(self.base_url, href)  # type: str
-                if full_url in seen:
-                    continue
-                seen.add(full_url)
-
-                title_el = card.select_one(".common-item__title")
-                desc_el = card.select_one(".common-item__description")
-                time_el = card.select_one("time.common-item__time")
-
-                published = datetime(year, 1, 1, tzinfo=timezone.utc)
-                if time_el:
-                    m = NEWS_DATE_RE.search(time_el.text)
-                    if m:
-                        try:
-                            published = datetime(
-                                int(m.group(3)), int(m.group(2)),
-                                int(m.group(1)), tzinfo=timezone.utc,
-                            )
-                        except ValueError:
-                            pass
-
-                articles.append({
-                    "url": full_url,
-                    "title": (
-                        title_el.text.strip()
-                        if title_el
-                        else _slug_from_url(full_url)
-                    ),
-                    "description": desc_el.text.strip() if desc_el else "",
-                    "published": published,
-                    "kind": "news",
-                })
-
-        self.helper.log_info(
-            f"Enumerated {len(articles)} news articles "
-            f"({NEWS_YEAR_START}--{current_year})."
-        )
-        return articles
-
-    # ------------------------------------------------------------------ #
-    # Enumeration -- publications
-    # ------------------------------------------------------------------ #
-
-    def _enumerate_publications(self):
-        """Parse the publications listing page via Playwright and extract metadata."""
-        url = f"{self.base_url}/library/publications"  # type: str
         try:
-            if not self._pw_navigate(url):
-                self.helper.log_error(
-                    "Publications page returned non-200 status"
-                )
-                return []
-        except Exception as exc:
-            self.helper.log_error(f"Failed to load publications list: {exc}")
-            return []
+            resp = self.session.get(url, timeout=60)
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            self.log("warning", f"Could not read {url}: {exc}")
+            return None
+        # The pages are UTF-8 but the response header names no charset.
+        return resp.content.decode("utf-8", "replace")
 
-        soup = self._pw_soup()
-        pubs = []  # type: list[dict]
-        seen = set()  # type: set[str]
-
-        for item in soup.select(".research-items-item"):
-            link_el = item.select_one("a.research-items-item__link")
-            if not link_el:
+    def _download_pdf(self, url):
+        """
+        Input:  a publisher PDF URL.
+        Process: GET it, retrying with a growing wait; require a real PDF of
+                 at most MAX_PDF_BYTES.
+        Output: PDF bytes, or None (logged).
+        """
+        reason = ""
+        for attempt in range(1, self.download_retries + 1):
+            if attempt > 1:
+                time.sleep(min(self.request_delay * 2 ** (attempt - 2), 60))
+            try:
+                resp = self.session.get(url, timeout=120)
+                resp.raise_for_status()
+            except requests.RequestException as exc:
+                reason = str(exc)
                 continue
-            href = link_el.get("href", "")  # type: str
-            if not href:
+            if not resp.content.startswith(b"%PDF"):
+                reason = "not a PDF"
+            elif len(resp.content) > MAX_PDF_BYTES:
+                reason = f"larger than {MAX_PDF_BYTES} bytes"
+            else:
+                return resp.content
+            break
+        self.log("warning", f"Publisher PDF not attached ({reason}): {url}")
+        return None
+
+    # ------------------------------------------------------------------ #
+    # Kit hooks
+    # ------------------------------------------------------------------ #
+
+    def fetch_items(self):
+        """
+        Input:  none.
+        Process: read the news listing of this year (and last year in early
+                 January), the publications list and the strategy database.
+        Output: list of item dicts, or None when no listing could be read.
+        """
+        now = datetime.now(timezone.utc)
+        years = sorted({now.year, (now - timedelta(days=14)).year}, reverse=True)
+        strategy_url = f"{self.base_url}/library/strategy-and-governance"
+        sources = [("news", f"{self.base_url}/news/{year}", parse_news, self.base_url) for year in years]
+        sources.append(("publications", f"{self.base_url}/library/publications",
+                        parse_publications, self.base_url))
+        sources.append(("strategies", strategy_url, parse_strategies, strategy_url))
+        items, read_any, self.counts = [], False, {}
+        for label, url, parse, base in sources:
+            page = self._get(url)
+            if page is None:
                 continue
-            full_url = _canonical(self.base_url, href)  # type: str
-            if full_url in seen:
-                continue
-            seen.add(full_url)
+            read_any = True
+            found = parse(page, base)
+            if not found:
+                self.log("warning", f"No items found on {url} (page layout changed?).")
+            self.counts[label] = self.counts.get(label, 0) + len(found)
+            items += found
+        return items if read_any else None
 
-            title_el = item.select_one("h3.research-items-item__title")
-            desc_el = item.select_one(".research-items-item__excerpt")
-            year_el = item.select_one(".research-items-item__year h6")
+    def item_url(self, item):
+        """Input: an item. Output: its page URL."""
+        return item["url"]
 
-            year = datetime.now(timezone.utc).year  # type: int
-            if year_el:
-                try:
-                    year = int(year_el.text.strip())
-                except ValueError:
-                    pass
+    def item_published(self, item):
+        """Input: an item. Output: ISO 8601 date, or None when the site gives none."""
+        return item.get("published")
 
-            pdf_url = None  # type: str | None
-            for file_link in item.select(
-                ".research-items-item__files-list a.tag-item--file"
-            ):
-                fhref = file_link.get("href", "")  # type: str
-                if fhref.lower().endswith(".pdf"):
-                    pdf_url = _canonical(self.base_url, fhref)
-                    break
+    def skip_reason(self, item):
+        """
+        Input:  an item.
+        Process: publisher promotion post (news only), then the freshness gate
+                 on the latest date the item can have; then, unless OpenCTI
+                 already holds it, read its detail page.
+        Output: a reason string, or None when the item may be written.
+        """
+        if item["kind"] == "news" and self.promo_re and self.promo_re.search(item["title"]):
+            return "publisher promotion"
+        fresh, why = is_fresh(item.get("gate"))
+        if not fresh:
+            return why
+        if self.helper is not None and self.helper.api.report.read(id=report_id(item["url"])) is not None:
+            return None  # the kit counts it as already present
+        if item["kind"] != "strategy" and "detail" not in item:
+            page = self._get(item["url"])
+            if page is None:
+                return "detail page unavailable"
+            item["detail"] = parse_detail(page)
+        return None
 
-            pub_month = 6  # type: int
-            if pdf_url:
-                m = re.search(r"/uploads/\d{4}/(\d{2})/", pdf_url)
-                if m:
-                    try:
-                        pub_month = max(1, min(12, int(m.group(1))))
-                    except ValueError:
-                        pass
-
-            focus_areas = []  # type: list[str]
-            for tag in item.select(".tag-item--tags"):
-                inner = tag.select_one("span")
-                if inner and inner.text.strip():
-                    focus_areas.append(inner.text.strip())
-
-            authors = []  # type: list[str]
-            for tag in item.select(".tag-item--authors"):
-                inner = tag.select_one("span")
-                if inner and inner.text.strip():
-                    authors.append(inner.text.strip())
-
-            pubs.append({
-                "url": full_url,
-                "title": (
-                    title_el.text.strip()
-                    if title_el
-                    else _slug_from_url(full_url)
-                ),
-                "description": desc_el.text.strip() if desc_el else "",
-                "published": datetime(year, pub_month, 1, tzinfo=timezone.utc),
-                "kind": "publication",
-                "pdf_url": pdf_url,
-                "focus_areas": focus_areas,
-                "authors": authors,
-            })
-
-        self.helper.log_info(
-            f"Enumerated {len(pubs)} publications "
-            f"({sum(1 for p in pubs if p['pdf_url'])} with native PDF)."
+    def build_article(self, item):
+        """
+        Input:  an item, with its detail page when it was read.
+        Process: title from the page heading (listing title otherwise), the
+                 listing excerpt as the summary, the body, the publisher PDF.
+        Output: Article, with "publisher_pdf" set to a URL or None.
+        """
+        detail = item.get("detail") or {}
+        return Article(
+            url=item["url"],
+            title=detail.get("title") or item["title"],
+            published=item["published"],
+            summary=item["summary"],
+            html=detail.get("html") or item.get("html") or "",
+            text=detail.get("text") or item.get("text") or item["summary"],
+            publisher_pdf=item.get("pdf_url"),
         )
-        return pubs
 
-    # ------------------------------------------------------------------ #
-    # Enumeration -- strategy & governance
-    # ------------------------------------------------------------------ #
-
-    def _enumerate_strategies(self):
-        """Parse the Strategy and Governance page for per-country strategy items."""
-        url = f"{self.base_url}/library/strategy-and-governance"  # type: str
+    def render(self, article):
+        """
+        Input:  an Article.
+        Process: the kit's PDF, then the publisher's PDF when there is one,
+                 kept on the Article for create_report. When the renderer
+                 refuses the page, the publisher's PDF takes its place.
+        Output: (PDF bytes, short), as in the kit.
+        Raises: RendererUnavailable, ContentUnavailable.
+        """
+        url = article.get("publisher_pdf")
         try:
-            if not self._pw_navigate(url):
-                self.helper.log_error(
-                    "Strategy page returned non-200 status"
-                )
-                return []
-        except Exception as exc:
-            self.helper.log_error(f"Failed to load strategy database: {exc}")
-            return []
+            result = super().render(article)
+        except ContentUnavailable:
+            data = self._download_pdf(url) if url else None
+            if data is None:
+                raise
+            return data, False
+        article["publisher_pdf_data"] = self._download_pdf(url) if url else None
+        return result
 
-        soup = self._pw_soup()
-        strategies = []  # type: list[dict]
-        seen = set()  # type: set[str]
-
-        for item in soup.select(
-            ".research-items-item--strategy-documents"
-        ):
-            title_el = item.select_one("h3.research-items-item__title")
-            if not title_el:
-                continue
-            country = title_el.text.strip()  # type: str
-            if not country:
-                continue
-
-            slug = _slugify(country)  # type: str
-            item_url = f"{url}#{slug}"  # type: str
-            if item_url in seen:
-                continue
-            seen.add(item_url)
-
-            orgs = []  # type: list[str]
-            for tag_span in item.select(".tag-item span"):
-                tag_text = tag_span.text.strip()  # type: str
-                if tag_text:
-                    orgs.append(tag_text)
-
-            doc_count = 0  # type: int
-            max_year = 0  # type: int
-            doc_names = []  # type: list[str]
-            for doc_item in item.select(
-                ".strategy-documents-files__document-item"
-            ):
-                doc_count += 1
-                year_el = doc_item.select_one(
-                    "time.strategy-documents-files__document-year"
-                )
-                name_el = doc_item.select_one(
-                    "p.strategy-documents-files__document-name"
-                )
-                if year_el:
-                    try:
-                        yr = int(year_el.text.strip())  # type: int
-                        if yr > max_year:
-                            max_year = yr
-                    except ValueError:
-                        pass
-                if name_el and name_el.text.strip():
-                    doc_names.append(name_el.text.strip())
-
-            pub_year = max_year or datetime.now(timezone.utc).year  # type: int
-            body_html = str(item)  # type: str
-
-            desc_parts = []  # type: list[str]
-            if orgs:
-                desc_parts.append(f"Memberships: {', '.join(orgs)}")
-            desc_parts.append(
-                f"{doc_count} strategy and policy document"
-                f"{'s' if doc_count != 1 else ''}."
-            )
-            for dn in doc_names[:10]:
-                desc_parts.append(f"- {dn}")
-
-            strategies.append({
-                "url": item_url,
-                "title": f"National Cyber Strategy: {country}",
-                "description": "\n".join(desc_parts),
-                "published": datetime(pub_year, 1, 1, tzinfo=timezone.utc),
-                "kind": "strategy",
-                "body_html": body_html,
-                "country": country,
-            })
-
-        self.helper.log_info(
-            f"Enumerated {len(strategies)} strategy country sections."
-        )
-        return strategies
-
-    # ------------------------------------------------------------------ #
-    # Dedup
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _report_id(url):
-        """Generate a deterministic STIX Report ID from a URL via UUID5."""
-        return "report--" + str(uuid.uuid5(uuid.NAMESPACE_URL, url))
-
-    # ------------------------------------------------------------------ #
-    # Content fetching
-    # ------------------------------------------------------------------ #
-
-    def _fetch_article_body(self, url):
-        """Fetch an article detail page via requests and extract title and body HTML."""
-        resp = self.session.get(url, timeout=60)  # type: req.Response
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code} for {url}")
-        soup = BeautifulSoup(resp.text, "html.parser")
-
-        h1 = soup.select_one("h1")
-        title = h1.text.strip() if h1 else ""  # type: str
-
-        article = soup.select_one("article.content-block__wrapper")
-        body_html = str(article) if article else ""  # type: str
-
-        return title, body_html
-
-    # ------------------------------------------------------------------ #
-    # PDF rendering (WeasyPrint)
-    # ------------------------------------------------------------------ #
-
-    def _download_pdf(self, pdf_url):
-        """Download a native PDF file from the given URL."""
-        resp = self.session.get(pdf_url, timeout=120)  # type: req.Response
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"HTTP {resp.status_code} downloading {pdf_url}"
-            )
-        if not resp.content:
-            raise RuntimeError(f"Empty response from {pdf_url}")
-        return resp.content
-
-    # ------------------------------------------------------------------ #
-    # PDF acquisition
-    # ------------------------------------------------------------------ #
-
-    def _acquire_pdfs(self, item):
-        """Acquire all PDFs: rendered always, native PDF for publications when available."""
-        url = item["url"]  # type: str
-        kind = item["kind"]  # type: str
-        pdfs = []  # type: list[tuple[bytes, str]]
-
-        if kind == "strategy":
-            body_html = item.get("body_html", "")  # type: str
-            title = item["title"]  # type: str
-        else:
-            title, body_html = self._fetch_article_body(url)
-            if title:
-                item["_detail_title"] = title
-            title = title or item["title"]
-
-        if body_html:
-            rendered = render_html_to_pdf(
-                title, str(body_html), url, session=self.session, timeout=self.pdf_render_timeout
-            )  # type: bytes | None
-            if rendered:
-                if kind == "strategy":
-                    slug = _slugify(
-                        item.get("country", "country")
-                    )  # type: str
-                else:
-                    slug = _slug_from_url(url)  # type: str
-                pdfs.append((rendered, f"nato-ccdcoe-rendered-{slug}.pdf"))
-
-        if kind == "publication" and item.get("pdf_url"):
+    def create_report(self, article, pdf_bytes):
+        """
+        Input:  an Article and its rendered PDF.
+        Process: the kit's Report, then the publisher's PDF attached as a
+                 second file under its own name with the same marking.
+        Output: the created Report.
+        """
+        report = super().create_report(article, pdf_bytes)
+        data = article.get("publisher_pdf_data")
+        if data:
+            name = urlparse(article["publisher_pdf"]).path.rsplit("/", 1)[-1]
             try:
-                native_bytes = self._download_pdf(
-                    item["pdf_url"]
-                )  # type: bytes
-                native_name = urlparse(
-                    item["pdf_url"]
-                ).path.rsplit("/", 1)[-1]  # type: str
-                pdfs.append((native_bytes, native_name))
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"Native PDF download failed for "
-                    f"{item['pdf_url']}: {exc}"
-                )
+                attach_pdf(self.helper, report["id"], name, data, self.marking_id)
+            except Exception as exc:  # noqa: BLE001 - the Report and its PDF are written
+                self.log("warning", f"Could not attach {name}: {exc}")
+        return report
 
-        if not pdfs:
-            raise RuntimeError(f"No PDFs acquired for {url}")
-
-        return pdfs
-
-    def _acquire_with_retry(self, item):
-        """Attempt PDF acquisition with bounded exponential backoff."""
-        delay = self.request_delay  # type: int
-        for attempt in range(1, self.render_retries + 1):
-            try:
-                return self._acquire_pdfs(item)
-            except Exception as exc:
-                self.helper.log_warning(
-                    f"Attempt {attempt}/{self.render_retries} failed for "
-                    f"{item['url']}: {exc}"
-                )
-                if attempt < self.render_retries:
-                    time.sleep(delay)
-                    delay = min(delay * 2, 60)
-        return []
-
-    # ------------------------------------------------------------------ #
-    # Report creation
-    # ------------------------------------------------------------------ #
-
-    def _create_report(self, item, pdf_list):
-        """Create an OpenCTI Report with external reference and attach all PDFs."""
-        url = item["url"]  # type: str
-        name = item.get("_detail_title") or item["title"]  # type: str
-        description = item["description"]  # type: str
-        if item.get("authors"):
-            description += "\n\nAuthors: " + ", ".join(item["authors"])
-        if item.get("focus_areas"):
-            description += "\n\nFocus areas: " + ", ".join(item["focus_areas"])
-        published = item["published"].strftime(
-            "%Y-%m-%dT%H:%M:%S+00:00"
-        )  # type: str
-
-        ext_ref = self.helper.api.external_reference.create(
-            source_name=self.author_name, url=url,
-            description="Source page on ccdcoe.org",
-        )
-
-        _report_types = classify_report(
-            title=name, description=description, content=description,
-            source="NATO CCDCOE", source_url=url,
-            default_types=[self.report_type],
-        )
-
-        report = self.helper.api.report.create(
-            stix_id=self._report_id(url), name=name,
-            description=description, published=published,
-            report_types=_report_types,
-            confidence=self.confidence, createdBy=self.author_id,
-            objectMarking=[self.marking_id],
-            externalReferences=[ext_ref["id"]], update=True,
-        )
-
-        for pdf_bytes, pdf_name in pdf_list:
-            self.helper.api.stix_domain_object.add_file(
-                id=report["id"], file_name=pdf_name,
-                data=pdf_bytes, mime_type="application/pdf",
-            )
-
-        self.helper.log_info(
-            f"Created {item['kind']} Report ({len(pdf_list)} PDF"
-            f"{'s' if len(pdf_list) != 1 else ''}): "
-            f"{name[:80]} [{item['published'].strftime('%Y-%m-%d')}]"
-        )
-
-    # ------------------------------------------------------------------ #
-    # Run loop
-    # ------------------------------------------------------------------ #
-
-    def _process(self):
-        """Run one full enumeration-and-ingest cycle with Playwright browser."""
-        work_id = self.helper.api.work.initiate_work(
-            self.helper.connect_id, "NATO CCDCOE enumeration run"
-        )  # type: str
-        pw_instance = None
-        browser = None
-        try:
-            pw_instance = sync_playwright().start()
-            browser = pw_instance.chromium.launch(headless=True)
-            context = browser.new_context(user_agent=BROWSER_UA)
-            self._pw_page = context.new_page()
-
-            items = (
-                self._enumerate_news()
-                + self._enumerate_publications()
-                + self._enumerate_strategies()
-            )  # type: list[dict]
-
-            browser.close()
-            pw_instance.stop()
-            browser = None
-            pw_instance = None
-            self._pw_page = None
-
-            self.helper.log_info(f"Total enumerated: {len(items)} items.")
-
-            processed = 0  # type: int
-            skipped = 0  # type: int
-            failed = 0  # type: int
-            for item in items:
-                if self.max_reports and processed >= self.max_reports:
-                    self.helper.log_info(
-                        f"Reached max_reports={self.max_reports}; stopping."
-                    )
-                    break
-
-                url = item["url"]  # type: str
-                if self.helper.api.report.read(
-                    id=self._report_id(url)
-                ) is not None:
-                    skipped += 1
-                    continue
-
-                try:
-                    pdf_list = self._acquire_with_retry(item)  # type: list
-                    if not pdf_list:
-                        failed += 1
-                        continue
-                    self._create_report(item, pdf_list)
-                    processed += 1
-                except Exception as exc:
-                    self.helper.log_warning(
-                        f"Failed to process {url}: {exc}"
-                    )
-                    failed += 1
-
-                time.sleep(self.request_delay)
-
-            msg = (
-                f"Run complete: {processed} created, "
-                f"{skipped} already present, "
-                f"{failed} failed, out of {len(items)} items."
-            )  # type: str
-            self.helper.api.work.to_processed(work_id, msg)
-            self.helper.log_info(msg)
-        except Exception:
-            try:
-                self.helper.api.work.to_processed(
-                    work_id, f"Run failed: {traceback.format_exc()}"
-                )
-            except Exception:
-                pass
-            raise
-        finally:
-            self._pw_page = None
-            if browser:
-                browser.close()
-            if pw_instance:
-                pw_instance.stop()
-
-    def run(self):
-        """Resolve graph references once, then poll forever."""
-        self._resolve_graph_references()
-        self.helper.log_info("NATO CCDCOE connector started.")
-        while True:
-            try:
-                self._process()
-            except Exception as exc:
-                self.helper.log_error(
-                    f"Unhandled error: {exc}\n{traceback.format_exc()}"
-                )
-            time.sleep(self.poll_interval)
+    def describe_cycle(self, items):
+        """Input: the fetched items. Output: per-section counts, for the log."""
+        return ", ".join(f"{label}={count}" for label, count in self.counts.items())
 
 
 if __name__ == "__main__":
     try:
-        CcdcoeConnector().run()
-    except Exception as exc:
+        sys.exit(CcdcoeConnector.main())
+    except Exception as exc:  # noqa: BLE001
         print(f"Fatal: {exc}", file=sys.stderr)
         time.sleep(10)
         sys.exit(1)
