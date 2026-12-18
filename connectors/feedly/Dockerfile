@@ -1,6 +1,6 @@
 FROM python:3.12-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive
-WORKDIR /opt/opencti-feedly-connector
+WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libmagic1 git ca-certificates \
     fontconfig \

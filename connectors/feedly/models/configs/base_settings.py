@@ -8,6 +8,9 @@ class ConfigBaseSettings(BaseSettings):
         env_nested_delimiter="_",
         env_nested_max_split=1,
         frozen=True,
+        # An empty environment variable counts as unset, so an empty value in a
+        # compose template does not hide the value from config.yml or .env.
+        env_ignore_empty=True,
         str_strip_whitespace=True,
         str_min_length=1,
         extra="allow",

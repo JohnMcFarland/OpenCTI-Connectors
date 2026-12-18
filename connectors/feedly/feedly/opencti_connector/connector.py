@@ -13,9 +13,14 @@ from feedly.api_client.session import FeedlySession
 from markdown import markdown
 from pycti import OpenCTIConnectorHelper
 
+# The shared microservices/ package sits next to the connector folder: in the
+# repository that is connectors/, and in the image (connector at /app, package
+# mounted at /microservices) that is /.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
-from microservices.classify_report import classify_report
-from microservices.make_pdf import render_html_to_pdf
+from microservices.classify_report import classify_report  # noqa: E402
+from microservices.make_pdf import render_html_to_pdf  # noqa: E402
+
+DEFAULT_REPORT_TYPE = "open-source-reporting"
 
 # Well-known STIX 2.1 TLP marking definition IDs (stable, spec-defined)
 TLP_MARKING_IDS = {
@@ -56,8 +61,18 @@ class FeedlyConnector:
         self.pdf_render_timeout = pdf_render_timeout
         self.pdf_max_mb = pdf_max_mb
         self.pdf_user_agent = pdf_user_agent
+        # Internal OpenCTI id of the marking, resolved on the first PDF upload.
+        self._file_marking_internal_id: Optional[str] = None
 
     def fetch_and_publish(self, stream_id: str, newer_than: datetime) -> Optional[str]:
+        """
+        Input: a Feedly stream id and the date after which articles are fetched.
+        Process: download and reshape the stream's bundle, check which Reports
+            already exist in OpenCTI, ask the classifier for the type of the new
+            Reports only, send the bundle, then attach PDFs to the new Reports.
+        Output: the newest article published date in the bundle, or None when the
+            bundle is empty.
+        """
         bundle = self.fetch_bundle(stream_id, newer_than)
         if not bundle.get("objects"):
             return None
@@ -66,7 +81,7 @@ class FeedlyConnector:
 
         # Graph-dedup: check which reports already exist before the expensive
         # PDF render.  The bundle push is idempotent (OpenCTI merges by STIX
-        # ID), so we always send it — but skip PDF work for pre-existing reports.
+        # ID), so we always send it - but skip PDF work for pre-existing reports.
         new_meta = []
         for meta in report_meta:
             if self._report_exists(meta["stix_id"]):
@@ -82,6 +97,9 @@ class FeedlyConnector:
                 f"{len(new_meta)} new"
             )
 
+        # Classify only the Reports that are not in the graph yet.
+        _set_report_types(bundle, {meta["stix_id"] for meta in new_meta})
+
         self.cti_helper.send_stix2_bundle(json.dumps(bundle))
 
         if self.attach_pdf and new_meta:
@@ -90,6 +108,14 @@ class FeedlyConnector:
         return _get_last_article_published_date(bundle)
 
     def fetch_bundle(self, stream_id: str, newer_than: datetime) -> dict:
+        """
+        Input: a Feedly stream id and the date after which articles are fetched.
+        Process: download the stream as a STIX bundle and reshape it: summary
+            to content, publisher as author, labels removed, every object but
+            Reports, identities and definitions dropped, marking and confidence
+            applied. The report type is set later, after the duplicate check.
+        Output: the reshaped bundle.
+        """
         bundle = StixIoCDownloader(
             session=self.feedly_session,
             newer_than=newer_than,
@@ -106,9 +132,6 @@ class FeedlyConnector:
         # --- remove auto labels
         _strip_labels(bundle)
 
-        # --- force report type
-        _force_report_type_open_source(bundle)
-
         # --- strip all SDOs and SCOs except report and identity
         _keep_reports_and_identities_only(bundle)
 
@@ -119,7 +142,13 @@ class FeedlyConnector:
         return bundle
 
     def _attach_pdfs(self, report_meta: List[dict]) -> None:
-        """For each report, fetch the article URL, render to PDF, upload to OpenCTI."""
+        """
+        Input: metadata (stix_id, article_url, name) of the Reports new in this run.
+        Process: for each Report, fetch the article URL, render it to PDF, find
+            the Report by its STIX id and upload the PDF with the configured
+            marking on the file itself.
+        Output: None; failures are logged and that Report keeps no PDF.
+        """
         pdf_max_bytes = self.pdf_max_mb * 1024 * 1024
         for meta in report_meta:
             stix_id = meta["stix_id"]
@@ -150,7 +179,15 @@ class FeedlyConnector:
             internal_id = self._resolve_report_id(stix_id, report_name)
             if not internal_id:
                 self.cti_helper.log_info(
-                    f"Report '{report_name}' ({stix_id}) not resolved after retries — likely pre-existing, skipping PDF"
+                    f"Report '{report_name}' ({stix_id}) not resolved after retries - likely pre-existing, skipping PDF"
+                )
+                continue
+
+            file_marking_id = self._resolve_file_marking_id()
+            if not file_marking_id:
+                self.cti_helper.log_error(
+                    f"Marking {self.marking_id} not found in OpenCTI; "
+                    f"PDF for '{report_name}' not uploaded"
                 )
                 continue
 
@@ -161,6 +198,7 @@ class FeedlyConnector:
                     file_name=file_name,
                     data=io.BytesIO(pdf_bytes),
                     mime_type="application/pdf",
+                    fileMarkings=[file_marking_id],
                 )
                 self.cti_helper.log_info(
                     f"Attached PDF '{file_name}' to report '{report_name}'"
@@ -169,6 +207,25 @@ class FeedlyConnector:
                 self.cti_helper.log_error(
                     f"PDF upload failed for '{report_name}': {e}"
                 )
+
+    def _resolve_file_marking_id(self) -> Optional[str]:
+        """
+        Input: none; uses the configured marking's STIX id.
+        Process: read the marking definition from OpenCTI once and keep its
+            internal id; a failed read is tried again on the next call.
+        Output: the internal id to pass as the file marking, or None when the
+            marking cannot be read.
+        """
+        if self._file_marking_internal_id:
+            return self._file_marking_internal_id
+        try:
+            marking = self.cti_helper.api.marking_definition.read(id=self.marking_id)
+        except Exception as e:
+            self.cti_helper.log_error(f"Marking lookup failed: {e}")
+            return None
+        if marking and marking.get("id"):
+            self._file_marking_internal_id = marking["id"]
+        return self._file_marking_internal_id
 
     def _render_pdf(self, url: str) -> bytes:
         """Fetch article HTML and render to PDF via the shared microservice."""
@@ -200,17 +257,15 @@ class FeedlyConnector:
 
     def _resolve_report_id(self, stix_id: str, report_name: str, retries: int = 12, delay: float = 5.0) -> Optional[str]:
         """
-        Resolve a report to its OpenCTI internal ID.
-
-        Strategy (in order):
-        1. standard_id exact match — fast path for clean ingestions
-        2. name exact match — catches worker re-derived STIX ID divergence
-           (e.g. Unicode normalisation differences in deterministic UUIDs)
-
-        Retries handle async bundle processing lag.
+        Input: the Report's STIX id, its name (for log lines only), the number
+            of tries and the delay between them in seconds.
+        Process: look the Report up by standard_id, retrying while the bundle
+            is still being processed. There is no lookup by name, so a PDF is
+            never attached to another Report that has the same title.
+        Output: the Report's internal OpenCTI id, or None when it is not found
+            after all tries.
         """
         for attempt in range(retries):
-            # --- Pass 1: standard_id exact match ---
             try:
                 result = self.cti_helper.api.report.read(
                     filters={
@@ -224,27 +279,6 @@ class FeedlyConnector:
             except Exception as e:
                 self.cti_helper.log_info(
                     f"standard_id lookup attempt {attempt + 1}/{retries} failed: {e}"
-                )
-
-            # --- Pass 2: name exact match (handles UUID divergence) ---
-            try:
-                result = self.cti_helper.api.report.read(
-                    filters={
-                        "mode": "and",
-                        "filters": [{"key": "name", "values": [report_name]}],
-                        "filterGroups": [],
-                    }
-                )
-                if result and result.get("id"):
-                    self.cti_helper.log_info(
-                        f"Resolved report '{report_name}' via name fallback "
-                        f"(stix_id mismatch: connector={stix_id}, "
-                        f"opencti={result.get('standard_id')})"
-                    )
-                    return result["id"]
-            except Exception as e:
-                self.cti_helper.log_info(
-                    f"name lookup attempt {attempt + 1}/{retries} failed: {e}"
                 )
 
             if attempt < retries - 1:
@@ -395,9 +429,21 @@ def _keep_reports_and_identities_only(bundle: dict) -> None:
     bundle["objects"] = new_objects
 
 
-def _force_report_type_open_source(bundle: dict) -> None:
+def _set_report_types(bundle: dict, new_report_ids: Set[str]) -> None:
+    """
+    Input: the reshaped bundle and the STIX ids of the Reports that are not in
+        OpenCTI yet.
+    Process: for each new Report, ask the classifier for the report type
+        (default open-source-reporting). Reports already in OpenCTI are not
+        classified again, and their report_types is left out of the bundle so
+        the type set when they were created is kept.
+    Output: None; the bundle is changed in place.
+    """
     for o in bundle.get("objects", []):
         if o.get("type") == "report":
+            if o.get("id") not in new_report_ids:
+                o.pop("report_types", None)
+                continue
             _ext_url = ""
             for _ref in (o.get("external_references") or []):
                 if _ref and _ref.get("url"):
@@ -409,7 +455,7 @@ def _force_report_type_open_source(bundle: dict) -> None:
                 content=o.get("content", ""),
                 source="Feedly",
                 source_url=_ext_url,
-                default_types=["Open Source Report"],
+                default_types=[DEFAULT_REPORT_TYPE],
             )
 
 

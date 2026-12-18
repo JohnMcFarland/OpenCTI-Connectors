@@ -59,34 +59,42 @@ class ConfigLoader(ConfigBaseSettings):
         env_settings: PydanticBaseSettingsSource,
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
-    ) -> tuple[PydanticBaseSettingsSource]:
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """
+        Input: the settings class and the default sources from pydantic-settings.
+        Process: layer the sources, highest priority first: environment
+            variables, then a .env file in the connector folder if present,
+            then config.yml in the connector folder if present. A value missing
+            from a higher source is taken from the next one.
+        Output: the ordered tuple of sources.
+        """
         env_path = Path(__file__).parents[2] / ".env"
         yaml_path = Path(__file__).parents[2] / "config.yml"
 
+        sources: list[PydanticBaseSettingsSource] = [
+            EnvSettingsSource(
+                settings_cls,
+                env_ignore_empty=True,
+            ),
+        ]
         if env_path.exists():
-            return (
+            sources.append(
                 DotEnvSettingsSource(
                     settings_cls,
                     env_file=env_path,
                     env_ignore_empty=True,
                     env_file_encoding="utf-8",
-                ),
+                )
             )
-        elif yaml_path.exists():
-            return (
+        if yaml_path.exists():
+            sources.append(
                 YamlConfigSettingsSource(
                     settings_cls,
                     yaml_file=yaml_path,
                     yaml_file_encoding="utf-8",
-                ),
+                )
             )
-        else:
-            return (
-                EnvSettingsSource(
-                    settings_cls,
-                    env_ignore_empty=True,
-                ),
-            )
+        return tuple(sources)
 
     def model_dump_pycti(self) -> dict[str, Any]:
         return self.model_dump(mode="json", context={"mode": "pycti"})
