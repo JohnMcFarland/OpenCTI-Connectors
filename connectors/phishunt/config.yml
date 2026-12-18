@@ -1,0 +1,18 @@
+# Defaults only. Credentials and instance values come from environment
+# variables (docker-compose.override.yml), which take precedence.
+opencti:
+  url: ''
+  token: ''
+connector:
+  id: ''
+  type: 'EXTERNAL_IMPORT'
+  name: 'phishunt.io'
+  scope: 'phishunt'
+  log_level: 'info'
+phishunt:
+  feed_url: 'https://phishunt.io/feed.json'
+  poll_interval: 21600
+  max_sites: 0
+  min_score: 0
+  shared_hosts: ''
+  state_file: '/state/sent.json'

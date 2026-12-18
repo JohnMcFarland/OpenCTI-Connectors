@@ -1,0 +1,27 @@
+# phishunt.io OpenCTI connector - template compose file.
+# Contains no credentials or instance-specific values; a local
+# docker-compose.override.yml supplies them and is never committed.
+services:
+  phishunt:
+    build: .
+    container_name: opencti-connector-phishunt
+    volumes:
+      # URLs already sent today; survives restarts.
+      - ./state:/state
+    environment:
+      - OPENCTI_URL=
+      - OPENCTI_TOKEN=                          # token of the connector's service account
+      - CONNECTOR_ID=                           # generate once: uuidgen
+      - CONNECTOR_TYPE=EXTERNAL_IMPORT
+      - CONNECTOR_NAME=phishunt.io
+      - CONNECTOR_SCOPE=phishunt
+      - CONNECTOR_LOG_LEVEL=info
+      - CONNECTOR_POLL_INTERVAL=21600           # seconds between polls (6h)
+      - CONNECTOR_DRY_RUN=false                 # true = print counts only, write nothing
+      - PHISHUNT_FEED_URL=https://phishunt.io/feed.json
+      - PHISHUNT_MAX_SITES=0                    # 0 = unlimited; sites per day, for a bounded test
+      - PHISHUNT_MIN_SCORE=0                    # drop sites scored below this
+      - PHISHUNT_SHARED_HOSTS=                  # hosts written as Url only; empty = built-in list
+      - PHISHUNT_STATE_FILE=/state/sent.json
+    restart: always
+    mem_limit: 256m
