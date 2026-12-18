@@ -133,7 +133,7 @@ def live(existing=()):
     with patch.dict("os.environ", {"CONNECTOR_REQUEST_DELAY": "0"}):
         c = CcdcoeConnector(dry_run=True)
     c.helper = MagicMock()
-    c.helper.api.report.read.side_effect = lambda id: {"report_types": []} if id in existing else None
+    c.helper.api.report.read.side_effect = lambda id, **kw: {"report_types": []} if id in existing else None
     c.helper.api.report.create.return_value = {"id": "R"}
     c.author_id, c.marking_id = "A", "M"
     this_month = NOW.strftime("%Y/%m")
