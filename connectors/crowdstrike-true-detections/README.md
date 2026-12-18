@@ -5,6 +5,8 @@ OpenCTI. Each detection becomes an Incident (alert) linked to the affected host,
 details, the files, processes and user involved, and the ATT&CK tactic and technique. Each run
 collects everything it touched in one Report, with the raw detection data attached.
 
+**Status:** Not deployed: it needs a vendor API account that is not currently available.
+
 - Source: the CrowdStrike Falcon Detects API (`QueryDetects`, then `GetDetectSummaries`), through
   the `crowdstrike-falconpy` library. Needs a Falcon API client id and secret.
 - Connector type: `EXTERNAL_IMPORT`. Checks every 15 minutes and runs once the interval has
@@ -138,11 +140,12 @@ code does not read them.
 1. Create a Falcon API client with read access to detections.
 2. In OpenCTI, create the two author identities "Crowdstrike" and "Crowdstrike Endpoint
    Detection", and make sure every marking you configure exists.
-3. Build the image from this folder (`docker build -t connector-crowdstrike-true-detections .`);
-   the compose file uses that image name.
+3. Build the image from this folder (`docker compose build`, or
+   `docker build -t connector-crowdstrike-true-detections .`); the compose file uses that
+   image name.
 4. Mount the shared `microservices/` folder at `/microservices` in the container. The code
-   imports the classifier helper from there at startup; the provided compose file does not
-   mount it yet.
+   imports the classifier helper from there at startup; the provided compose file mounts it
+   from `../microservices`.
 5. Set the variables in an uncommitted override or `.env`. Use restrictive markings
    (for example TLP:RED) for `..._DEFAULT_MARKING_DEFINITIONS`: these objects describe your own
    hosts and users.
@@ -206,7 +209,6 @@ code does not read them.
 | Exits with "No marking definition exists" | A configured marking name is wrong |
 | Exits with `ModuleNotFoundError: microservices` | The shared folder is not mounted at `/microservices` |
 | Works complete with 0 detections while Falcon shows new ones | Wrong or expired API credentials, missing API scope, or the Detects API not available for the tenant (the error is not surfaced) |
-| Exits at start with a `ValueError` about `1,` | The interval came from the sample `src/config.yml`, whose value `1,` is not a number; set `CROWDSTRIKE_TRUE_DETECTIONS_INTERVAL` in the environment |
 
 ## Known limitations
 
@@ -224,10 +226,8 @@ code does not read them.
 - **No pagination.** At most 9,999 detection ids are read per run.
 - **The raw JSON file is not marked.** The attached `_raw_data.json` is uploaded without a file
   marking of its own, although it holds the full detection data.
-- **Startup dependencies.** The two author identities must exist beforehand, and the shared
-  `microservices/` folder must be mounted; neither is set up by the provided files.
-- The sample `src/config.yml` has `interval:  1,`, which YAML reads as the text `1,`, not a
-  number. Set the interval in the environment.
+- **Startup dependencies.** The two author identities must exist beforehand; the provided
+  files do not create them.
 - The Dockerfile uses Python 3.9 on Alpine; the pinned versions are `pycti==6.2.7` and
   `crowdstrike-falconpy==1.2.16`.
 - The Report has no deterministic id, and its published date is the run time, not the detection

@@ -1,7 +1,11 @@
 version: '3'
 services:
   connector-cpe:
+    build: .
     image: connector-crowdstrike-true-detections
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
     environment:
       - OPENCTI_URL=ChangeMe
       - OPENCTI_TOKEN=ChangeMe

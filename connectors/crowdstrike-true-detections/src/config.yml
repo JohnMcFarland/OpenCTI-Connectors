@@ -13,7 +13,7 @@ connector:
   log_level: 'info'
 
 crowdstrike_true_detections:
-  interval:  1,
+  interval: 1
   client_id: 'CHANGEME'
   client_secret: 'CHANGEME'
   organization_name: 'ChangeMe'
