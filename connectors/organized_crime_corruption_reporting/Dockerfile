@@ -1,14 +1,18 @@
-# OCCRP-LIVEPDF-V1: PDFs are rendered by the pdf-renderer service, so this
-# connector no longer needs WeasyPrint or its pango/cairo stack.
+# Organized Crime and Corruption Reporting Project connector.
+#
+# No browser and no PDF library in this image: the article pages are
+# read over plain HTTP and the PDF is made by the shared pdf-renderer service.
+# The shared microservices/ package is volume-mounted read-only at
+# /microservices, the parent of /app, where main.py looks for it. Required.
 FROM python:3.11-slim
 
-# libmagic1 before pip (python-magic, a pycti dependency, loads it at import).
+# libmagic1: required by python-magic, a pycti dependency. Installed before pip.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libmagic1 && rm -rf /var/lib/apt/lists/*
+    libmagic1 \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
-COPY . .
+COPY main.py config.yml ./
 CMD ["python", "main.py"]
