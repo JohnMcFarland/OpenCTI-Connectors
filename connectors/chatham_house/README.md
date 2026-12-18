@@ -1,120 +1,275 @@
 # Chatham House connector
 
-External-import connector that creates one container-only OpenCTI **Report**
-per Chatham House article, with the live article attached as one rendered PDF.
-Added from the Crucible proposed-sources list.
+Imports new articles from [Chatham House](https://www.chathamhouse.org) (the Royal Institute of
+International Affairs), a London-based policy institute, into OpenCTI. Each article becomes one
+Report with a rendered PDF of the live article page attached.
 
-| | |
+- Source: two RSS feeds, public, no account needed: the "What's New" feed
+  (`/path/whatsnew.xml`) and The World Today magazine feed (`/path/95/feed.xml`).
+- Connector type: `EXTERNAL_IMPORT`. Runs every 30 minutes by default.
+- Output: Report containers only (no entities, observables or relationships).
+- A self-contained connector (one `main.py`). It uses the shared `microservices/` package for
+  the PDF client and the report-type classifier, but not the connector kit.
+
+## Expected utility
+
+- **Coverage:** international affairs and geopolitics: expert comment, news releases, research
+  summaries and The World Today magazine, across Europe, Russia and Eurasia, the Middle East,
+  Africa, Asia, the Americas, energy, climate, trade and technology policy.
+- **Analyst use:**
+  - background and expert framing for products on states, conflicts and regions;
+  - timelines of how a leading policy institute read an event as it unfolded;
+  - sourcing finished products with a citable article URL and a preserved copy of the text.
+- **Why a PDF:** web pages change, move or disappear. The attached PDF is the page as it stood
+  when imported, so a citation can still be checked later.
+- **What it is not:** no indicators and no structured threat data. It is policy analysis for
+  reading, search and citation. Entity extraction, if wanted, is left to enrichment downstream.
+
+## Design philosophy
+
+- **One article, one Report.** The Report is a container for the source document: an external
+  assertion of what the publisher said. It adds no labels, entities, observables, relationships
+  or sightings. Feed categories are not collection requirements, so they never become labels.
+- **Feed for discovery, live page for the PDF.** The feed says what is new. The PDF is the live
+  article page, rendered by the shared `pdf-renderer` service with selectors chosen for this
+  site, so the PDF shows the full article rather than a feed teaser.
+- **Articles, not events.** The What's New feed mixes articles with event listings, podcasts
+  and video episodes, recurring newsletters and shop notices. These are not reporting, so they
+  are dropped by URL and title rules before any graph query or render.
+- **No feed author on the PDF.** The feed's `dc:creator` is a site login, not the writer, so it
+  is never printed. The rendered page keeps its own author block.
+- **Dedup from the graph, not a state file.** An article counts as imported when an External
+  Reference with its URL exists and some Report cites it. There is nothing to lose or corrupt
+  on disk. An article already imported by another connector under the same URL is not
+  duplicated, and a reference left behind by a failed write does not block a retry. New Reports
+  also get a deterministic id from the URL.
+- **Light on the platform.** Dedup takes at most two batched, exact-match queries per poll. A
+  work record is opened only when there is something new, so idle polls write nothing. Each new
+  article is one create call with the PDF attached inline. The full text lives only in the PDF,
+  not in the indexed Report.
+- **Never invent a date.** The Report's published date is the article's own date. If the feed
+  has none, the article page is read for it; if there is still none, the item is skipped rather
+  than stamped with the import time.
+- **Failures are sorted by cause.** A renderer outage is not the article's fault: the poll
+  stops and every item waits, with no attempt counted. A site failure is retried on later polls
+  up to a cap. A page that has no usable article still gets its Report, without a PDF.
+- **Only the publisher's own links.** Feed links are accepted only as https URLs on the site's
+  own host, so a malformed or hijacked feed item cannot make the renderer fetch an arbitrary
+  URL.
+- **Recent only.** Items older than 30 days are skipped. There is no archive backfill, so a
+  first run never floods the platform.
+- **Shared template.** The code is a single-file template used by several site connectors. It
+  also supports sitemap, listing-page and JSON discovery, but this connector uses only its
+  feed.
+
+## What it does
+
+On every poll the connector:
+
+1. Fetches each configured feed (comma-separated, RSS 2.0 or Atom) and merges them, one item
+   per link. Broken XML (bare ampersands, HTML entities, control characters) is repaired before
+   parsing. Links are normalized to https, with the fragment and `utm_*` parameters removed;
+   links on other hosts are dropped.
+2. Applies the scope rules. It skips:
+   - links matching `/events/|podcast|videocast` (event listings, audio and video);
+   - titles starting with `Africa Aware`, `The Climate Briefing` or `Gifts now available`;
+   - items older than `CHATHAM_HOUSE_MAX_AGE_DAYS` (30 days).
+3. Looks up which of the remaining links are already imported (External References by URL, then
+   the Reports citing them) and drops those.
+4. For an item with no date or title, reads the article page for them and applies the scope
+   rules again. At most 50 such page reads happen per poll.
+5. If anything is new, opens a work record. For each new item:
+   - renders the live page through the `pdf-renderer` service, content `main.main-layout`
+     (fallbacks `article.content-layout`, `.wysiwyg`), with newsletter sign-up slices, trailing
+     promo slices, in-body "Related work" boxes and pull quotes, and hidden utility blocks
+     removed;
+   - takes the feed summary as the description, or the page's own meta description when the
+     feed has none;
+   - when a classifier service is configured, sends it the full article text (the feed's full
+     text if it has it, else the page text) and uses the returned report type;
+   - creates the External Reference and the Report with the PDF attached, then waits
+     `CHATHAM_HOUSE_REQUEST_DELAY` seconds.
+6. Stops early at `CHATHAM_HOUSE_MAX_REPORTS`, if set, or when the renderer is unavailable.
+7. Closes the work with the counts, then sleeps `CHATHAM_HOUSE_POLL_INTERVAL` seconds (1800 by
+   default).
+
+## What it creates in OpenCTI
+
+| Field | Value |
 |---|---|
-| Source | `https://www.chathamhouse.org/path/whatsnew.xml,https://www.chathamhouse.org/path/95/feed.xml` |
-| Collection | Feed only, new posts only. No backfill. |
-| Default poll | every 30 minutes |
-| Dedup | Graph-driven by External Reference URL (cited by a Report). No state file. |
-| PDF | One per Report, live article via the house `pdf-renderer` client (`microservices/make_pdf.py`, `PDF_RENDERER_URL`); content `main.main-layout` |
-| Author | `Chatham House` Organization |
-| Marking / confidence | TLP:CLEAR / 50 |
-| report_type | From the Crucible Collector (`CRUCIBLE_COLLECTOR_URL`); `open-source-reporting` when unset or on error |
-| Graph objects | Report + External Reference + attached PDF only. No Labels, entities, Observables or Relationships. |
+| Name | The feed title (the page title, or the URL, when the feed has none) |
+| Published | The article's date from the feed, or from the page (UTC) |
+| Description | The feed summary as plain text (a WordPress "The post ... appeared first on ..." line removed), or the page's meta description. At most 2,000 characters. |
+| Author | Organization "Chatham House" |
+| Marking | TLP:CLEAR, on the Report and on the file |
+| Confidence | 50 |
+| External reference | The article URL, source "Chatham House" |
+| File | `chatham_house-rendered-<slug>.pdf`, at most 25 MB |
+| Report type | From the classifier service when `CRUCIBLE_COLLECTOR_URL` is set; otherwise, or on any classifier error, `open-source-reporting` |
+| Id | `uuid5(NAMESPACE_URL, article URL)` |
 
-Drupal site; feeds from the /rss-feeds page. Primary 'What's New' feed (50
-items, ~27 days, ~1.8/day) mixes Expert comment (~46%), events
-(/events/all/..., ~26%), audio/video episodes (~16%) and news releases (~12%);
-<description> carries the full rendered teaser+body HTML with the content-type
-label in the 2nd <span>. dc:creator is a Drupal login (jon.wallace,
-thilton.drupal, Anonymous) - not the author. No <category>. Second feed
-path/95 = The World Today magazine (not in whatsnew). Research papers did not
-appear in whatsnew in 27 days and the research-paper feed (path/93) is stale -
-research coverage via feed is weak. main.main-layout = hero
-(title/dek/type/date) + author block + .wysiwyg body; research-paper pages are
-landing summaries of the PDF (~780 words). Crawl-delay 10.
+No labels, entities, observables, relationships or sightings are created.
 
-## Scope
+## Errors and retries
 
-Checked before dedup, so out-of-scope items cost no graph queries or renders.
+| Situation | What happens |
+|---|---|
+| One of several feeds fails | The other feeds are used; the failure is logged. |
+| Every feed fails, or the feed cannot be parsed | The poll is skipped and nothing is written. |
+| The External Reference lookup fails | The whole poll is skipped, so nothing can be duplicated. |
+| The citing-Report lookup fails | Every matching reference counts as imported (never duplicate). |
+| PDF renderer down, busy, timed out, 5xx or returns a non-PDF | Retried `CHATHAM_HOUSE_RENDER_RETRIES` times with a doubling backoff (capped at 30 seconds). If it persists, the poll stops; the remaining items wait for the next poll, with no attempt counted against them. |
+| The site fails for an item (navigation failure, HTTP 429 or 5xx from the site, a bot challenge) | Nothing is written; the item is retried on later polls, up to 5 polls in a row, then given up. |
+| Page reached but no usable article (renderer 403/422), or a PDF over 25 MB | The Report is created without a PDF and a warning is logged. |
+| A page read for a missing date or title fails | Treated as a site failure: retried on later polls. |
+| No usable date, even from the page | The item is skipped for the life of the process. |
+| Classifier error or timeout | The Report gets `open-source-reporting`; a warning is logged. |
+| Any other error on one item | Logged and counted as a retryable failure; the poll goes on. |
+| None of the feed items was already imported | A warning says posts may have scrolled off the feed between polls. |
+| The TLP marking cannot be found at start | The connector refuses to start. |
+| The report type cannot be registered at start | A warning only. |
 
-- Skipped titles matching `^(Africa Aware|The Climate Briefing|Gifts now available)\b`.
-- Skipped links matching `/events/|podcast|videocast`.
-- Items published more than 30 days ago are skipped (`max_age_days`, `CHATHAM_HOUSE_MAX_AGE_DAYS`; 0 = no limit).
+The permanent-skip list and the retry counters are kept in memory, so a restart clears them.
 
-## Data model
+## Settings
 
-- A Report is an external assertion ("what the world says"). No Incident
-  Response containers or Sightings are created.
-- `published` is the article's own date from the feed. Items without a
-  parseable date are skipped, never stamped with ingestion time.
-- Feed categories are not collection requirements, so they are never applied as
-  Labels.
+Environment variables override `config.yml` (section `chatham_house`). An empty variable falls
+back to the default.
 
-## Report type (Crucible Collector)
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | - | Platform address and the connector account's token |
+| `CONNECTOR_ID` | - | A UUID, generated once |
+| `CONNECTOR_NAME`, `CONNECTOR_SCOPE` | `Chatham House`, `chatham_house` | Connector name and scope |
+| `CONNECTOR_LOG_LEVEL` | `info` | |
+| `CHATHAM_HOUSE_FEED_URL` | the two Chatham House feeds | One or more feed URLs, comma-separated |
+| `CHATHAM_HOUSE_POLL_INTERVAL` | `1800` | Seconds between polls |
+| `CHATHAM_HOUSE_REQUEST_DELAY` | `10` | Seconds between articles and page reads; also the start of the render backoff |
+| `CHATHAM_HOUSE_MAX_REPORTS` | `0` | New Reports per poll; 0 = no limit, 3 for a first test |
+| `CHATHAM_HOUSE_MAX_AGE_DAYS` | `30` | Skip items older than this; 0 = no limit |
+| `CHATHAM_HOUSE_RENDER_RETRIES` | `3` | Render attempts while the renderer is unavailable |
+| `CHATHAM_HOUSE_PDF_RENDER_TIMEOUT` | `120` | Seconds per render |
+| `CHATHAM_HOUSE_CONFIDENCE` | `50` | |
+| `CHATHAM_HOUSE_REPORT_TYPE` | `open-source-reporting` | Default report type |
+| `CHATHAM_HOUSE_TLP` | `TLP:CLEAR` | |
+| `CHATHAM_HOUSE_AUTHOR_NAME` | `Chatham House` | Author Organization |
+| `PDF_RENDERER_URL` | `http://pdf-renderer:8000` | The shared PDF service |
+| `CRUCIBLE_COLLECTOR_URL` | empty | Base URL of a report-type classifier service; empty = default type only, no call made |
+| `CRUCIBLE_CLASSIFY_TIMEOUT` | `30` | Seconds per classifier call |
 
-When `CRUCIBLE_COLLECTOR_URL` is set, each new article is POSTed through the
-shared `microservices/classify_report.py` helper to
-`$CRUCIBLE_COLLECTOR_URL/classify` with its title, feed summary, URL and the
-full article text (the feed's full text where the feed has it, otherwise the
-text of the article page's content element, fetched with one plain GET only
-when the Collector is configured). The returned type becomes
-`report_types`. The article text is sent only to the Collector; it is not
-stored on the Report.
+## Deploying
 
-- The Collector's `collection_requirements` are ignored: Labels are reserved
-  for collection requirements.
-- On Collector error or timeout (`CRUCIBLE_CLASSIFY_TIMEOUT`, default 30s) the
-  Report gets `open-source-reporting` and a WARNING is logged with the source,
-  the report title and the error.
-- With the variable unset, or the shared helper not mounted, no call is made
-  (standalone mode).
+1. Put the folder next to the shared `microservices/` folder in the same compose project. The
+   compose file mounts it read-only at `/microservices`; the connector does not start without
+   it. The `pdf-renderer` service must be on the same Docker network.
+2. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`,
+   `OPENCTI_TOKEN`, `CONNECTOR_ID` and, if used, `CRUCIBLE_COLLECTOR_URL`.
+3. Build and start: `docker compose -f chatham_house/docker-compose.yml up -d --build`.
+4. Start with `CHATHAM_HOUSE_MAX_REPORTS=3` and check the results (see Analyst checks). Then
+   set it to `0`.
+5. No state volume is needed: dedup is read from OpenCTI.
 
-## Elasticsearch footprint
+## Expected volume
 
-- Dedup takes at most two exact-match batched queries per poll (External
-  References by URL, then the Reports citing them), id/url fields only, no
-  full-text search queries.
-- Idle polls write nothing (no work record unless there is something new).
-- One `report.create` per new article with the PDF attached inline (the file
-  marked TLP:CLEAR via `filesMarkings`) and `update=False`, so there are no
-  follow-up file uploads or upsert rewrites.
-- Report descriptions are plain text, capped at 2,000 characters: the feed
-  summary (minus any WordPress "The post ... appeared first on ..." line), or,
-  when the feed has none, the article page's own meta description from one
-  plain GET (the same GET the classifier text uses). Full text stays in the
-  attached PDF. PDFs over 25 MB are not attached.
+- **Feed size:** the What's New feed holds about 50 items covering about four weeks (roughly
+  1.8 items a day). About a quarter are events and about a sixth audio or video, which are
+  skipped, so a typical day writes one or two Reports.
+- **The World Today:** a second, smaller feed of magazine articles that do not appear in What's
+  New.
+- **First run:** only items from the last 30 days that are still in the feed.
+- **Idle polls:** two small lookups at most, and no work record.
 
-## Deduplication
+## Analyst checks
 
-An article counts as ingested when an External Reference with its URL exists
-and some Report cites it. An article already ingested by any connector under
-the same URL is therefore not duplicated, and a reference left
-behind by a failed Report create does not block a retry.
+### It runs
 
-## Failures
+1. **Registered.** Data > Ingestion > Connectors > Chatham House.
+   - *Expect:* active, with "last seen" within the poll interval.
+2. **Runs complete.** Open the connector's works.
+   - *Expect:* a "Chatham House feed poll" work only for polls that found something new,
+     completed without errors. Idle polls leave no work.
+3. **Log.** Read `docker logs <container>`.
+   - *Expect:* at start, the author and marking resolved and the report-type source; per busy
+     poll, a line "Feed returned N items, M new: X created, ...".
+   - *Problems:* repeated feed errors, "pdf-renderer unavailable", or the scrolled-off warning.
 
-- Permanent (no date): skipped for the life of the process.
-- Renderer unavailable (pdf-renderer down, busy, timed out, 5xx) or API error:
-  transient. Nothing is written; retried on later polls while the item is in
-  the feed, up to 5 polls.
-- No usable article (pdf-renderer 422 or 403) or a PDF over 25 MB: the Report
-  is created without a PDF and a WARNING is logged (house policy).
-- If the dedup lookup fails, the whole poll is skipped (nothing written).
-- If no item in a poll was already ingested, the connector warns that posts may
-  have scrolled off the feed between polls.
+### The data is right
 
-## Running
+4. **Fresh articles arrive.** Open a recent in-scope item on the site that is at least one poll
+   interval old. Search its title under Analyses > Reports.
+   - *Expect:* exactly one Report.
+5. **Report fields.**
+   - *Expect:* the title matches, the published date is the article's date, the author is
+     "Chatham House", the marking is TLP:CLEAR and the external reference is the article URL.
+6. **PDF.** Open the attached file.
+   - *Expect:* the full article as on the site, with a title and byline header and without
+     navigation, sign-up boxes or related-story blocks.
+   - A Report without a PDF means the renderer found no usable article; the log says why.
+7. **Events skipped.** Find an event listing (`/events/...`) or a podcast item in the What's
+   New feed.
+   - *Expect:* no Report for it.
+8. **Report type.** With a classifier configured, check a recent Report.
+   - *Expect:* a specific type rather than only `open-source-reporting`.
 
-Self-contained build; the shared `microservices/` package (pdf-renderer
-client and Crucible classifier) is volume-mounted at `/microservices` (see
-`docker-compose.yml`). The `pdf-renderer` service must be on the same Docker
-network (`PDF_RENDERER_URL`, default `http://pdf-renderer:8000`):
+### Nothing is duplicated
 
-```bash
-docker compose -f chatham_house/docker-compose.yml build
-```
+9. **Re-run.** Restart the container.
+   - *Expect:* the next poll finds nothing new for items already imported and opens no work.
+   - Searching one article title still returns exactly one Report.
+10. **Same URL elsewhere.** If another connector imported the same article URL, check it.
+    - *Expect:* no second Report from this connector.
 
-Supply `OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID` and
-`CRUCIBLE_COLLECTOR_URL` through your uncommitted `docker-compose.override.yml`.
-Set `CHATHAM_HOUSE_MAX_REPORTS=3` for a bounded first run and check the PDFs.
+### What failure looks like
+
+| Symptom | Likely cause |
+|---|---|
+| Container restarts in a loop | `microservices/` not mounted, or the TLP marking is missing |
+| No works for a long time while the site has new posts | Feed URL changed or blocked, or every item is out of scope |
+| Works end in error with "pdf-renderer unavailable" | Renderer down or unreachable on the Docker network |
+| Reports without PDFs | The page layout changed and the content selectors no longer match |
+| "posts may have scrolled off the feed" warnings | The poll interval is too long for the feed's size |
+| Every Report stays `open-source-reporting` | Classifier URL empty or unreachable |
+
+## Known limitations
+
+- No archive backfill: items older than 30 days at first run are never imported.
+- Only the feed is read. Items that never appear in it are missed.
+- Research papers rarely appear in the What's New feed, so research coverage through the feed
+  is weak. Research-paper pages are landing summaries of the PDF report, and only that summary
+  is rendered; the full research PDF is not imported.
+- A Report created without a PDF (no usable article) is not revisited later.
+- The classifier call is made inline, so a slow classifier slows each new article by up to
+  `CRUCIBLE_CLASSIFY_TIMEOUT`.
+- There is no dry-run mode; use `MAX_REPORTS=3` for a bounded first run.
+- Article pages are read with a browser User-Agent.
 
 ## Tests
 
-```bash
-python -m pytest -q test_main.py
 ```
+python -m pytest -q test_main.py      # offline; no network
+```
+
+The tests use a saved copy of the site's feed (`tests/feed_sample.xml`). They cover:
+
+- RSS and Atom parsing, date formats, several feeds merged, and one or all feeds failing;
+- link normalization, XML repair and control-character removal;
+- the generic scope rules (category allow, deny and keep, URL and title rules, maximum age),
+  and that out-of-scope items never reach the dedup lookup;
+- this site's own scope rules against real titles and the saved feed sample;
+- the site switches (file name from a numeric id, feed author on the byline, an empty page
+  treated as a retry);
+- written and relative dates, reading a date or title from the page, and the per-poll cap on
+  page reads;
+- the template's other discovery modes (sitemap, listing page, JSON, redirect links), which
+  this connector does not use;
+- dedup by External Reference URL: two batched queries, orphan references retried, references
+  from other connectors counted, and both lookup failures;
+- rendering: selectors and byline, retries, no usable article, a non-PDF answer;
+- the description: the WordPress trailer and the page meta description;
+- writing one item: a single create with the PDF inline, undated items skipped, renderer down,
+  site failures, oversized PDFs and empty titles;
+- startup: a missing marking is fatal, a vocabulary failure is only a warning;
+- classification: feed text preferred, page text as fallback, no call without the classifier,
+  and the article text never stored on the Report;
+- the poll: idle polls write nothing, the report cap, one bad item does not stop the poll, the
+  retry cap, and a renderer outage never gives up on items.
