@@ -1,529 +1,424 @@
 # Silent Push connector
 
-An OpenCTI `EXTERNAL_IMPORT` connector that brings two kinds of Silent Push data
-into OpenCTI as observables. Each kind is a separate **stream** with its own
-Report:
+Imports two kinds of [Silent Push](https://www.silentpush.com) data into OpenCTI as STIX 2.1
+observables. Each kind is a separate stream with its own Reports and work items. The IOFA
+stream brings in Silent Push's own Indicators of Future Attack: domains and IPv4 addresses it
+judges to be attacker infrastructure, often before they are used, read from the two IOFA
+export files and enriched in bulk. The OSINT stream brings in the open-source threat feeds that
+Silent Push collects and enriches (for example CINS Army, Green Snow, Rutgers, blocklist.de and
+TweetFeed), read through Silent Push Feed Scan.
 
-| Stream | What it is | Report |
-| --- | --- | --- |
-| **IOFA** | Silent Push's own **Indicators of Future Attack**: domains and IPs it judges to be attacker infrastructure, often before they are used. 195 global feeds, about 2 million indicators | `Silent Push IOFA \| <feed> \| <date> <time> UTC` |
-| **OSINT** | The **open-source threat feeds** Silent Push collects and enriches, such as CINS Army, Green Snow, Rutgers, blocklist.de and TweetFeed. 28 feeds, of which 8 are excluded by default | `Silent Push OSINT \| <feed> \| <date> <time> UTC` |
+- Source: the Silent Push API (`api.silentpush.com`, `app.silentpush.com`) and the signed S3
+  links it redirects to for the export files. Needs a Silent Push Enterprise subscription with
+  API access, IOFA Exports and Feed Scan.
+- Connector type: `EXTERNAL_IMPORT`. Runs every 12 hours, at 00:00 and 12:00 UTC, plus once at
+  start by default. Both streams run in each slot, IOFA first.
+- Output: Domain-Name, IPv4-Addr, IPv6-Addr and URL observables; Autonomous Systems and
+  Countries; for attributed IOFA feeds, Intrusion Sets, Malware and Tools with Assessment
+  Notes; relationships; and one `observable-feed` Report per source feed per stream per run.
+- Not built on the shared connector kit, and it does not use the `microservices/` package.
 
-Twice a day each stream checks for indicators that are new since its last run,
-and sends only those to OpenCTI.
+## Expected utility
 
-- **What it ingests:** Domain-Name and IPv4-Addr observables from IOFA. Domain-Name,
-  IPv4-Addr, IPv6-Addr and URL observables from OSINT.
-- **How often:** every 12 hours, at 00:00 and 12:00 UTC. Both streams run in
-  each slot, one after the other.
-- **How it groups them:** one `observable-feed` Report per source feed per
-  stream per run, holding that feed's new observables, each IP's Autonomous
-  System and Country with the edges to them, and, for IOFA feeds attributed
-  to an actor, malware or tool, that entity and the observables' `related-to`
-  edges to it. A value listed in several feeds is in each of their Reports.
-- **First run:** IOFA records what already exists and ingests nothing. OSINT
-  takes the last 24 hours (`OSINT_INITIAL_LOOKBACK_HOURS`).
-- **Every later run:** only what is new since the previous successful run.
-- **Independent:** each stream has its own work item and state file. One failing
-  does not stop the other, and either can be switched off.
+- **Coverage:**
+  - IOFA: predictive domains and IPv4 addresses across Silent Push's global IOFA feeds, such as
+    threat-actor and APT infrastructure, C2 frameworks, botnets, bulletproof hosting,
+    phishing and infostealer infrastructure.
+  - OSINT: IPs, domains and URLs newly listed in public blocklists and threat feeds, with
+    Silent Push's score, ASN and country added.
+- **Analyst use:**
+  - check a domain or IP from an investigation against infrastructure Silent Push flags
+    before it is used;
+  - pivot from an observable to the actor, malware or tool its IOFA feed is attributed to, and
+    to its hosting network (AS) and country;
+  - see which feeds list a value and when it was first and last listed (in the observable
+    description);
+  - feed detection: OpenCTI's own rules can promote the observables to Indicators, so scoring
+    and decay stay in one place.
+- **What it is not:** no finished analysis and no Indicators of its own. IOFA attribution is
+  Silent Push's assessment from feed names, not verified by the import, and IOFA entries may
+  not yet have been used in an attack. The Assessment Notes and Report descriptions say so.
 
-## Contents
+## Design philosophy
 
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Configuration](#configuration)
-- [How a run works](#how-a-run-works)
-- [What gets created in OpenCTI](#what-gets-created-in-opencti)
-- [State](#state)
-- [API quota](#api-quota)
-- [Failure handling](#failure-handling)
-- [Logs and monitoring](#logs-and-monitoring)
-- [Scope and limitations](#scope-and-limitations)
-- [Troubleshooting](#troubleshooting)
-- [Development](#development)
+- **Observables, not Indicators.** The connector writes the raw values with
+  `x_opencti_create_indicator` off. Promotion to Indicators is left to the platform's own
+  rules, so detection content is not forked by every feed.
+- **Two independent streams.** IOFA and OSINT have different sources, state and failure modes.
+  Each has its own work item, state and Reports, so one failing never stops the other, and
+  either can be switched off.
+- **Only what is new.** IOFA exports carry no dates and Feed Scan ignores exact timestamps, so
+  "new" means "not handled before". Each stream keeps an append-only file of every value it
+  has handled. A value that leaves a feed and later returns is not ingested again and costs no
+  second enrichment call.
+- **Nothing is lost on failure.** Values are recorded as handled only after the bundle that
+  carries them is sent. The OSINT window moves forward only after every bundle is sent. A
+  failed run is simply repeated by the next one.
+- **No IOFA backlog.** The IOFA exports hold about two million undated values. Ingesting them
+  all would flood the platform with old data and spend the shared API quota, so the first run
+  records the current exports as a baseline and ingests nothing. OSINT works from time, so its
+  first run takes a short lookback (24 hours) instead.
+- **A budget for the shared quota.** Silent Push allows 15,000 API requests a month for the
+  whole organization. IOFA enrichment is capped per run (`SILENT_PUSH_ENRICH_BATCH_BUDGET`);
+  values that do not fit wait for the next run. Domain and IP batches alternate and are
+  shuffled, so neither type, nor a value the API cannot answer, holds the others back.
+- **One Report per source feed.** Each run's observables are grouped by the feed that listed
+  them, so a Report reads as "what this feed added in this slot". A Report also holds each
+  IP's Autonomous System and Country with their edges and, for an attributed IOFA feed, the
+  entity and the edges to it, so the container graph is connected. Numbered parts of one feed
+  (for example "Bulletproof Hosting IPs Part 3") share their base feed's Report.
+- **Reports named for the slot.** `published` is the start of the 12-hour UTC slot, so a run
+  restarted within the same slot adds to the same Report instead of making a second one.
+- **The author is the source.** IOFA objects are authored by the Organization "Silent Push".
+  An OSINT observable is authored by the original feed's publisher (the vendor of its
+  earliest listing), because that is the source of the information; Silent Push still
+  authors the enrichment it adds and the Report. Publishers that are people are
+  Individuals. Authorship is `createdBy` only: no relationship links an observable to its
+  author, and authors are not Report members.
+- **Attribution kept apart from your own.** Intrusion Sets from IOFA feeds are named
+  `<name> (SilentPush)`, so the vendor's attribution never merges silently with intrusion
+  sets you curate. Each attributed entity gets an Assessment Note saying the link is Silent
+  Push's assessment, not independently verified.
+- **Platform markings, fail-closed.** Everything carries the configured TLP, looked up on the
+  platform; the connector will not start if it is missing. The default is TLP:AMBER, because
+  this is a paid feed.
+- **Fail loudly on a changed API.** A truncated or tiny export, a catalog with no feeds,
+  enrichment rows that match nothing sent, or Feed Scan rows out of order stop the stream's
+  run instead of ingesting data without context or marking values handled by mistake.
+- **The API key never leaves Silent Push.** The export links are followed only when they are
+  HTTPS on `silentpush-feeds.s3.amazonaws.com`, and the download is made without the key.
+  Error messages never quote the signed link.
 
-## Requirements
+## What it does
 
-- OpenCTI 6.9 (built against `pycti==6.9.13`).
-- A Silent Push **Enterprise** subscription with API access, IOFA Exports and
-  Feed Scan.
-- The TLP marking you configure must already exist on the platform.
-  `TLP:AMBER` is the default because this is a paid feed.
-- A persistent Docker volume for the connector's state, about 50 MB to start.
-- Outbound HTTPS to `api.silentpush.com`, `app.silentpush.com` and
-  `silentpush-feeds.s3.amazonaws.com`.
-- A few hundred MB of memory during a run.
-
-## Installation
-
-### Docker Compose (recommended)
-
-1. In the Silent Push console, create an API key under
-   **Organization > API Keys**.
-2. In OpenCTI, create a user for the connector with the **Connector** role and
-   copy its token. Generate a UUID for `CONNECTOR_SILENT_PUSH_ID`.
-3. Put the secrets in a `.env` file next to `docker-compose.yml`. Do not commit
-   it.
-
-   ```
-   OPENCTI_URL=http://opencti:8080
-   OPENCTI_TOKEN=<OpenCTI connector token>
-   CONNECTOR_SILENT_PUSH_ID=<UUID>
-   SILENT_PUSH_API_KEY=<Silent Push API key>
-   ```
-
-4. Build and start it:
-
-   ```bash
-   docker compose up -d --build
-   ```
-
-The compose file attaches the named volume `silent-push-state` at `/data`. If
-your OpenCTI runs in another compose project, add the connector to that
-project's network so `OPENCTI_URL` resolves.
-
-### Running without Docker
-
-```bash
-cd src
-pip install -r requirements.txt
-cp config.yml.sample config.yml   # then fill in the values
-python main.py
-```
-
-Set `state_dir` to a directory that survives restarts. Environment variables
-override `config.yml`.
-
-## Configuration
-
-Each setting can be given as an environment variable or in `src/config.yml`.
-
-### OpenCTI and connector
-
-| Variable | `config.yml` | Default | Purpose |
-| --- | --- | --- | --- |
-| `OPENCTI_URL` | `opencti.url` | required | OpenCTI base URL |
-| `OPENCTI_TOKEN` | `opencti.token` | required | Token of the connector's OpenCTI user |
-| `CONNECTOR_ID` | `connector.id` | required | Unique UUID for this connector instance |
-| `CONNECTOR_TYPE` | `connector.type` | `EXTERNAL_IMPORT` | Do not change |
-| `CONNECTOR_NAME` | `connector.name` | `Silent Push` | Name shown in OpenCTI |
-| `CONNECTOR_SCOPE` | `connector.scope` | `silent-push` | Connector scope |
-| `CONNECTOR_LOG_LEVEL` | `connector.log_level` | `info` | `debug`, `info`, `warn` or `error` |
-
-### Silent Push
-
-| Variable | `config.yml` | Default | Purpose |
-| --- | --- | --- | --- |
-| `SILENT_PUSH_API_KEY` | `silent_push.api_key` | required | Sent as the `x-api-key` header to Silent Push only, never to S3 |
-| `SILENT_PUSH_TLP` | `silent_push.tlp` | `TLP:AMBER` | Marking on everything created, for both streams. Looked up on the platform; the connector will not start if it is missing |
-| `SILENT_PUSH_CONFIDENCE` | `silent_push.confidence` | `70` | Confidence on Reports, entities, Notes and relationships |
-| `SILENT_PUSH_INTERVAL_HOURS` | `silent_push.interval_hours` | `12` | Run spacing. Runs land on UTC multiples of this, so use a divisor of 24 |
-| `SILENT_PUSH_RUN_ON_STARTUP` | `silent_push.run_on_startup` | `true` | Also run at start, instead of waiting for the next slot |
-| `SILENT_PUSH_IOFA_ENABLED` | `silent_push.iofa_enabled` | `true` | Run the IOFA stream |
-| `SILENT_PUSH_OSINT_ENABLED` | `silent_push.osint_enabled` | `true` | Run the OSINT stream |
-| `SILENT_PUSH_ENRICH_BATCH_BUDGET` | `silent_push.enrich_batch_budget` | `60` | Most IOFA enrichment API calls per run. Keep `budget x runs per day` within your quota share |
-| `SILENT_PUSH_OSINT_INITIAL_LOOKBACK_HOURS` | `silent_push.osint_initial_lookback_hours` | `24` | How far back OSINT's first run reaches. Later runs ignore it |
-| `SILENT_PUSH_OSINT_EXCLUDE_FEEDS` | `silent_push.osint_exclude_feeds` | see below | Comma-separated open-source feed names to leave out |
-| `SILENT_PUSH_STATE_DIR` | `silent_push.state_dir` | `/data` | Where the state files live. Must be persistent |
-
-`OSINT_EXCLUDE_FEEDS` defaults to the feeds that duplicate connectors you are
-likely to run directly:
-`UrlHaus,FeodoTracker,ThreatFox Official Recent Domains,ThreatFox Recent IPs,ThreatFox Recent URLs,OpenPhish,AlienVault Domain,AlienVault IP`.
-Set it to an empty value to take every open-source feed.
-
-## How a run works
-
-At each slot the IOFA stream runs, then the OSINT stream.
+At each slot (and at start, with `SILENT_PUSH_RUN_ON_STARTUP=true`) the IOFA stream runs, then
+the OSINT stream. Each stream opens a work item named `Silent Push <stream> <slot> UTC`.
 
 ### IOFA stream
 
-1. **Download the exports.** The connector fetches
-   `GET /api/v1/export/iofa-exports/all_iofas_domains.txt/` and
-   `.../all_iofas_ips.txt/`. Silent Push answers with a redirect to a signed,
-   short-lived S3 link. The connector checks that the link is HTTPS on
-   `silentpush-feeds.s3.amazonaws.com` and downloads it without the API key.
-   The two files hold about 2 million bare values and cost one quota request
-   each.
-2. **Find what is new.** Each value is compared with the state file
-   `seen_iofa.txt`. Values already handled are dropped. A value that leaves the
-   export and later returns is not treated as new.
-3. **Load the feed catalogue.** `GET /api/v1/feeds/` gives feed names and
-   tags. Only feeds with category `iofa` are used. This step is skipped when
-   nothing is new.
-4. **Enrich the new values.** They are shuffled and split into batches of up to
-   100 domains (`POST /api/v1/enrich/domain/bulk/`) or 200 IPs
-   (`POST /api/v1/enrich/ipv4/bulk/`). Domain and IP batches alternate so
-   neither type crowds out the other. A run makes at most
-   `ENRICH_BATCH_BUDGET` calls, and the rest wait for the next run.
-5. **Build STIX.** Each value becomes an observable with its score, listing
-   dates, source feeds and, for IPs, its ASN and country. Values from threat
-   actor, C2 framework or botnet feeds are linked to an entity (see below).
-6. **Send and record**, as described below.
+1. **First run only:** downloads both exports, saves them as the baseline in `seen_iofa.txt`
+   and stops, ingesting nothing.
+2. **Downloads the exports.** `GET /api/v1/export/iofa-exports/all_iofas_domains.txt/` and
+   `.../all_iofas_ips.txt/`. Each answers with a redirect to a signed S3 link, which is checked
+   and downloaded without the API key. A truncated download or a file under 1,000 lines fails
+   the run.
+3. **Finds what is new.** Values already in `seen_iofa.txt` are dropped.
+4. **Loads the feed catalog** (`GET /api/v1/feeds/`, every page), keeping feeds of category
+   `iofa`. Skipped when nothing is new.
+5. **Enriches the new values** in batches of up to 100 domains
+   (`POST /api/v1/enrich/domain/bulk/`) or 200 IPs (`POST /api/v1/enrich/ipv4/bulk/`),
+   alternating and shuffled, at most `SILENT_PUSH_ENRICH_BATCH_BUDGET` calls per run.
+6. **Builds STIX** for each value: the observable with its score, feed names and listing
+   dates; for IPs, the AS and Country; for values in attributed feeds, the Intrusion Set,
+   Malware or Tool, its Assessment Note and a `related-to` edge.
+7. **Sends and records:** bundles of up to 1,000 objects, then appends the values to
+   `seen_iofa.txt`.
 
 ### OSINT stream
 
-1. **Find the open-source vendors.** The feed catalogue lists the feeds with
-   category `open_source` and their vendors.
-2. **Work out the window.** On the first run it starts
-   `OSINT_INITIAL_LOOKBACK_HOURS` ago. After that it starts when the previous
-   successful run started, less a one-hour overlap for clock skew and late
-   timestamps. The start of each successful run is kept in the connector's
+1. **Lists the open-source vendors** from the feed catalog (category `open_source`),
+   leaving out vendors whose every feed is excluded.
+2. **Works out the window.** The first run starts `SILENT_PUSH_OSINT_INITIAL_LOOKBACK_HOURS`
+   ago. Later runs start at the previous successful run's start, less a one-hour overlap for
+   clock skew and late timestamps. The start of each successful run is kept in the connector's
    platform state (`osint_last_run`).
-3. **Pull the window through Feed Scan.** Open-source feeds have no export
-   file. The connector queries `POST /app/v1/feed-scan/query-data/` with
+3. **Pulls the window through Feed Scan** (`POST /app/v1/feed-scan/query-data/`), with
    `datasource = ["FEED"] AND feed_scope = ["GLOBAL"] AND vendor = [...] AND first_seen_on >= "now-<N>d"`,
-   sorted newest first, 1,000 rows per page. Feed Scan only accepts whole-day
-   windows, so the connector pages until it passes the exact start time and
-   stops. Rows arrive already enriched, so no enrichment calls are needed.
-4. **Filter.** Rows not in the `open_source` category, and rows from
-   `OSINT_EXCLUDE_FEEDS`, are dropped. A value listed in several feeds becomes
-   one observable that names every feed.
-5. **Drop repeats.** Each value is compared with `seen_osint.txt`, so the
-   overlap, and values a feed re-adds with a fresh timestamp, are never
-   ingested twice.
-6. **Build STIX.** Each value becomes an observable with its score, source feeds
-   and vendors, and for IPv4 its ASN and country.
-7. **Send and record**, as described below. The window's start moves forward
-   only after every bundle is sent.
+   newest first, 1,000 rows a page. Feed Scan only accepts whole-day windows, so the
+   connector pages until it passes the exact start time and stops (at most 500 pages).
+4. **Filters:** rows outside category `open_source`, rows from `SILENT_PUSH_OSINT_EXCLUDE_FEEDS`
+   and unusable values are dropped. A value listed in several feeds becomes one observable that
+   names every feed.
+5. **Drops repeats** already in `seen_osint.txt`, so the overlap and values a feed re-adds with
+   a fresh timestamp are never ingested twice.
+6. **Builds STIX:** the observable with its highest score, feeds and vendors, authored by the
+   earliest-listing vendor; for IPv4, the AS and Country.
+7. **Sends and records** as for IOFA, then moves the window start forward. An empty window
+   does not move it.
 
-### Sending and recording
+### Then
 
-Objects go to OpenCTI in bundles of up to 1,000. Each bundle carries its own
-copy of every feed Report it touches, holding that bundle's observables for
-that feed, so OpenCTI can process them in any order and merges the refs. Values are appended to the stream's state file only
-after their bundle is sent.
+The connector sleeps until the next UTC slot (a multiple of `SILENT_PUSH_INTERVAL_HOURS`).
 
-A stream that finds nothing new creates no Report.
-
-### Report naming
-
-Each Report is named for its stream, source feed and slot (SP-FEED-REPORTS-V1),
-for example:
-
-- `Silent Push IOFA | Threat Actor - FIN7 Domains | 2026-11-07 12:00 UTC`
-- `Silent Push OSINT | CINS Army List IP | 2026-11-07 12:00 UTC`
-
-Values with no named feed go to `Silent Push <stream> | unattributed | <slot>`.
-Feed names are folded to ASCII in the Report name.
-Silent Push splits some large feeds into numbered parts (`Bulletproof Hosting IPs
-Part 3`). Parts share their base feed's Report (`SP-FEED-PARTS-V1`); each
-observable's description still names the exact part.
-
-**Contents (SP-FEED-REPORTS-V2).** Each Report holds its feed's observables
-with their context, so the container graph is connected: each IP's
-Autonomous System and Country with its `belongs-to` and `located-at` edges,
-and, for an IOFA feed Silent Push attributes to an Intrusion Set, Malware or
-Tool, that entity and each observable's `related-to` edge to it. Assessment
-Notes and author identities are sent in the same bundle but are not Report
-members. Large feeds such as Bulletproof Hosting produce large Reports; the
-context is kept on purpose.
-
-`published` is the slot's start time, so a run restarted within the same slot
-adds to the same Report rather than creating a second one.
-
-## What gets created in OpenCTI
-
-IOFA objects are authored by the **Silent Push** Organization identity. OSINT
-observables are authored by the **original feed's publisher** (the feed
-`vendor` of the earliest listing, e.g. CINS or Green Snow), because the author
-is the source of the information; Silent Push still authors the enrichment it
-adds (Autonomous System, Country) and the Report. Publishers that are people,
-such as the TweetFeed author, are Individuals (`INDIVIDUAL_VENDORS` in
-`stix_builder.py`). Authorship is `createdBy` only: no observable is linked to
-its author by a relationship, and author identities are sent in the bundle so
-`createdBy` resolves but are not part of the Report's contents.
-Everything is marked with the configured TLP. No Indicators are created
-(`x_opencti_create_indicator` is off), so promotion to Indicators stays with
-your platform's own rules. No Labels are applied, because feed names are not
-collection requirements.
+## What it creates in OpenCTI
 
 ### IOFA stream
 
 | Silent Push data | OpenCTI |
-| --- | --- |
+|---|---|
 | Export value (domain) | Domain-Name observable |
 | Export value (IPv4) | IPv4-Addr observable |
-| `sp_risk_score` | Observable score (`x_opencti_score`, 0-100) |
+| `sp_risk_score` | Observable score (`x_opencti_score`, clamped to 0-100) |
 | Feed names, feed tags, first and last listed dates | Observable description |
 | `asn`, `asname` (IPv4 only) | Autonomous System, `belongs-to` from the IP |
 | `ip_location.country_code` (IPv4 only) | Country, `located-at` from the IP |
-| Threat actor and APT feeds | Intrusion Set, `related-to` from the observable |
-| C2 framework and RMM feeds | Tool, `related-to` from the observable |
-| Botnet and traffic distribution system feeds | Malware, `related-to` from the observable |
-| Each run | One `observable-feed` Report per source feed, containing that feed's observables, their AS and Country context, its attributed entity and the edges between them |
+| Feeds named `Threat Actor - <name>` or `APT - <name>` | Intrusion Set `<name> (SilentPush)`, `related-to` from the observable |
+| Feeds named `<name> C2` for Cobalt Strike, Sliver, Havoc, Adaptix, and the ScreenConnect RMM feed | Tool (no suffix), `related-to` from the observable |
+| Feeds named `Botnet - <name>`, `Botnet API - <name>` or other `<name> C2` feeds (for example zTDS, Keitaro) | Malware family (no suffix), `related-to` from the observable |
+| Each attributed entity | One Assessment Note, written once and reused |
+| Each run | One `observable-feed` Report per source feed |
 
-Relationships carry the date the value was first listed in that feed as their
-start time. A value listed in both the Domain and IP feed of a pair gets one
-edge to the shared entity, from the earlier listing.
+- The trailing "Domains" or "IPs" of a feed name is dropped, so both feeds of a pair map to one
+  entity. New feeds that follow these name patterns are picked up without a code change. Names
+  are kept as Silent Push writes them, apart from "Fin7" -> "FIN7" and "Cobaltstrike" ->
+  "Cobalt Strike".
+- Relationships start at the date the value was first listed in that feed. A value in both
+  feeds of a pair gets one edge, from the earlier listing.
+- Every other IOFA feed (bulletproof hosting, phishing, infostealers, and so on) gives
+  observables with no entity; the feed names are still in the description.
 
 ### OSINT stream
 
 | Feed Scan data | OpenCTI |
-| --- | --- |
+|---|---|
 | `indicator` with `type` `domain` | Domain-Name observable |
 | `indicator` with `type` `ip` | IPv4-Addr or IPv6-Addr observable |
-| `indicator` with `type` `url` | URL observable |
-| `sp_risk_score` (highest across its feeds) | Observable score (`x_opencti_score`, 0-100) |
+| `indicator` with `type` `url` (http or https, up to 2,048 characters) | URL observable |
+| `sp_risk_score`, highest across its feeds | Observable score |
 | `feed`, `vendor`, `first_seen_on`, `last_seen_on`, tags | Observable description, such as `Listed in open-source feeds collected by Silent Push: CINS Army List IP (CINS)` |
+| Earliest-listing `vendor` | Author of the observable (Organization, or Individual for a known person) |
 | `asn`, `asname` (IPv4 only) | Autonomous System, `belongs-to` from the IP |
 | `ip_location.country_code` (IPv4 only) | Country, `located-at` from the IP |
-| Each run | One `observable-feed` Report per source feed, containing that feed's observables |
+| Each run | One `observable-feed` Report per source feed |
 
-OSINT values are not linked to Intrusion Sets, Tools or Malware: these
-feeds carry no attribution.
+OSINT values are never linked to Intrusion Sets, Malware or Tools: these feeds carry no
+attribution.
 
-**Open-source feeds.** As of November 2026, 13 of the 28 return data through
-Feed Scan:
+### Reports
 
-| Vendor | Feeds | Size |
-| --- | --- | --- |
-| AlienVault | AlienVault IP, AlienVault Domain (excluded by default) | ~29,000, almost all refreshed daily |
-| CINS | CINS Army List IP | ~15,000 |
-| Daniel López | TweetFeed Domains, IPs, URLs | ~7,800 |
-| Green Snow | Green Snow | ~3,600 |
-| Rutgers | Rutgers | ~1,900 |
-| blocklist.de | BlockListIP | ~1,200 |
-| Emerging Threat | Emerging Threat IP | ~500 |
-| OpenPhish | OpenPhish (excluded by default) | ~300 |
-| Greynoise | CVE-2021-44228 log4j scanning IPs | ~150 |
-| MalSilo, Bot Scout, mitchell krogza | small lists | under 20 each |
+| Field | Value |
+|---|---|
+| Name | `Silent Push <IOFA or OSINT> \| <feed> \| <YYYY-MM-DD HH:MM> UTC`; `unattributed` for values with no named feed. Feed names are folded to ASCII. |
+| Published | The start of the slot |
+| Type | `observable-feed` |
+| Contents | The feed's observables, each IP's AS and Country with their edges, and for attributed IOFA feeds the entity and the `related-to` edges. Notes and author identities are sent in the bundle but are not Report members. |
+| Author | Organization "Silent Push" |
+| Id | Derived from the name and the slot |
 
-The abuse.ch feeds (UrlHaus, FeodoTracker, ThreatFox), HybridAnalysis, Maltrail,
-MiraiTracker, Rescure and CyberCure were empty in Feed Scan when tested. The
-connector queries every open-source vendor in the catalogue, so they are picked
-up if Silent Push starts populating them.
+A value listed in several feeds is in each of their Reports. A stream that finds nothing new
+creates no Report.
 
-### IOFA entities
+### Common fields
 
-The entity comes from the feed's name. The trailing "Domains" or "IPs" is
-dropped so both feeds of a pair map to the same entity. New feeds that follow
-the same naming patterns are picked up without a code change.
-
-**Intrusion Sets (28).** Feeds named `Threat Actor - <name>` or
-`APT - <name>` create the Intrusion Set `<name> (SilentPush)`. The suffix keeps
-Silent Push's attribution apart from intrusion sets you curate yourself.
-
-98Shield, APT28, APT34/OilRig, APT35/Charming Kitten, APT42, COLDRIVER,
-DriveSurge, FIN6, FIN7, Gamaredon, Ghostwriter, HellHounds, Huione Group, IVAN,
-Kimsuky, Lazarus, Moonstone Sleet, Patchwork,
-Pointe Fisher (Suspected UAC-0195 / UNC5792), PoisonSeed,
-Salt Typhoon / UNC4841, Sapphire Sleet, Scattered Lapsus$ Hunters (SLSH),
-Silver Dragon, Storm-1679 Disinformation, UAC-0195, Verb0, la02.
-
-Names are kept as Silent Push writes them, apart from correcting "Fin7" to
-"FIN7". So `Pointe Fisher (Suspected UAC-0195 / UNC5792) (SilentPush)` and
-`UAC-0195 (SilentPush)` are separate Intrusion Sets; merge them in OpenCTI if
-you treat them as one.
-
-**Tools (5).** Dual-use software attackers run, which the data model classes as
-Tool. Created without a suffix.
-
-| Feed | Tool |
-| --- | --- |
-| Cobaltstrike C2 | Cobalt Strike |
-| Sliver C2 | Sliver |
-| Havoc C2 | Havoc |
-| Adaptix C2 | Adaptix |
-| Screen Connect RMM leveraged by Threat Actors | ScreenConnect |
-
-**Malware (5).** Created as malware families, without a suffix.
-
-| Feed | Malware |
-| --- | --- |
-| Botnet - Nosviak4 C2 | Nosviak4 |
-| Botnet - Socks5Systemz | Socks5Systemz |
-| Botnet API - TCPSYN | TCPSYN |
-| Keitaro C2 | Keitaro |
-| zTDS C2 | zTDS |
-
-Every other IOFA feed, such as bulletproof hosting, phishing and infostealer
-feeds (including `Infostealer - Lumma C2`), gives observables with no entity.
-Their feed names still appear in the observable description.
-
-An entity appears only once an indicator from its feed arrives. Small feeds can
-take weeks to show up.
-
-**Assessment Notes.** Each Intrusion Set, Tool and Malware gets an Assessment
-Note saying the link is Silent Push's own attribution, that it has not been
-independently verified, and that IOFA entries are predictive. The Note is
-written once and reused on later runs.
+- Marking: `SILENT_PUSH_TLP` on everything.
+- Confidence: `SILENT_PUSH_CONFIDENCE` (70) on Reports, entities, Notes and relationships.
+- All ids are deterministic, so re-sending the same data updates the same objects.
+- No Labels: feed names are not collection requirements.
 
 ### What is skipped
 
-- Values Silent Push marks as benign (`benign_info.known_benign`) or sinkholed
-  (`sinkhole_info.known_sinkhole_ip`, `ns_reputation.is_sinkholed`,
-  `ip_flags.is_sinkhole`).
-- Values that are not a valid domain, IP address or http(s) URL, or whose type
-  does not match what the source says it is.
+- Values Silent Push marks benign (`benign_info.known_benign`) or sinkholed
+  (`sinkhole_info.known_sinkhole_ip`, `ns_reputation.is_sinkholed`, `ip_flags.is_sinkhole`).
+- Values that are not a valid domain, IP address or http(s) URL, or whose type does not match
+  what the source says.
 - OSINT rows from excluded feeds or outside the `open_source` category.
+- Listings in your organization's own feeds: only catalog feeds of category `iofa` are used
+  for IOFA attribution.
 
-Benign, sinkholed and unbuildable values are recorded as handled and not looked
-at again.
+Skipped benign, sinkholed and unusable values are recorded as handled and not looked at again.
 
-## State
-
-The OSINT cursor lives in the connector's platform state, like every other
-connector in this repository. Only the seen-value sets stay on disk in
-`STATE_DIR`, because about two million values do not fit in connector state:
-
-| Where | Stream | Holds |
-| --- | --- | --- |
-| `seen_iofa.txt` | IOFA | Every value handled. Starts at about 30 MB, grows by up to what the enrichment budget covers: at the defaults, roughly 12,000 to 24,000 lines a day |
-| `seen_osint.txt` | OSINT | Every value handled. Grows by the number of new OSINT values |
-| platform state `osint_last_run` | OSINT | When the last successful OSINT run started |
-
-The value files are append-only, flushed to disk after each bundle, and survive
-a partial line left by a crash. A value that drops off a feed and later returns
-is not ingested again.
-
-**IOFA has no backlog.** Its exports carry no dates, so with no state file the
-first run saves the current export as a baseline and ingests nothing. If
-`seen_iofa.txt` is lost, the next run saves a new baseline, and anything added
-in between is never ingested. Watch for the
-`No state file: saved a baseline and ingested nothing` warning on any run after
-the first.
-
-**OSINT works from time.** With no `osint_last_run` in connector state, it takes the last
-`OSINT_INITIAL_LOOKBACK_HOURS` and logs `No OSINT cursor: taking the initial
-lookback window`. If the connector is down for days, the next run reaches back
-to the last successful run, however long ago.
-
-**Keep the volume.** To start a stream over on purpose, stop the connector and
-delete that stream's files.
-
-## API quota
-
-Silent Push allows 15,000 API requests a month, **shared across your whole
-organisation**. You can check the balance with `GET /api/v1/users-quota/`.
-
-| Use | Requests |
-| --- | --- |
-| IOFA export downloads | 2 per run, 4 a day |
-| Feed catalogue | A few per run |
-| IOFA enrichment | Early estimate from a 1% sample was 50-90 a day. Live, on 2026-11-08 one run found 24,355 new values, far more than the budget covers, so the ceiling below is what is actually spent |
-| IOFA enrichment ceiling | `ENRICH_BATCH_BUDGET` per run: 60 x 2 = 120 a day, about 3,600 a month at the defaults |
-| OSINT Feed Scan | One request per 1,000-row page. With the default exclusions a 24-hour window was about 11 pages in November 2026: about 6 per 12-hour run, 11 a day, about 330 a month |
-
-An IOFA enrichment call that comes back empty is retried up to twice more, so a
-bad run can use up to three times the budget. Lower `ENRICH_BATCH_BUDGET` if
-other teams need more of the quota. Values that do not fit wait for later runs,
-so a lower budget delays ingestion but loses nothing.
-
-## Failure handling
+## Errors and retries
 
 | Situation | What happens |
-| --- | --- |
-| Silent Push returns 429 or 5xx | Retried up to 3 times with backoff, honouring `Retry-After` |
-| Other 4xx, such as an invalid key | That stream's run fails and is marked in error in OpenCTI. Nothing is recorded as handled |
-| One stream fails | The other stream still runs in the same slot |
-| Export redirect is not HTTPS on the expected S3 host | The IOFA run fails. The link is never followed |
-| Export is truncated or has fewer than 1,000 lines | The IOFA run fails, so a broken file cannot become a baseline or hide additions |
-| Feed catalogue has no IOFA, or no open-source, feeds | That stream fails, rather than ingesting without attribution |
-| Feed Scan returns rows that are not newest first, or without a date | The OSINT run fails, because stopping at the window's start would no longer be safe |
-| Feed Scan returns no rows for the window | Logged as a warning. The window's start does not move, so the next run reads it again |
-| An IOFA enrichment batch comes back empty | That batch waits for the next run. After 3 empty batches in a row the run stops early |
-| IOFA enrichment answers, but no row matches any value sent | The IOFA run fails. This points to a change in Silent Push's response format |
-| IOFA enrichment answers some values but not others | The missing ones are ingested bare, with no score or feed context |
-| Sending a bundle to OpenCTI fails | That stream's run fails. Values from that bundle are not recorded and are retried next run |
+|---|---|
+| Silent Push returns 429 or 5xx, or the connection fails | Retried up to 3 times with growing waits, honoring `Retry-After` |
+| Other 4xx, such as an invalid key or exhausted quota | That stream's run fails and its work item closes in error. Nothing is recorded as handled. |
+| One stream fails | The other stream still runs in the same slot. |
+| Export redirect is not HTTPS on the expected S3 host | The IOFA run fails; the link is never followed. |
+| Export is truncated or has fewer than 1,000 lines | The IOFA run fails, so a broken file cannot become a baseline or hide additions. |
+| Feed catalog has no IOFA, or no open-source, feeds | That stream fails rather than ingesting without attribution. |
+| Every open-source feed is excluded | The OSINT run fails. |
+| Feed Scan rows are not newest first, or a row has no date | The OSINT run fails, because stopping at the window start would no longer be safe. |
+| Feed Scan runs past 500 pages | The OSINT run fails. |
+| Feed Scan returns no rows for the window | A warning; the window start does not move, so the next run reads it again. |
+| An IOFA enrichment batch comes back empty (after 3 tries) | That batch waits for the next run. After 3 empty batches in a row, the run stops early. |
+| Enrichment answers, but no row matches any value sent | The IOFA run fails; this points to a change in the response format. |
+| Enrichment answers some values but not others | The missing ones are ingested bare, with no score or feed context, so a value the API never answers cannot block every run. |
+| One value is rejected when building STIX | That value is skipped with a warning; the run goes on. |
+| Sending a bundle to OpenCTI fails | That stream's run fails. Values in that bundle are not recorded and are retried next run. |
+| `SILENT_PUSH_API_KEY` missing, or the TLP marking not found | The connector refuses to start. |
 
-Each stream's run appears in **Data > Ingestion > Connectors > Silent Push** as
-its own work item, named for example `Silent Push OSINT 2026-11-07 12:00 UTC`.
+## Settings
 
-## Logs and monitoring
+Each setting can be an environment variable or a key in `src/config.yml` (see
+`config.yml.sample`). Environment variables win.
 
-The connector logs one line per stream per run, with a `stream` field of
-`IOFA` or `OSINT`:
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | - | Platform address and the connector account's token |
+| `CONNECTOR_ID` | - | A UUID, generated once (`CONNECTOR_SILENT_PUSH_ID` in the compose file's `.env`) |
+| `CONNECTOR_NAME` | `Silent Push` | |
+| `CONNECTOR_SCOPE` | `silent-push` | |
+| `CONNECTOR_LOG_LEVEL` | `info` | |
+| `SILENT_PUSH_API_KEY` | - | Required. Sent as `x-api-key` to Silent Push only, never to S3 |
+| `SILENT_PUSH_TLP` | `TLP:AMBER` | Marking on everything; must exist on the platform |
+| `SILENT_PUSH_CONFIDENCE` | `70` | Confidence on Reports, entities, Notes and relationships |
+| `SILENT_PUSH_INTERVAL_HOURS` | `12` | Run spacing; runs land on UTC multiples of it, so use a divisor of 24 |
+| `SILENT_PUSH_RUN_ON_STARTUP` | `true` | Also run at start instead of waiting for the next slot |
+| `SILENT_PUSH_IOFA_ENABLED` | `true` | Run the IOFA stream |
+| `SILENT_PUSH_OSINT_ENABLED` | `true` | Run the OSINT stream |
+| `SILENT_PUSH_ENRICH_BATCH_BUDGET` | `60` | Most IOFA enrichment calls per run |
+| `SILENT_PUSH_OSINT_INITIAL_LOOKBACK_HOURS` | `24` | How far back the first OSINT run reaches |
+| `SILENT_PUSH_OSINT_EXCLUDE_FEEDS` | see below | Comma-separated open-source feed names to leave out; empty = take every feed |
+| `SILENT_PUSH_STATE_DIR` | `/data` | Where the seen-value files live; must be persistent |
 
-- `Silent Push run complete`, with counts. Both streams report:
-  - `new`: values not seen before.
-  - `ingested`: values sent to OpenCTI.
-  - `benign_or_sinkhole_skipped` and `unusable_skipped`: values dropped.
+The default exclusions are the feeds usually ingested by their own connectors:
+`UrlHaus,FeodoTracker,ThreatFox Official Recent Domains,ThreatFox Recent IPs,ThreatFox Recent URLs,OpenPhish,AlienVault Domain,AlienVault IP`.
 
-  IOFA also reports `no_enrichment_row`, `batches_deferred` and
-  `carried_over` (values left for the next run). OSINT also reports `since`
-  (the window's start), `rows` pulled, `values` after grouping,
-  `excluded_feed_rows` and `unusable_rows`.
-- `Silent Push run failed`, with the stream and error. The signed S3 link is
-  never included in errors.
-- `No state file: saved a baseline and ingested nothing`, on IOFA's first
-  run or after its state was lost.
-- `No OSINT cursor: taking the initial lookback window`, on OSINT's first run.
-- `Feed Scan returned no OSINT rows; cursor not moved`, when a window is empty.
+## Deploying
 
-An IOFA `carried_over` count that keeps growing means the budget is too low for
-the volume of additions.
+1. In the Silent Push console, create an API key under Organization > API Keys.
+2. In OpenCTI, create a user for the connector with the Connector role and copy its token.
+   Generate a UUID for the connector. Make sure the chosen TLP marking exists.
+3. Put `OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_SILENT_PUSH_ID` and `SILENT_PUSH_API_KEY` in a
+   `.env` file next to `docker-compose.yml`. Never commit it.
+4. Run `docker compose up -d --build`. The compose file attaches the named volume
+   `silent-push-state` at `/data`. Keep it: losing it forces a new IOFA baseline.
+5. If OpenCTI runs in another compose project, join that project's network so `OPENCTI_URL`
+   resolves.
+6. Outbound HTTPS is needed to `api.silentpush.com`, `app.silentpush.com` and
+   `silentpush-feeds.s3.amazonaws.com`. Allow a few hundred MB of memory during a run (the
+   seen-value sets are held in memory while a stream runs).
 
-## Scope and limitations
+To run without Docker: `cd src`, `pip install -r requirements.txt`, copy `config.yml.sample` to
+`config.yml`, fill it in, set `state_dir` to a folder that survives restarts, and run
+`python main.py`.
 
-- **IOFA and open-source feeds only.** Your organisation's own feeds and the
-  Bulk Data and Archive exports are not pulled.
-- **IOFA is domains and IPv4 only.** Its exports contain no URLs, CIDRs or IPv6
-  addresses.
-- **OSINT relies on Feed Scan.** It is the only route to the open-source feeds,
-  and it is part of Silent Push's web application API rather than its
-  documented public API. If Silent Push changes it, the OSINT stream fails
-  loudly and IOFA carries on.
-- **OSINT volume.** A live 24-hour window in November 2026 held
-  27,805 rows, 16,810 of them AlienVault and 300 OpenPhish. With those
-  excluded, as by default, that leaves about 10,700 rows: roughly 9,600 IPv4
-  addresses, 50 domains and 45 URLs a day, mostly from CINS, Rutgers, Green
-  Snow and blocklist.de.
-- **OSINT runs take minutes.** Each Feed Scan page takes about 25 seconds, so
-  with the default exclusions a 24-hour first run reads for about 5 minutes,
-  and a 12-hour run about 2 to 3.
-- **Run frequency depends on Silent Push.** If Silent Push refreshes the IOFA
-  export once a day, only one of the two daily IOFA runs finds new values; the
-  other works through the carried-over backlog within its budget.
-- **IOFA volume exceeds the default budget.** Live additions (24,355 in one run
-  on 2026-11-08) are far above what 120 enrichment calls a day can cover, so
-  `carried_over` grows. Raising the budget spends shared quota and adds
-  OpenCTI load; narrowing which IOFA feeds are ingested is the alternative.
-- **IOFA attribution comes from feed names.** Silent Push has no field saying
-  which feeds name an actor or tool. A feed renamed outside the patterns above
-  stops producing its entity, and its values still arrive without one.
-- **IOFA scores do not rank.** In sampling, every IOFA value scored 100.
+### State
 
-## Troubleshooting
+| Where | Stream | Holds |
+|---|---|---|
+| `seen_iofa.txt` in `SILENT_PUSH_STATE_DIR` | IOFA | Every value handled, starting with the baseline of about two million values |
+| `seen_osint.txt` in `SILENT_PUSH_STATE_DIR` | OSINT | Every value handled |
+| Platform state `osint_last_run` | OSINT | When the last successful OSINT run started |
+
+The value files are append-only, flushed after each bundle, and survive a partial line left by
+a crash. The baseline is written atomically. To start a stream over on purpose, stop the
+connector and delete that stream's state.
+
+## Expected volume
+
+- **API quota:** 15,000 requests a month, shared across the whole organization.
+  - IOFA export downloads: 2 per run, 4 a day.
+  - Feed catalog: one request per catalog page, once per run.
+  - IOFA enrichment: at most `SILENT_PUSH_ENRICH_BATCH_BUDGET` per run, 60 x 2 = 120 a day at
+    the defaults, about 3,600 a month. An empty answer is retried twice, so a bad run can use
+    up to three times the budget.
+  - OSINT Feed Scan: one request per 1,000-row page of the window.
+- **IOFA ingestion per run:** at most 60 batches of 100 domains or 200 IPs. At the defaults
+  that is at most 6,000 to 12,000 values per run (9,000 when both types are waiting). Additions beyond that are carried over;
+  watch the `carried_over` count.
+- **OSINT per run:** every new value in the window, from all non-excluded open-source feeds,
+  sent in bundles of 1,000 objects.
+- **First run:** IOFA ingests nothing (baseline); OSINT takes 24 hours.
+- **Growth:** `seen_iofa.txt` grows by what each run handles; `seen_osint.txt` by the number
+  of new OSINT values.
+
+## Analyst checks
+
+### It runs
+
+1. **Registered.** Data > Ingestion > Connectors > Silent Push.
+   - *Expect:* active, with "last seen" recent.
+2. **Two works per slot.** Open the connector's works.
+   - *Expect:* `Silent Push IOFA <slot> UTC` and `Silent Push OSINT <slot> UTC` about every 12
+     hours, each completed with "Run complete: {...}".
+3. **Log.** Read the container log.
+   - *Expect:* one "Silent Push run complete" line per stream per run, with `new`, `ingested`,
+     `benign_or_sinkhole_skipped` and `unusable_skipped`. IOFA adds `no_enrichment_row`,
+     `batches_deferred` and `carried_over`; OSINT adds `since`, `rows`, `values`,
+     `excluded_feed_rows` and `unusable_rows`.
+   - *Problems:* "Silent Push run failed", or a baseline or cursor warning on any run after the
+     first.
+
+### The data is right
+
+4. **First run.** After the first IOFA run:
+   - *Expect:* the warning "No state file: saved a baseline and ingested nothing" and no IOFA
+     Report. This is normal once.
+5. **Reports.** Search Reports for `Silent Push IOFA |` and `Silent Push OSINT |`.
+   - *Expect:* one Report per feed per slot, type `observable-feed`, marked with your TLP,
+     holding that feed's observables.
+6. **An attributed IOFA value.** Open an observable from a `Threat Actor - ...` feed Report.
+   - *Expect:* a `related-to` edge to `<name> (SilentPush)`, which carries an Assessment Note,
+     and for an IP, `belongs-to` an AS and `located-at` a Country.
+7. **An OSINT value.** Open an observable from an OSINT Report.
+   - *Expect:* a description naming the feed and vendor, an author that is the feed's
+     publisher (not Silent Push), and a score.
+8. **No Indicators.** Check the connector's objects.
+   - *Expect:* observables only; any Indicators come from the platform's own rules.
+
+### Nothing is duplicated
+
+9. **Same slot, one Report.** Restart the connector within a slot (with run on startup).
+   - *Expect:* the same `... | <feed> | <slot> UTC` Reports, not copies.
+10. **No repeats.** Pick a value from yesterday's OSINT Report.
+    - *Expect:* it is not in today's Reports even if its feed re-listed it.
+11. **Same value, one object.** Search a value that appears in two feeds.
+    - *Expect:* one observable, listed in both feed Reports.
+
+### What failure looks like
 
 | Symptom | Likely cause |
-| --- | --- |
-| Connector exits at start with `marking definition not found` | The `SILENT_PUSH_TLP` marking does not exist on the platform |
-| Connector exits at start with `SILENT_PUSH_API_KEY is required` | The key is not set |
-| Every run fails with HTTP 401 or 403 | The key is invalid or rotated, or the subscription lacks IOFA Exports or Feed Scan |
-| First run created no IOFA Report | Expected. IOFA saved its baseline |
+|---|---|
+| Exits at start with "marking definition not found" | `SILENT_PUSH_TLP` does not exist on the platform |
+| Exits at start with "SILENT_PUSH_API_KEY is required" | The key is not set |
+| Every run fails with HTTP 401 or 403 | Key invalid or rotated, or the subscription lacks IOFA Exports or Feed Scan |
 | A run created no Report for a stream | Nothing new for that stream since the last run |
-| A baseline or cursor warning on a later run | The state volume was lost or not mounted |
-| IOFA `carried_over` keeps growing | Raise `ENRICH_BATCH_BUDGET`, if the quota allows |
-| IOFA runs fail with `enrichment rows match none of the values sent` | Silent Push changed its enrichment response format |
-| OSINT runs fail with `Feed Scan rows are not newest first` | Feed Scan's sorting changed |
-| OSINT first run took a long time | Each Feed Scan page takes about 25 seconds; a 24-hour window is about 11 pages with the default exclusions. Later 12-hour windows are about half that |
-| OSINT runs fail with `Field ... is not valid` | Silent Push changed Feed Scan's query fields |
+| Baseline or cursor warning on a later run | The state volume was lost or not mounted; IOFA additions in the gap are lost |
+| IOFA `carried_over` keeps growing | The budget is too low for the additions; raise it if the quota allows |
+| IOFA fails with "enrichment rows match none of the values sent" | Silent Push changed its enrichment response format |
+| OSINT fails with "Feed Scan rows are not newest first" | Feed Scan's sorting changed |
+| OSINT fails with "Field ... is not valid" | Silent Push changed Feed Scan's query fields |
 
-## Development
+## Known limitations
+
+- IOFA and open-source feeds only. The organization's own feeds and the Bulk Data and Archive
+  exports are not pulled.
+- IOFA exports hold domains and IPv4 only: no URLs, CIDRs or IPv6.
+- IOFA has no backlog: if `seen_iofa.txt` is lost, the next run saves a new baseline and
+  anything added in between is never ingested.
+- OSINT depends on Feed Scan, part of Silent Push's web application API rather than its
+  documented public API. If it changes, the OSINT stream fails loudly and IOFA carries on.
+- Feed Scan pages are slow (the code notes about 25 seconds a page), so an OSINT run takes
+  minutes.
+- IOFA attribution comes only from feed names; Silent Push has no field for it. A feed renamed
+  outside the patterns above stops producing its entity, and its values arrive without one.
+  Two names for one actor (for example a cluster and its suspected alias) become separate
+  Intrusion Sets; merge them in OpenCTI if you treat them as one.
+- IOFA additions can exceed the default enrichment budget, so ingestion lags behind the
+  exports until the carry-over clears.
+- AS and Country context is added for IPv4 only, not IPv6.
+- Everything carries one TLP; there is no per-feed marking.
+
+## Tests
 
 ```
-silent_push/
-├── Dockerfile
-├── docker-compose.yml
-├── src/
-│   ├── main.py            entry point
-│   ├── connector.py       schedule, both streams, budget, sending
-│   ├── client.py          Silent Push API: exports, catalogue, enrichment, Feed Scan, retries
-│   ├── seen_store.py      the append-only state files
-│   ├── stix_builder.py    STIX objects, OSINT row handling, feed-to-entity mapping
-│   ├── config.yml.sample
-│   └── requirements.txt
-└── tests/
-```
-
-Run the tests offline. They need no API key or OpenCTI:
-
-```bash
 pip install -r src/requirements.txt pytest
-python -m pytest tests -q
+python -m pytest tests -q              # offline; no API key or OpenCTI needed
 ```
 
-The tests cover the client's redirect, retry and Feed Scan paging handling, the
-STIX output and entity mapping, and multi-run simulations of both streams with
-a moving clock, failed sends, one stream failing while the other runs, budget
-carry-over and values the API never answers.
+The tests cover:
+
+- the client: following the export redirect without the key, refusing other redirects,
+  truncated and tiny exports, never quoting the signed link, retrying transient errors only,
+  catalog paging, both enrichment response shapes, empty-answer retries, the batch size
+  caps, and Feed Scan paging (newest first, stopping at the cutoff, short pages, the page cap,
+  out-of-order rows, rows without a date, error payloads);
+- the IOFA stream: slots, batch planning, the first-run baseline, ingesting only additions,
+  runs with nothing new, values that leave and return, failed sends and enrichment errors
+  losing nothing, the budget and carry-over, values the API never answers, repeated empty
+  answers, partly answered batches, rows that match nothing, an empty catalog, organization
+  feeds never used, benign and unusable values, a week of runs with a moving clock, a crash
+  leaving a partial line, and the OSINT cursor in platform state;
+- the OSINT stream: the first-run lookback, later windows, the overlap, re-added values,
+  failed sends and Feed Scan failures keeping the cursor, empty windows, long outages,
+  separate Reports and work items per stream, observable fields, URLs, domains and IPv6, one
+  observable for a value in two feeds, feed exclusions, other categories, the vendor query,
+  benign and unusable values, one stream failing, a disabled stream, one catalog per run,
+  and a week of runs with rotating lists;
+- STIX building: feed-to-entity mapping, value checks, dates, score clamping, the benign and
+  sinkhole test, AS and Country context, Intrusion Sets with Notes, Tools and Malware without
+  a suffix, one entity per feed pair, deterministic output, Report names and contents, feed
+  parts sharing one Report, and OSINT authorship (earliest publisher, Individuals, no author
+  edges, Silent Push authoring its enrichment).
