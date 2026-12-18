@@ -2,7 +2,11 @@ version: "3"
 
 services:
   connector-crowdstrike-intel-reports:
+    build: .
     image: crowdstrike-intel-reports:latest
+    volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
     environment:
       - OPENCTI_URL=${OPENCTI_BASE_URL}
       - OPENCTI_TOKEN=${CS_INTEL_REPORTS_OPENCTI_TOKEN}

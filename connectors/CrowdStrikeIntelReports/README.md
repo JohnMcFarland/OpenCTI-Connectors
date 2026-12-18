@@ -4,6 +4,8 @@ Imports finished intelligence reports from CrowdStrike Falcon Intelligence into 
 CrowdStrike report becomes one Report container with CrowdStrike's own PDF of the report
 attached.
 
+**Status:** Not deployed: it needs a vendor API account that is not currently available.
+
 - Source: the CrowdStrike Falcon Intel API (combined report entities and report PDF
   endpoints), through the FalconPy library. Needs a CrowdStrike subscription and an API client
   with the "Reports (Falcon Intelligence): READ" scope.
@@ -126,11 +128,11 @@ Environment variables are read first; a `src/config.yml` is used only if present
 1. Create a Falcon API client with "Reports (Falcon Intelligence): READ".
 2. Make sure the platform has an Organization named exactly "CrowdStrike" and the
    TLP:AMBER+STRICT marking.
-3. Build the image from this folder (`docker build -t crowdstrike-intel-reports .`); the compose
-   file only references the image.
+3. Build the image from this folder (`docker compose build`, or
+   `docker build -t crowdstrike-intel-reports .`).
 4. Mount the shared `microservices/` folder read-only at `/microservices` in the container. The
    connector imports the classifier client from there and does not start without it. The
-   compose file does not include this mount; add it in an override.
+   compose file mounts `../microservices` there.
 5. Supply the variables through an uncommitted `.env` or override (the compose file reads
    `OPENCTI_BASE_URL`, `CS_INTEL_REPORTS_OPENCTI_TOKEN`, `CS_INTEL_REPORTS_CONNECTOR_ID` and the
    `CROWDSTRIKE_*` values from the environment).
