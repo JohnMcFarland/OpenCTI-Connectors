@@ -1,167 +1,214 @@
-# URLHaus OpenCTI Connector
+# URLhaus connector
 
-A custom external-import connector for [OpenCTI](https://www.opencti.io/) that ingests active malware-distribution URLs and associated payload hashes from [URLHaus](https://urlhaus.abuse.ch/) (abuse.ch) and converts them to STIX 2.1 objects inside a daily Report container.
+Imports active malware distribution URLs and malware payload hashes from
+[URLhaus](https://urlhaus.abuse.ch/), the abuse.ch database of malware URLs, into OpenCTI. It
+imports them as STIX 2.1 observables linked to malware families, abused tools and abuse.ch,
+and collects each day's objects in a dated Report.
 
----
+- Source: the URLhaus API v1, `/urls/recent/` and `/payloads/recent/` (needs a free abuse.ch
+  Auth-Key).
+- Connector type: `EXTERNAL_IMPORT`. Runs every 24 hours by default.
+- Output: URL, domain, IP and file observables; Malware, Tool and Software; relationships;
+  one Report per day.
 
-## Overview
+## Expected utility
 
-On a configurable interval (default 24 h) the connector pulls two URLHaus API v1 feeds — recent URLs and recent payloads — and folds each entry into a single daily **`observable-feed`** Report. It is **Indicator-free** (`createIndicator=False` on every observable), non-destructive, and idempotent: the daily report is reused by name, so intra-day re-runs merge into the same container rather than duplicating it.
+- **Coverage:**
+  - URLs that are online and serving malware at the time of the run, with their host
+    (domain or IP);
+  - recently seen malware payloads (SHA-256 and MD5, size, file type), with the malware
+    family abuse.ch assigned.
+- **Analyst use:**
+  - check a URL, domain, IP or hash from an investigation against current distribution
+    infrastructure;
+  - pivot from a URL or payload to the malware family it delivers;
+  - see which legitimate tools (for example ConnectWise or GitHub) are being abused for
+    delivery.
+- **Detection:** OpenCTI can turn the imported observables into Indicators through its own
+  rules. The connector creates none, so scores, decay and indicator lifecycle are managed in
+  one place.
+- **What it is not:** no attribution, no finished analysis and no ATT&CK mapping. URLhaus
+  data is community-submitted.
 
-Scope is deliberately tight on the URL side: only entries whose `url_status == "online"` at fetch time are ingested — the URL was actively serving malicious content at last check. Payload hashes are ingested unconditionally, since a hash stays analytically useful for detection and retrospective analysis after its hosting URL goes offline.
+## Design philosophy
 
----
+- **Observables, not Indicators.** Every observable is created with `createIndicator=False`.
+  Pattern-based Indicators are left to the platform, so detection content is not duplicated
+  by every feed.
+- **Only live URLs.** Only URLs with status `online` are imported. An offline URL is no
+  longer serving malware and adds noise.
+- **All payloads.** Payload hashes are imported whatever the URL status, because a hash stays
+  useful for detection and retrospective search after its URL goes offline.
+- **One Report per day.** Each run's objects go into `URLHaus Feed <dash> YYYY-MM-DD` (the
+  separator is an em dash), typed `observable-feed`. A second run on the same day reuses that
+  Report. Automated feed data stays separable from analyst-written reporting.
+- **Tags are filtered before they become entities.** URLhaus tags mix family names with file
+  types, CPU architectures, encodings and delivery words. Those generic tags are dropped.
+  Known legitimate-but-abused tools become Tool objects, the Cowrie honeypot becomes a
+  Software observable, and anything else becomes a Malware family.
+- **abuse.ch is the author.** Every object is authored by the "abuse.ch" Organization, the
+  same identity other abuse.ch feeds can share. Each observable is also linked `related-to`
+  that Organization.
+- **Objects are linked to the Report one by one.** This avoids one huge bundle for a large
+  day.
 
-## Requirements
+## What it does
 
-- OpenCTI 6.x (pinned to `pycti==6.9.13`)
-- Docker and Docker Compose
-- A URLHaus API auth key ([get one free](https://auth.abuse.ch/))
-- An OpenCTI user token for the connector identity
+At start, the connector resolves TLP:CLEAR, finds or creates the "abuse.ch" Organization, and
+logs its tag routing. Unless `URLHAUS_RUN_ON_STARTUP` is `true`, it then sleeps one interval
+before the first run.
 
----
+On every run it:
 
-## Configuration
+1. Opens a work item named after the day's Report.
+2. Calls `/urls/recent/` (keeps only `online` URLs) and `/payloads/recent/`.
+3. Finds or creates the day's Report.
+4. For each URL entry:
+   - creates the URL observable (score 85) and links it `related-to` abuse.ch;
+   - creates the host observable (IPv4, IPv6 or domain, by value), linked to the URL and to
+     abuse.ch;
+   - routes each tag: dropped (generic), Tool, Software or Malware, each linked `related-to`
+     from the URL and the host.
+5. For each payload entry:
+   - creates a file observable with SHA-256, MD5 and size (score 85), linked to abuse.ch;
+   - links it `related-to` the Malware named by the payload `signature`;
+   - links it to any URL from this run that served it (`urls_from_same_payload`).
+6. Adds every object and relationship to the day's Report, one call each.
+7. Closes the work item ("N objects, M link failures"), then sleeps `URLHAUS_INTERVAL_HOURS`.
 
-Configuration is resolved by `pycti.get_config_variable`, which reads (in order) an optional `config.yml` beside `src/` and then the process environment. Standard `OPENCTI_*` / `CONNECTOR_*` variables are consumed by `OpenCTIConnectorHelper`; connector-specific variables are below.
+## What it creates in OpenCTI
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `OPENCTI_URL` | Yes | — | OpenCTI instance URL |
-| `OPENCTI_TOKEN` | Yes | — | API token for the connector user |
-| `CONNECTOR_ID` | Yes | — | Stable UUID for this connector instance |
-| `URLHAUS_API_KEY` | Yes | — | URLHaus API auth key (sent as `Auth-Key` header) |
-| `URLHAUS_INTERVAL_HOURS` | No | `24` | Hours between ingestion cycles |
-| `URLHAUS_RUN_ON_STARTUP` | No | `false` | If `true`, run immediately on boot; otherwise sleep one interval first |
+| Object | Details |
+|---|---|
+| URL | Value from URLhaus. Score 85. Description "Active malware distribution URL ... Threat category: <threat>. Status at ingestion: online." |
+| Domain-Name / IPv4-Addr / IPv6-Addr | The URL's host. Score 85. |
+| File | SHA-256 (always), MD5 and size when given. Score 85. Description with the file type and malware signature. |
+| Malware | Family name from a URL tag (title-cased) or a payload signature (as given). `is_family: true`, confidence 75. Reused when one of the same name exists. |
+| Tool | ConnectWise, "Remote Monitoring and Management (RMM)", GitHub, wget (from the tags `connectwise`, `rmm`, `github`, `ua_wget`). Confidence 75. |
+| Software | Cowrie (from the tag `cowrie`), score 0. |
+| Identity | Organization "abuse.ch", author of everything |
+| Relationships | All `related-to`, confidence 75, `start_time` from the entry's added or first-seen date: URL -> abuse.ch, URL -> host, host -> abuse.ch, URL and host -> Malware/Tool/Software, File -> abuse.ch, File -> Malware, File -> URL |
+| Report | `URLHaus Feed <em dash> YYYY-MM-DD`, published at 00:00 UTC that day, type `observable-feed`, author abuse.ch, TLP:CLEAR, confidence 75 |
 
-Secrets belong in `docker-compose.override.yml` (never committed). Work with the env-var **names** above, not their values.
+Every object carries TLP:CLEAR. Not created: Indicators, Infrastructure, Attack Patterns,
+Sightings.
 
----
+Dropped tags: file types (exe, dll, zip, elf, ...), CPU architectures (arm, mips, x86, ...),
+encodings (base64, encrypted, ...), delivery words (opendir, phishing, payload, ...), the
+generic words `Rat` and `Honeypot`, and tags starting with `Pw ` or `Dropped By `.
 
-## Data Model
+## Errors and retries
 
-### What the connector produces
+| Situation | What happens |
+|---|---|
+| Network error, timeout, HTTP 429 or 5xx | Retried 3 times (2, 4 and 8 seconds), then the run fails. |
+| HTTP 4xx other than 429 (for example a bad Auth-Key) | Fails at once; the work item is marked in error. |
+| `query_status` not `ok` | The work item is marked in error; the next run is one interval later. |
+| One URL or payload entry fails | Logged and skipped; the rest of the run continues. |
+| An entity or relationship cannot be created | Logged as a warning; the entry continues without it. |
+| An object cannot be added to the Report | Counted as a link failure in the work message. |
+| TLP:CLEAR not found at startup | The connector refuses to start. |
 
-| STIX Type | Source | Notes |
-|-----------|--------|-------|
-| `url` | URL feed `url` field | Scored `85`; described as active distribution URL |
-| `domain-name` / `ipv4-addr` / `ipv6-addr` | URL feed `host` field | Type auto-classified from the value (`classify_host`) |
-| `file` | Payload feed | SHA-256 (required) + MD5 (if present) + `size`; scored `85` |
-| `software` | Sensor/framework tags | e.g. `Cowrie` honeypot — observable, not an SDO |
-| `malware` | URL threat tags + payload `signature` | `is_family: true`; default route for unrecognized family tags |
-| `tool` | Abused-tool tags | e.g. `ConnectWise`, `GitHub`, `wget`, generic RMM |
-| `identity` | Static | `URLHaus` Organization — authors the report and every object |
-| `report` | Per run | Title: `URLHaus Feed — YYYY-MM-DD`, type `observable-feed` |
+## Settings
 
-### Relationships produced
+There is no `config.yml` in the image; all settings come from the environment.
 
-All edges are `related-to` STIX core relationships, validated against the Data Model Relationship Guide allowlist. `start_time` is set from the entry's `date_added` / `firstseen` when available.
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENCTI_URL`, `OPENCTI_TOKEN` | - | Platform address and the connector account's token |
+| `CONNECTOR_ID` | - | A UUID, generated once |
+| `CONNECTOR_TYPE`, `CONNECTOR_NAME`, `CONNECTOR_SCOPE` | - | Standard connector identity (`EXTERNAL_IMPORT`) |
+| `URLHAUS_API_KEY` | - | abuse.ch Auth-Key (free at auth.abuse.ch), sent as the `Auth-Key` header |
+| `URLHAUS_INTERVAL_HOURS` | `24` | Hours between runs |
+| `URLHAUS_RUN_ON_STARTUP` | `false` | `true` runs at once on start; otherwise the first run is one interval after start |
 
-| Source | Type | Target |
-|--------|------|--------|
-| `url` | `related-to` | `URLHaus` identity |
-| `url` | `related-to` | host observable (domain / IPv4 / IPv6) |
-| host observable | `related-to` | `URLHaus` identity |
-| `url` / host | `related-to` | Malware / Tool / Software (per tag) |
-| `file` | `related-to` | `URLHaus` identity |
-| `file` | `related-to` | Malware (from payload `signature`) |
-| `file` | `related-to` | parent `url` (via `urls_from_same_payload`) |
+Score (85) and confidence (75) are constants in `connector.py`, not settings.
 
-### What the connector does NOT produce
+## Deploying
 
-- **Indicators** — `createIndicator=False` everywhere; OpenCTI generates them downstream if configured
-- Infrastructure, Attack Pattern, or Sighting objects
-- Any relationship outside the `related-to` allowlist
+1. Get an Auth-Key at https://auth.abuse.ch/.
+2. Build the image from the folder (`docker build`). There is no `docker-compose.yml` in the
+   folder; add a service to your compose project with the variables above, keeping the key
+   and the token in an uncommitted override or `.env`.
+3. For a first test, set `URLHAUS_RUN_ON_STARTUP=true` so the run happens at once, then check
+   the results (see Analyst checks).
 
----
+## Expected volume
 
-## Tag Routing
+- **Per run:** everything in the two "recent" lists (their size is set by URLhaus), minus
+  offline URLs. Each URL entry yields at least two observables and three relationships, plus
+  tag entities; each payload yields one file and one to several relationships.
+- **API calls to OpenCTI:** one create call per object and relationship, and one more per
+  object to add it to the Report. A large day means many thousands of calls.
+- **Growth:** Malware and Tool objects are reused by name, so they grow slowly. Observables
+  merge with the same values from other feeds.
 
-Each URLHaus threat tag on a URL entry passes through a four-step pipeline (`_ingest_url_entry`):
+## Analyst checks
 
-1. **`normalize_tag()`** — underscores/hyphens to spaces, title-case, then drop if empty, in `TAG_BLOCKLIST`, or matching a `_BLOCKLIST_PREFIXES` pattern (`Pw *`, `Dropped By *`). The blocklist suppresses file extensions, CPU architectures, encoding descriptors, and generic category labels that are not malware-family names.
-2. **`TAG_TOOL_MAP`** — known legitimate-but-abused software → **Tool** SDO (`ConnectWise`, generic `RMM`, `GitHub`, `wget`).
-3. **`TAG_SOFTWARE_MAP`** — detection infrastructure observed in the submission context → **Software** observable (`Cowrie`).
-4. **Fallback** — anything surviving the above → **Malware** SDO (`is_family: true`).
+### It runs
 
-Payload `signature` values bypass this pipeline and route straight to Malware — they are abuse.ch pipeline classifications, not user-submitted tags.
+1. **Registered.** Data > Ingestion > Connectors > the connector name.
+   - *Expect:* active.
+2. **Runs complete.** Open the works.
+   - *Expect:* one work per interval, named like the day's Report, ending "URLHaus ingestion
+     complete: N objects, M link failures." A few link failures are tolerable; many mean
+     OpenCTI is rejecting objects.
+3. **Log.** Read the container log.
+   - *Expect:* "Fetched URLHaus data" with the online URL and payload counts, then "URL entry
+     processing complete" and "Payload entry processing complete".
 
-Tags in `TAG_TOOL_MAP` / `TAG_SOFTWARE_MAP` must **not** also appear in `TAG_BLOCKLIST`; the maps and blocklist are mutually exclusive by design.
+### The data is right
 
----
+4. **Today's Report.** Search Reports for `URLHaus Feed`.
+   - *Expect:* one Report for the day of the run, type `observable-feed`, author abuse.ch,
+     TLP:CLEAR, holding URLs, hosts, files, Malware and relationships.
+5. **Spot-check a URL.** Pick an online URL on urlhaus.abuse.ch from the last day and search
+   it in OpenCTI.
+   - *Expect:* the URL observable, score 85, linked to its host and to the malware families
+     of its tags.
+6. **Spot-check a payload.** Pick a recent payload on URLhaus and search its SHA-256.
+   - *Expect:* a file observable with SHA-256 and MD5, linked to the Malware of its
+     signature.
+7. **Tag routing.** Find a URL tagged `connectwise` or `github`.
+   - *Expect:* a link to the Tool, not to a Malware of that name. A URL tagged only `exe` or
+     `elf` has no tag entity.
+8. **No Indicators from the connector.**
+   - *Expect:* any Indicators for these observables come from the platform's own rules.
 
-## Report Container
+### Nothing is duplicated
 
-Each run produces (or reuses) a `report` SDO titled `URLHaus Feed — YYYY-MM-DD`. The report:
-- Is typed `report_types: ["observable-feed"]` — the house value distinguishing automated abuse.ch feeds from analyst-authored `threat-report` products
-- Is authored by the `URLHaus` Organization identity, resolved-or-created once at startup
-- `published` is set to `YYYY-MM-DDT00:00:00Z`
-- Is marked **TLP:CLEAR** (resolved from the platform by name — never a hardcoded marking ID)
-- Objects are attached individually via `report.add_stix_object_or_stix_relationship()` rather than `send_stix2_bundle`, so large daily object sets don't overflow a single bundle push
+9. **Same day, one Report.** After two runs on the same UTC day:
+   - *Expect:* still one `URLHaus Feed` Report for that date, holding both runs' objects.
+10. **Same value, one object.** Search a URL or IP that another feed also reports.
+    - *Expect:* one observable, not two.
 
----
+### What failure looks like
 
-## Deduplication & Idempotency
+| Symptom | Likely cause |
+|---|---|
+| Works fail at once with an HTTP 401/403 | Missing or revoked Auth-Key |
+| No work for a day after start | Normal when `URLHAUS_RUN_ON_STARTUP` is false: the first run is one interval later |
+| Report exists but is empty, many link failures | Objects created but not yet visible, or rejected by OpenCTI |
+| Malware entities named after file types or words | A new generic tag not in the blocklist |
 
-No state file is kept — deduplication is graph-driven:
+## Known limitations
 
-- **Report** — looked up by exact name before creation; same-day re-runs return the existing container and re-attach objects (attachment is a merge, not a duplicate).
-- **Observables** — keyed by STIX namespace + value inside OpenCTI; identical URLs/hosts/files from this or any other feed merge automatically.
-- **Malware / Tool / Software** — resolved by name through a per-type, TTL-aware in-process cache (`MALWARE_CACHE_TTL_SECONDS = 86400`) backed by a graph lookup, then create-if-absent. The cache spares repeated graph reads within a run; the graph lookup guarantees cross-run reuse.
+- Only the "recent" lists are read. An outage longer than the window they cover loses data;
+  there is no backfill.
+- Online status is checked only at import time. A URL that goes offline later keeps its
+  score of 85 until platform decay changes it.
+- Tag names are title-cased (`agenttesla` becomes `Agenttesla`), while payload signatures
+  keep their original spelling. The same family can therefore reach OpenCTI in two
+  spellings; whether they merge depends on the platform's name matching.
+- Software lookup reads the first observable with the name "Cowrie", whatever its type.
+- Payload-to-URL links are made only for URLs imported in the same run.
+- Name caches for Malware, Tool and Software live in memory for 24 hours and are lost on
+  restart (a restart only costs extra lookups).
+- The Report name contains an em dash, which can be awkward to type in search.
+- The tag maps and blocklist are code constants; changing them needs a rebuild.
+- There are no tests.
 
----
+## Tests
 
-## API Client
-
-`URLHausClient` is a thin wrapper over URLHaus API v1 (`https://urlhaus-api.abuse.ch/v1`):
-
-- Auth-Key header on every request; `GET` method (the current API returns 405 on POST)
-- 60 s per-request timeout
-- Exponential backoff (2 s / 4 s / 8 s) on connection errors, timeouts, and retryable status codes (`429, 500, 502, 503, 504`); up to 3 retries
-- Non-retryable 4xx (e.g. `401` bad key) raise immediately — retrying a config error is pointless
-- `get_recent_urls()` filters to `url_status == "online"`; `get_recent_payloads()` returns all payloads
-- A non-`ok` `query_status` from either endpoint raises `URLHausAPIError`
-
----
-
-## Run Lifecycle
-
-1. **Startup** — load config, build the helper, resolve TLP:CLEAR and the `URLHaus` identity, initialize per-type caches, log active tag routing.
-2. **Schedule** — if `URLHAUS_RUN_ON_STARTUP` is false, sleep one interval before the first cycle.
-3. **Each cycle** (`_run_once`) — initiate a Work, fetch both feeds, get-or-create the daily report, process URL entries then payload entries, link every produced object to the report, and mark the Work processed with an object/link-failure summary.
-4. **Resilience** — a single bad entry is logged and skipped, not fatal; an API error fails the Work and re-raises; the outer loop catches any unhandled exception so the connector survives to the next interval.
-
----
-
-## Project Structure
-```
-urlhaus/
-├── src/
-│   ├── main.py        # Entry point — instantiate and run
-│   ├── connector.py   # Connector class, run loop, tag routing, entity/report helpers
-│   └── client.py      # URLHaus API v1 client with backoff retry
-├── Dockerfile         # python:3.11-slim, libmagic1 before pip
-└── requirements.txt   # pycti==6.9.13 pinned
-```
-
----
-
-## Build & Run
-```bash
-docker compose -f docker-compose.yml -f docker-compose.override.yml build --no-cache
-docker compose -f docker-compose.yml -f docker-compose.override.yml up -d
-docker compose -f docker-compose.yml -f docker-compose.override.yml logs -f
-```
-
----
-
-## Notes
-
-- **Authoring identity migration (2026-06):** the report author was moved from a shared `abuse.ch` identity to a per-product `URLHaus` Organization. Existing reports were re-authored via `scripts/migrate_report_author_type.py`. Known residue: pre-migration observables/SDOs remain `created_by` `abuse.ch`; remapping those objects is a separate, larger operation and has not been performed.
-- The connector was already TLP-correct and correctly pinned at review time — do not "fix" it to match the older ThreatFox pattern.
-
----
-
-## License
-
-MIT
+There are no tests in this folder. To check a deployment, set `URLHAUS_RUN_ON_STARTUP=true`
+and follow the Analyst checks.
