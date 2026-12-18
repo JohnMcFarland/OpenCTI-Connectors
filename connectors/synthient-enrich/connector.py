@@ -13,7 +13,8 @@ org), geolocation (country, region, city), and IP reputation data
 
 Per observable, this connector writes back to OpenCTI:
   - Note       : ip_risk score, categories, behaviors, enriched providers
-  - Score      : observable x_opencti_score set to ip_risk value (0-100)
+  - Score      : observable x_opencti_score raised to the ip_risk value
+                 (0-100); never lowered unless SYNTHIENT_SCORE_MODE=overwrite
   - ASN entity : AutonomousSystem SCO + IPv4 -> Belongs-to -> ASN
   - Org entity : Organization Identity + ASN -> Related-to -> Organization
   - Country    : IPv4 -> located-at -> Country (lookup by full name)
@@ -97,6 +98,9 @@ class SynthientEnrichConnector:
           SYNTHIENT_DAYS       Lookback window in days for Synthient data (default: 90)
           SYNTHIENT_TLP        TLP marking to apply to all created objects (default: TLP:AMBER+STRICT)
           SYNTHIENT_CONFIDENCE Confidence score 0-100 for created objects (default: 90)
+          SYNTHIENT_SCORE_MODE "raise" (default): x_opencti_score is only raised
+                               to ip_risk, never lowered; "overwrite": set to
+                               ip_risk whatever the current score
 
         The author_id / tlp_id fields are resolved lazily at start() time
         because the OpenCTI API is not available during __init__.
@@ -120,6 +124,11 @@ class SynthientEnrichConnector:
         self.days       = int(os.environ.get("SYNTHIENT_DAYS", "90"))
         self.tlp_string = os.environ.get("SYNTHIENT_TLP", "TLP:AMBER+STRICT")
         self.confidence = int(os.environ.get("SYNTHIENT_CONFIDENCE", "90"))
+        self.score_mode = (
+            os.environ.get("SYNTHIENT_SCORE_MODE", "raise").strip().lower() or "raise"
+        )
+        if self.score_mode not in ("raise", "overwrite"):
+            self.score_mode = "raise"
 
         # Resolved at start() time once the API is reachable
         self.author_id      = None   # OpenCTI internal UUID for the Synthient author org
@@ -378,15 +387,110 @@ class SynthientEnrichConnector:
             f"Lookback window: {self.days} days"
         )
 
+    # -- Score and Note writers ---------------------------------------------
+
+    def _update_score(self, observable_id, observable_value, ip_risk):
+        """
+        Write the Synthient ip_risk to the observable's x_opencti_score.
+
+        Input:
+            observable_id    (str): OpenCTI internal UUID of the IP observable.
+            observable_value (str): The IP address, for log messages.
+            ip_risk          (int): Synthient risk score 0-100.
+
+        Process:
+            The score is global to the observable. In "raise" mode (default)
+            the current score is read first and the write is skipped when the
+            current score is equal or higher, so a score set by an analyst or
+            another source is never lowered. In "overwrite" mode the score is
+            always set to ip_risk. A non-numeric ip_risk is not written.
+
+        Output:
+            bool: True when the score was written, False otherwise.
+        """
+        try:
+            new_score = int(ip_risk)
+        except (TypeError, ValueError):
+            self.helper.log_warning(
+                f"No numeric ip_risk for {observable_value} -- score unchanged"
+            )
+            return False
+
+        if self.score_mode == "raise":
+            current = None
+            obs = self.helper.api.stix_cyber_observable.read(id=observable_id)
+            if obs:
+                current = obs.get("x_opencti_score")
+            try:
+                current = int(current) if current is not None else None
+            except (TypeError, ValueError):
+                current = None
+            if current is not None and current >= new_score:
+                self.helper.log_debug(
+                    f"Score for {observable_value} kept at {current} "
+                    f"(ip_risk {new_score} not higher)"
+                )
+                return False
+
+        self.helper.api.stix_cyber_observable.update_field(
+            id=observable_id,
+            input={"key": "x_opencti_score", "value": str(new_score)},
+        )
+        return True
+
+    def _upsert_note(self, observable_value, content):
+        """
+        Write the enrichment Note of one IP, one Note per IP across runs.
+
+        Input:
+            observable_value (str): The IP address.
+            content          (str): Note body for this run.
+
+        Process:
+            Looks up the Note by its abstract ("Synthient Enrichment -- <ip>")
+            and the Synthient author. When it exists its content is replaced
+            with this run's text; otherwise a new Note is created.
+
+        Output:
+            str: internal UUID of the Note, or None when none was returned.
+        """
+        abstract = f"Synthient Enrichment -- {observable_value}"
+        existing = self.helper.api.note.read(
+            filters={
+                "mode": "and",
+                "filters": [
+                    {"key": "attribute_abstract", "values": [abstract]},
+                    {"key": "createdBy", "values": [self.author_id]},
+                ],
+                "filterGroups": [],
+            }
+        )
+        if existing:
+            self.helper.api.stix_domain_object.update_field(
+                id=existing["id"],
+                input={"key": "content", "value": content},
+            )
+            return existing["id"]
+        note = self.helper.api.note.create(
+            attribute_abstract=abstract,
+            content=content,
+            note_types=["analysis"],
+            confidence=self.confidence,
+            createdBy=self.author_id,
+            objectMarking=[self.tlp_id],
+        )
+        return note["id"] if note else None
+
     # ── Per-observable enrichment logic ───────────────────────────────────────
 
     def _enrich_observable(self, observable_id, observable_value, observable_stix_id, data, container_refs):
         """
         Execute the full enrichment workflow for a single IP observable.
 
-        This method is the core of the connector. For each IP it:
-          1. Updates the observable's risk score
-          2. Creates a Note with all Synthient intelligence
+        Input: the arguments below.
+        Process: for each IP it:
+          1. Raises the observable's risk score (_update_score)
+          2. Creates or updates the IP's Note with all Synthient intelligence
           3. Creates an AutonomousSystem entity and belongs-to relationship
           4. Creates an Organization entity and related-to relationship
           5. Looks up and links the country via a located-at relationship
@@ -403,6 +507,8 @@ class SynthientEnrichConnector:
             container_refs     (list): Mutable list; internal UUIDs of all objects
                                        and relationships created here are appended
                                        to this list for later container addition.
+
+        Output: None; container_refs is extended in place.
 
         Implementation notes:
           - Score update and Note use direct pycti API calls (synchronous).
@@ -428,36 +534,29 @@ class SynthientEnrichConnector:
         org_name     = network.get("org") or isp_name    # Fall back to ISP if org is null
         country_code = location.get("country", "")
 
-        # ── Step 1: Update observable risk score ─────────────────────────────
-        # Sets x_opencti_score on the IP observable to the Synthient ip_risk
-        # value (0-100). This makes the score visible in the observable tile
-        # and queryable via filters.
+        # -- Step 1: Raise observable risk score ------------------------------
+        # Writes the Synthient ip_risk (0-100) to x_opencti_score, which is
+        # global to the observable; by default a higher existing score is kept.
         try:
-            self.helper.api.stix_cyber_observable.update_field(
-                id=observable_id,
-                input={"key": "x_opencti_score", "value": str(ip_risk)},
-            )
+            self._update_score(observable_id, observable_value, ip_risk)
         except Exception as e:
             self.helper.log_warning(f"Score update failed for {observable_value}: {e}")
 
-        # ── Step 2: Create analysis Note ─────────────────────────────────────
-        # The Note is linked to the observable and carries all Synthient
-        # intelligence in human-readable format.
+        # -- Step 2: Create or update the analysis Note -----------------------
+        # One Note per IP, linked to the observable, carrying all Synthient
+        # intelligence in human-readable format; later runs update it.
         try:
-            note = self.helper.api.note.create(
-                attribute_abstract=f"Synthient Enrichment -- {observable_value}",
-                content=self._build_note_content(observable_value, data),
-                note_types=["analysis"],
-                confidence=self.confidence,
-                createdBy=self.author_id,
-                objectMarking=[self.tlp_id],
+            note_id = self._upsert_note(
+                observable_value, self._build_note_content(observable_value, data)
             )
+            if not note_id:
+                raise ValueError("no Note id returned")
             # Link Note to the observable it documents
             self.helper.api.note.add_stix_object_or_stix_relationship(
-                id=note["id"],
+                id=note_id,
                 stixObjectOrStixRelationshipId=observable_id,
             )
-            container_refs.append(note["id"])
+            container_refs.append(note_id)
         except Exception as e:
             self.helper.log_warning(f"Note failed for {observable_value}: {e}")
 

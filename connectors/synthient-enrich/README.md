@@ -51,8 +51,11 @@ When an analyst launches it on a Case-Rfi, the connector:
 
 1. Reads the case and keeps its IPv4-Addr and IPv6-Addr objects.
 2. For each IP, calls `GET /api/v3/lookup/ip/{ip}?days=<SYNTHIENT_DAYS>`.
-3. Sets the observable's `x_opencti_score` to Synthient's `ip_risk`.
-4. Creates an `analysis` Note on the observable with the full result: risk score, categories,
+3. Raises the observable's `x_opencti_score` to Synthient's `ip_risk`: the current score is
+   read first and kept when it is equal or higher (`SYNTHIENT_SCORE_MODE=raise`, the default).
+   With `SYNTHIENT_SCORE_MODE=overwrite` the score is set to `ip_risk` whatever it was.
+4. Creates, or on later runs updates in place, the IP's `analysis` Note on the observable
+   (found by its abstract and author) with the full result: risk score, categories,
    behaviors, network (ASN, ISP, org, type, connection), location (country, region, city,
    timezone), enriched providers, devices and the lookback window.
 5. When the answer has an ASN: sends a bundle with the Autonomous System (`AS<number>`) and
@@ -68,8 +71,8 @@ When an analyst launches it on a Case-Rfi, the connector:
 
 | Object | Details |
 |---|---|
-| IP observable | `x_opencti_score` set to the Synthient risk score (0-100). This changes the existing observable, everywhere it appears. |
-| Note | Abstract `Synthient Enrichment -- <ip>`, type `analysis`, the full result as text, linked to the observable |
+| IP observable | `x_opencti_score` raised to the Synthient risk score (0-100), never lowered by default. This changes the existing observable, everywhere it appears. |
+| Note | Abstract `Synthient Enrichment -- <ip>`, type `analysis`, the full result as text, linked to the observable; one per IP, updated on each run |
 | Autonomous System | `AS<number>`, score 0 |
 | Organization | The network operator named by Synthient, with a description naming the ASN |
 | Relationships | IP `belongs-to` Autonomous System; Autonomous System `related-to` Organization; IP `located-at` Country. Each has a short description of the source. |
@@ -109,6 +112,7 @@ The connector reads environment variables only (no `config.yml`).
 | `SYNTHIENT_DAYS` | `90` | Lookback window in days for the Synthient data |
 | `SYNTHIENT_TLP` | `TLP:AMBER+STRICT` | Marking on everything created; must exist on the platform |
 | `SYNTHIENT_CONFIDENCE` | `90` | Confidence on the Note, the Organization and the relationships |
+| `SYNTHIENT_SCORE_MODE` | `raise` | `raise`: only raise `x_opencti_score`, never lower it; `overwrite`: always set it to `ip_risk` |
 
 The connector type (`INTERNAL_ENRICHMENT`), scope (`Case-Rfi`) and manual trigger are fixed in
 the code.
@@ -150,7 +154,8 @@ the code.
 ### The data is right
 
 4. **Score.** Open an enriched IP.
-   - *Expect:* its score equals the risk score in its Synthient Note.
+   - *Expect:* its score equals the risk score in its Synthient Note, or is higher when the IP
+     already had a higher score.
 5. **Note.** Open the Note.
    - *Expect:* author Synthient, the configured marking, risk score, categories, network and
      location sections.
@@ -163,8 +168,8 @@ the code.
 ### Nothing is duplicated
 
 8. **Re-run.** Launch it again on the same case.
-   - *Expect:* the same AS, Organization and relationships (deterministic ids), but a second
-     Note per IP (see Known limitations).
+   - *Expect:* the same AS, Organization and relationships (deterministic ids), and still one
+     Note per IP, its content from the latest run.
 
 ### What failure looks like
 
@@ -180,8 +185,9 @@ the code.
 
 - **IP observables only.** Domains, URLs and hashes are not enriched; the API is IP-centric.
 - **The score is global.** `x_opencti_score` is changed on the observable itself, not inside
-  the case, so the new value shows everywhere the IP appears and replaces any earlier score.
-- **Notes are not deduplicated.** Every run adds a new Note per IP.
+  the case, so a raised value shows everywhere the IP appears. By default it is never lowered.
+- **One Note per IP, updated in place.** The Note shows the latest run only; earlier readings
+  are not kept. Duplicate Notes written before Notes were updated in place are not removed.
 - **The Organization is not contained.** It is created or reused globally from Synthient's raw
   ISP or org string. Small name differences (punctuation, subsidiary names) can create
   near-duplicate Organizations.
@@ -191,9 +197,15 @@ the code.
   worker can miss the window, and then the AS or a relationship is not added to the case.
 - **Retries sleep after the last try.** On repeated rate limits the connector still waits once
   more after the fifth attempt before giving up.
-- **No tests.**
 
 ## Tests
 
-There are no tests in this folder. Check it by hand with a small test case, as in Analyst
-checks.
+`test_connector.py` holds offline unit tests (OpenCTI and HTTP mocked): the score is raised but
+never lowered by default, `overwrite` mode, a non-numeric risk is not written, and the Note is
+updated in place rather than duplicated.
+
+```
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider test_connector.py
+```
+
+Check the platform side by hand with a small test case, as in Analyst checks.

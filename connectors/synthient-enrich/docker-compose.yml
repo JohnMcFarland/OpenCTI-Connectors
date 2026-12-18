@@ -39,6 +39,7 @@ services:
       - SYNTHIENT_DAYS=90                           # Lookback window in days
       - SYNTHIENT_TLP=TLP:AMBER+STRICT              # TLP marking for all created objects
       - SYNTHIENT_CONFIDENCE=90                     # Confidence score 0-100
+      - SYNTHIENT_SCORE_MODE=raise                  # raise: never lower x_opencti_score | overwrite
 
     networks:
       - opencti_default                             # Must match your OpenCTI network name
