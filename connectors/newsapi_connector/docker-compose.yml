@@ -1,4 +1,4 @@
-# NewsAPI OpenCTI connector — template compose file.
+# NewsAPI OpenCTI connector - template compose file.
 # Contains NO credentials, tokens, or instance-specific values. Supply real
 # values via a local docker-compose.override.yml (never committed).
 services:
@@ -60,6 +60,8 @@ services:
       # - NEWSAPI_PAYWALL_DOMAINS_FILE=/app/paywall_domains.txt
 
     volumes:
+      # Shared microservices/ package, read-only, at /microservices. Required.
+      - ../microservices:/microservices:ro
       # Persistent state (cursors, dedup cache, daily budget tracking).
       - ./state:/app/state
       # Edit collection scope without rebuilding the image.

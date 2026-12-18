@@ -6,6 +6,9 @@ per article with a PDF of the article attached. Reports are linked to matched Se
 Countries, and to low-confidence `targets` relationships when a known actor is mentioned with a
 country.
 
+**Status:** Deprecated: this source is collected by the Waypoint connector; this connector is
+kept for reference and is not deployed.
+
 - Source: NewsAPI `/v2/everything` (needs a NewsAPI API key), then the publisher's own article
   page for the PDF.
 - Connector type: `EXTERNAL_IMPORT`. Runs every hour by default.
@@ -158,8 +161,8 @@ economist.com, bloomberg.com).
 1. Get a NewsAPI key.
 2. Put the folder next to the shared `microservices/` folder. `main.py` imports
    `microservices.make_pdf` and `microservices.classify_report` from the folder above itself
-   (`/` in the container), so mount it at `/microservices`; the shipped compose file does not
-   (see Known limitations).
+   (`/` in the container), so it is mounted at `/microservices`; the shipped compose file does
+   this.
 3. Create a `docker-compose.override.yml` (never committed) with `OPENCTI_URL`, `OPENCTI_TOKEN`,
    `CONNECTOR_ID`, `NEWSAPI_API_KEY` and, if used, `CRUCIBLE_COLLECTOR_URL`. Set the external
    Docker network name in the compose file to the OpenCTI network.
@@ -233,9 +236,6 @@ economist.com, bloomberg.com).
 
 ## Known limitations
 
-- The shipped `docker-compose.yml` does not mount `../microservices`, and the Dockerfile copies
-  only this folder, but `main.py` imports from `microservices/` at startup. Add
-  `../microservices:/microservices:ro` to the volumes.
 - The Report description is always the NewsAPI snippet. The article body is not extracted, even
   though `trafilatura` is installed. Older docs said the body was extracted; it is not.
 - There is no paywall detection on rendered pages. Only the domain list decides; a paywalled page
